@@ -199,6 +199,22 @@ namespace DNDS::Runtime
         {
             CheckThread();
             std::exception_ptr error;
+            // A packed send starts only when its operation observes the
+            // producer event. Peers may import in different orders. Poll
+            // every ticket until a single wait can no longer withhold a
+            // sibling send. Poll removes failed tickets after retirement.
+            while (_managed.size() + _pending.size() > 1)
+            {
+                try
+                {
+                    Poll();
+                }
+                catch (...)
+                {
+                    if (!error)
+                        error = std::current_exception();
+                }
+            }
             for (const auto &event : _managed)
             {
                 try

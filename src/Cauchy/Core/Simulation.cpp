@@ -320,25 +320,41 @@ namespace DNDS::Cauchy
             for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
                 initialize(true);
             if (update)
+            {
                 for (auto &d : domains)
-                    if (d)
+                    if (d && d->Discretization().PolynomialReconstruction())
                     {
                         const auto &fv = d->Discretization();
                         const auto &work = *d->_execution.workspace;
-                        if (fv.PolynomialReconstruction())
-                        {
-                            diagnostics.reconstructionSweeps = std::max(diagnostics.reconstructionSweeps,
-                                                                        fv.LastReconstructionIterations(work));
-                            diagnostics.reconstructionRelativeUpdate = std::max(diagnostics.reconstructionRelativeUpdate,
-                                                                                fv.LastReconstructionUpdate(work));
-                        }
-                        if (fv.Settings().numerics.positivity)
-                        {
-                            const auto [n, theta] = fv.PositivityReconstructionStats(work);
-                            diagnostics.limitedRows += n;
-                            diagnostics.minimumTheta = std::min(diagnostics.minimumTheta, theta);
-                        }
+                        diagnostics.reconstructionSweeps = std::max(diagnostics.reconstructionSweeps,
+                                                                    fv.LastReconstructionIterations(work));
+                        diagnostics.reconstructionRelativeUpdate = std::max(diagnostics.reconstructionRelativeUpdate,
+                                                                            fv.LastReconstructionUpdate(work));
                     }
+                // The control group includes ranks with no local positivity
+                // workspace. Count each owned row once across the whole assembly.
+                if (std::any_of(_config.Domains().begin(), _config.Domains().end(),
+                                [](const auto &domain)
+                                { return domain.settings.numerics.positivity; }))
+                {
+                    index limited = 0;
+                    real minimum = 1;
+                    _controlReductions.LocalStage([&]
+                                                  {
+                        for (auto id : _placement.LocalDomains())
+                        {
+                            const auto &d = *domains[id];
+                            const auto &fv = d.Discretization();
+                            if (!fv.Settings().numerics.positivity)
+                                continue;
+                            const auto [count, theta] = fv.LocalPositivityStats(*d._execution.workspace);
+                            limited += count;
+                            minimum = std::min(minimum, theta);
+                        } }, "overset positivity observation failed on a peer");
+                    diagnostics.limitedRows = _controlReductions.Value<Runtime::Reduction::Sum>(limited);
+                    diagnostics.minimumTheta = _controlReductions.Value<Runtime::Reduction::Min>(minimum);
+                }
+            }
             const auto &time = _config.Time();
             const bool explicitStart = !time.steady && (time.method == "ditr" || time.method == "trapz" ||
                                                         time.method.rfind("esdirk", 0) == 0);

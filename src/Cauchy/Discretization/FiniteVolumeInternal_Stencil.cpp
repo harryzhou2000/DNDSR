@@ -309,8 +309,10 @@ namespace DNDS::Cauchy
     std::vector<uint8_t> FiniteVolumePreparation::AdmitBoundaries(
         const MPIInfo &control, const std::vector<std::optional<BoundaryUsage>> &inputs)
     {
-        // Counts in ints, then (slot, zone) pairs. No per-domain count
-        // exchange or assumption of identical BC order on different meshes.
+        // Counts in ints, then (slot, zone, kind) triples. The same
+        // sparse union checks that every member sees the same physical
+        // conditions, including members with no local faces on that zone.
+        constexpr size_t width = 3;
         std::vector<int> local, counts, offsets, gathered;
         MPI::LocalStage(control, [&]
                         {
@@ -320,12 +322,13 @@ namespace DNDS::Cauchy
             for(size_t i=0;i<inputs.size();++i)
                 if(const auto &input=inputs[i])
                 {
-                    DNDS_check_throw_info(input->local.size()<=(size_t(INT_MAX)-local.size())/2,
+                    DNDS_check_throw_info(input->local.size()<=(size_t(INT_MAX)-local.size())/width,
                                           "FV boundary usage exceeds MPI count");
                     for(int zone:input->local)
                     {
                         local.push_back(int(i));
                         local.push_back(zone);
+                        local.push_back(int(input->conditions.At(zone).kind));
                     }
                 } });
         const int n = int(local.size());
@@ -342,23 +345,21 @@ namespace DNDS::Cauchy
                         {
             std::vector<std::set<int>> used(inputs.size());
             anchored.resize(inputs.size());
-            for(size_t i=0;i<gathered.size();i+=2)
+            for(size_t i = 0; i < gathered.size(); i += width)
             {
-                const size_t slot=size_t(gathered[i]);
-                if(inputs.at(slot)) used[slot].insert(gathered[i+1]);
-            }
-            for(size_t i=0;i<inputs.size();++i)
-                if(const auto &input=inputs[i])
+                const size_t slot = size_t(gathered[i]);
+                if (const auto &input = inputs.at(slot))
                 {
-                    if(!input->masked) input->conditions.ValidateUsed(used[i]);
-                    // Check every used zone even after the first pressure
-                    // anchor. Missing conditions are invalid under a mask too.
-                    for(int zone:used[i])
-                    {
-                        const auto kind=input->conditions.At(zone).kind;
-                        anchored[i]|=kind==BoundaryKind::PressureOutlet || kind==BoundaryKind::Farfield;
-                    }
-                } }, "another rank rejected the FV boundary conditions");
+                    const int zone = gathered[i + 1];
+                    const auto kind = input->conditions.At(zone).kind;
+                    DNDS_check_throw_info(int(kind) == gathered[i + 2], "FV boundary kind differs between members");
+                    used[slot].insert(zone);
+                    anchored[slot] |= kind == BoundaryKind::PressureOutlet || kind == BoundaryKind::Farfield;
+                }
+            }
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (inputs[i] && !inputs[i]->masked)
+                    inputs[i]->conditions.ValidateUsed(used[i]); }, "another rank rejected the FV boundary conditions");
         return anchored;
     }
 }

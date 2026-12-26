@@ -83,6 +83,52 @@ TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the c
     }
 }
 
+TEST_CASE("Overset positivity totals include every owned row once across dislocated domains")
+{
+    DNDS::MPIInfo world;
+    world.setWorld();
+    const auto measure = [](const DNDS::MPIInfo &mpi, bool split)
+    {
+        auto input = T::Input(mpi.size, split, false);
+        auto &numerics = input["domains"][0]["overrides"]["numerics"];
+        numerics = {{"positivity", true}, {"p1Limiter", "none"}, {"positivityBetaCutoff", 0.}};
+        C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        // A velocity jump away from both foregrounds activates the direct P1
+        // limiter only on the background. Foreground-only ranks contribute (0,1).
+        if (simulation.Local(0))
+        {
+            auto &bg = simulation.GetDomain(0);
+            const auto &fv = bg.Discretization();
+            auto write = bg.Dofs().WriteOwned();
+            const auto layout = write.ComponentLayout();
+            const auto values = layout.View();
+            for (T::I i = 0; i < bg.Dofs().Space().OwnedRows(); ++i)
+                if (fv.Metrics().GetCellCent(i)[1] > 3)
+                {
+                    const auto jump = fv.Equation().Gas().Conservative({1., 10., 0., 0., .01});
+                    for (int j = 0; j < 5; ++j)
+                        values(i, j) = jump[j];
+                }
+        }
+        C::OversetUpdateRequest request;
+        request.reconstruct = false;
+        simulation.UpdateTreeOverset(request);
+        const auto &report = simulation.GetOversetDiagnostics();
+        return std::make_pair(report.limitedRows, report.minimumTheta);
+    };
+    const auto reference = measure(DNDS::MPIInfo(MPI_COMM_SELF), false);
+    REQUIRE(reference.first > 0);
+    CHECK(reference.second < 1);
+    if (world.size > 1)
+        for (bool split : {false, true})
+        {
+            CAPTURE(split);
+            const auto actual = measure(world, split);
+            CHECK(actual.first == reference.first);
+            CHECK(actual.second == doctest::Approx(reference.second).epsilon(1.e-12));
+        }
+}
+
 TEST_CASE("Stationary VR remap preserves a compatible seed and reconstructs on changed supports")
 {
     DNDS::MPIInfo mpi;

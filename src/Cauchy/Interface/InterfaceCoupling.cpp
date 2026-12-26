@@ -1167,6 +1167,8 @@ namespace DNDS::Cauchy
         std::exception_ptr failure;
         std::vector<const R::TransferBinding *> fields;
         index remoteBytes = 0;
+        auto &lane = *data.valueLane;
+        R::StreamEvent producer;
         try
         {
             if (valuesOnly)
@@ -1186,14 +1188,14 @@ namespace DNDS::Cauchy
                     append(field);
                 remoteBytes += route.remoteRows * (connection.donorDescriptor.at(0) + index(bool(route.shield))) * sizeof(real);
             }
+            producer = lane.compute.Record();
         }
         catch (...)
         {
             failure = std::current_exception();
         }
-        auto &lane = *data.valueLane;
         auto transfers = R::TransferBatch::SubmitAfter(*data.admission, lane.engine, lane.communication,
-                                                       lane.compute.Record(), fields, failure);
+                                                       std::move(producer), fields, failure);
         state->launches = transfers.size();
         data.launches += transfers.size();
         data.remoteValueBytes += remoteBytes;

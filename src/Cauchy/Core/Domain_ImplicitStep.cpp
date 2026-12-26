@@ -222,7 +222,7 @@ namespace DNDS::Cauchy
     {
         // The accepted rate was checked on its old support before remapping.
         DNDS_check_throw_info(_immersed && time == _state.time, "unexpected immersed initial rate clock");
-        _execution.Synchronize();
+        _execution.ComputeStream().Record().WaitHost();
         auto &owned = rate.CoupledField().Owned();
         const auto read = _immersed->initialRate.Read();
         auto write = owned.Write();
@@ -311,7 +311,7 @@ namespace DNDS::Cauchy
                     }
                     _state.limitedVRBackup->CopyFrom(*history, _execution.ComputeStream().Context()).Wait();
                 }
-                _execution.Synchronize();
+                _execution.ComputeStream().Record().WaitHost();
                 _state.restoreReconstruction = true;
             }
         }

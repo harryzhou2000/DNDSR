@@ -1,6 +1,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 #include "DNDS/Runtime/Communication/MPIProgress.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -145,6 +146,40 @@ TEST_CASE("NCCL packed rows match exact values across layouts and queued produce
                     for (I j = 0; j < width; ++j)
                         CHECK(read.View()(iRow, j) == Value(-1, iRow, j, 0));
             }
+}
+TEST_CASE("Fixed NCCL bindings reject MPI stream begins and retain the native batch path")
+{
+    const int previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    R::RowTransferPlan route(mpi.comm, 2, 2, {{previous, 1, 0}, {previous, 0, 1}});
+    R::Array<double> source(Shape(1, 2, 5), device), destination(Shape(2, 2, 5), device);
+    Fill(source, mpi.rank);
+    R::FixedBindingBatch::Requests requests(1);
+    requests.front().emplace_back(route, source, destination, R::TransferTransport::DevicePacked, Options());
+    auto bindings = R::FixedBindingBatch::Prepare(mpi, requests);
+    const auto &binding = bindings.at(0).at(0);
+    REQUIRE(binding.Matches(route, source, destination));
+    REQUIRE(binding.SupportsStreamEnqueue());
+    R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
+    auto comm = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    auto compute = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const auto version = destination.Version();
+    CHECK_THROWS(binding.BeginScheduled(comm));
+    CHECK_THROWS(binding.BeginChecked(comm));
+    CHECK_THROWS(binding.BeginReadyScheduled(comm));
+    CHECK_THROWS(binding.BeginReadyChecked(comm));
+    CHECK(destination.Version() == version);
+
+    auto posted = R::TransferBatch::SubmitAfter(*route.Context(), engine, comm, compute.Record(), {&binding});
+    REQUIRE(posted.size() == 1);
+    CHECK_FALSE(posted.front().RequiresHostProgress());
+    R::MPIProgress::EnqueueWait(compute, posted);
+    engine.Synchronize();
+    CHECK(destination.Version() == version + 1);
+    const auto host = destination.To(R::Device::Host());
+    const auto read = host.Read();
+    for (I row = 0; row < 2; ++row)
+        for (I j = 0; j < 5; ++j)
+            CHECK(read.View()(row, j) == Value(previous, 1 - row, j, 0));
 }
 TEST_CASE("NCCL direct contiguous copies and explicit unsupported bindings")
 {

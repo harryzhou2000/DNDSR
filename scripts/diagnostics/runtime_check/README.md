@@ -117,8 +117,10 @@ inventory for Plan 44. It merges Clang canonical declaration USRs across
 all translation units passed in one invocation; pass all defining TUs from
 one build configuration together. Use `-p <compile-database-directory>` and
 source paths, or compiler arguments after `--`. `--root-filter=<substring>`
-limits roots by qualified name. Definitions in Cauchy Discretization and
-Operators files seed roots by default; additionally mark specific entry points
+limits roots by qualified name. The defaults include Cauchy Domain methods
+and definitions in Cauchy Discretization and Operators files. Public
+standalone adapters and distributed controllers in mixed files require
+individual review. Mark additional entry points
 with `[[clang::annotate("dnds_local_operator")]]`. The default exits zero for
 findings; `--fail-on-findings` exits 1, and exits 2 if no roots match or a
 parse/driver failure occurs. `--annotated-only` disables the path-based roots.
@@ -157,7 +159,11 @@ or ownership proof: review roots, overloads, queued callbacks, other destructor 
 implicit call edges, specializations, annotations, unmatched effects and every
 unknown manually. Local root parameter and result types, their immediate
 record fields, and root method fields are checked for known distributed
-capabilities and callback types. Canonical types and typedef spelling chains
+capabilities and callback types. A raw execution stream can register
+progress or reach the engine. A local operator should instead take
+`Runtime::LocalCompute`. The checker follows calls on that facade without
+attributing its private implementation handles to its callers.
+Canonical types and typedef spelling chains
 are inspected: an MPI handle represented as `int` is identified by its typedef,
 not by treating every `int` as a handle. The known type-name list is not a
 complete type system, and may produce false positives. Direct rank, size and clock

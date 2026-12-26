@@ -83,6 +83,41 @@ namespace
     }
 }
 
+TEST_CASE("FV preparation rejects divergent schedules before any subgroup provider")
+{
+    if (mpi.size < 2)
+        return;
+    using Preparation = C::FiniteVolumePreparation;
+    C::DomainConfig domain;
+    auto &settings = domain.settings;
+    settings.mesh.dimension = 2;
+    settings.numerics.reconstruction = "gradient";
+    settings.numerics.limiter = "none";
+    settings.numerics.positivity = false;
+    settings.boundaries["101"].kind = "slipWall";
+    settings.boundaries["102"].kind = "extrapolate";
+    const auto geometry = T::Geometry(1, domain, mpi);
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    std::vector<std::optional<Preparation::Input>> slots(1);
+    if (mpi.rank)
+        slots[0].emplace(Preparation::Input{geometry, settings, equation, {}, {}});
+    CHECK_THROWS(Preparation::Build(mpi, slots));
+    if (!mpi.rank)
+    {
+        slots[0].emplace(Preparation::Input{geometry, settings, equation, {}, {}});
+        slots[0]->settings.numerics.reconstruction = "variational";
+    }
+    CHECK_THROWS(Preparation::Build(mpi, slots));
+    if (!mpi.rank)
+    {
+        slots[0]->settings.numerics.reconstruction = "gradient";
+        slots.resize(2);
+    }
+    CHECK_THROWS(Preparation::Build(mpi, slots));
+    slots.resize(1);
+    CHECK_NOTHROW(Preparation::Build(mpi, slots));
+}
+
 TEST_CASE("FV boundary union respects placement, masks and physical pressure per slot")
 {
     using Preparation = C::FiniteVolumePreparation;
@@ -111,6 +146,17 @@ TEST_CASE("FV boundary union respects placement, masks and physical pressure per
     CHECK(anchors[0] == 1);
     CHECK(anchors[1] == 0);
     CHECK(anchors[2] == (mpi.rank == mpi.size - 1));
+
+    if (mpi.size > 1)
+    {
+        // Rank zero has no local outlet, but must recognize it as one.
+        settings["19"].kind = "slipWall";
+        const C::BoundarySystem wrong(settings);
+        if (!mpi.rank)
+            slots[0].emplace(Usage{wrong, mixed, false});
+        CHECK_THROWS(Preparation::AdmitBoundaries(mpi, slots));
+        slots[0].emplace(Usage{conditions, mixed, false});
+    }
 
     // A complete removal is tolerated under a mask only. Conversely
     // every used zone still needs a condition, even after an anchor.

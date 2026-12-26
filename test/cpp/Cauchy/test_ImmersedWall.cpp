@@ -199,6 +199,16 @@ TEST_CASE("Projected IBM reuses each stage binding while sampling fresh donor me
     const int before = traceBindings;
     sample(first, *a, 1., 0.);
     CHECK(traceBindings == before + 1);
+    if (mpi.size > 1)
+    {
+        // Both bindings and clocks are individually valid. Only one rank
+        // would enter collective preparation for the cold second binding.
+        CHECK_THROWS_WITH(fv.Evaluate(mpi.rank ? first : second, residual, mpi.rank ? *a : *b, *work, engine, compute, 0.),
+                          doctest::Contains("trace cache selection differs"));
+        CHECK_THROWS_WITH(fv.Evaluate(first, residual, *a, *work, engine, compute, mpi.rank ? 0. : 1.e-9),
+                          doctest::Contains("trace cache selection differs"));
+        CHECK(traceBindings == before + 1);
+    }
     sample(second, *b, 2., 0.);
     CHECK(traceBindings == before + 2);
     // A rank-local storage mismatch must reject before preparing a new
@@ -210,6 +220,26 @@ TEST_CASE("Projected IBM reuses each stage binding while sampling fresh donor me
     sample(first, *a, 5., 1.e-9);
     sample(first, *a, 6., 1.e-9);
     CHECK(traceBindings == before + 3);
+    if (mpi.size > 1)
+    {
+        // Reserve the destination on one nonempty rank. The trace candidate
+        // has been bound, but the joint mean round cannot be admitted.
+        const auto &ghost = first.CoupledField().Ghost();
+        const int blocked = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(ghost.RowCount() ? mpi.rank : mpi.size, mpi.comm);
+        REQUIRE(blocked < mpi.size);
+        {
+            std::optional<R::Array<DNDS::real>::ReadLease> held;
+            if (mpi.rank == blocked)
+                held.emplace(ghost.Read());
+            CHECK_THROWS(fv.Evaluate(first, residual, *a, *work, engine, compute, 2.e-9));
+        }
+        CHECK(traceBindings == before + 4);
+        sample(first, *a, 7., 1.e-9);
+        CHECK(traceBindings == before + 4);
+        sample(first, *a, 8., 2.e-9);
+        sample(first, *a, 9., 2.e-9);
+        CHECK(traceBindings == before + 5);
+    }
 }
 
 TEST_CASE("IBM placement weights numerical active centers")

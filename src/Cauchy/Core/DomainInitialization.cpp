@@ -82,7 +82,11 @@ namespace DNDS::Cauchy
             MPI::LocalStage(MPIInfo(geometry.Communicator()), [&]
                             {
                 geometry.Validate();
-                result.emplace(Resolve(name, settings, MPI::GetMPIThreadLevel())); });
+                result.emplace(Resolve(name, settings, MPI::GetMPIThreadLevel()));
+                // A standalone Domain can receive resolved Simulation settings.
+                // Keep its own solver checks when no rank controller is bound.
+                if (!rank)
+                    result->inputs.settings.coordinatedLinear = false; });
             if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
                                                                         result->inputs.settings.implicit.collectiveChecks}}))
                 EnsureDomainWallDistance(geometry.UnstructuredOwner(), result->inputs.settings, progress);

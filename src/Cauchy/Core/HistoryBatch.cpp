@@ -5,6 +5,7 @@
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -48,7 +49,7 @@ namespace DNDS::Cauchy
                 if (!slots[i].endpoint)
                     continue;
                 auto &d = *slots[i].domain;
-                d._execution.Synchronize();
+                d._execution.ComputeStream().Record().WaitHost();
                 const auto &work = *d._execution.workspace;
                 const bool reusable = d.EndpointTraceCurrent() &&
                     (!work.captureBoundaryFlux || (d._acceptedFlux && work.boundaryFacialFluxCurrent &&
@@ -76,7 +77,7 @@ namespace DNDS::Cauchy
                 d._acceptedFlux.reset();
                 auto &state = d._state;
                 EquationDofOperations::Copy(d._execution.Engine(), d._execution.ComputeStream(), state.trial, state.accepted);
-                d._execution.Synchronize();
+                d._execution.ComputeStream().Record().WaitHost();
                 requests.push_back({{d.Discretization(), state.trial, *state.reconstruction, *d._execution.workspace, state.time},
                                     state.initial, !flags[2*i+1]});
             } });
@@ -145,12 +146,6 @@ namespace DNDS::Cauchy
         const std::vector<Domain *> &domains, const NumericalReductions &control,
         int deflate, OutputStaging &staging, bool internal)
     {
-        // Construct file-order geometry only on its owning group. The
-        // provider is cached for the lifetime of each fixed support.
-        for (auto *domain : domains)
-            if (domain)
-                domain->Discretization().PrepareBoundaryObservation();
-
         std::vector<int> available(domains.size(), 1);
         std::vector<std::optional<BoundaryFluxOrigin>> origins(domains.size());
         control.LocalStage([&]
@@ -189,14 +184,25 @@ namespace DNDS::Cauchy
     std::vector<std::optional<PreparedVisualization>> HistoryBatch::CaptureVisualization(
         Simulation &simulation, int deflate, OutputStaging &staging)
     {
+        // File-order geometry is built once per support. Complete the
+        // provider round across groups before capturing any local fields.
+        const MPIInfo control(simulation._placement.Control());
         std::vector<Domain *> domains;
-        for (const auto &d : simulation._domains)
-            domains.push_back(d.get());
+        MPI::LocalStage(control, [&]
+                        {
+            domains.reserve(simulation._domains.size());
+            for (const auto &domain : simulation._domains)
+                domains.push_back(domain.get()); });
+        Geom::Setup::PrepareGroups(control, domains, [](Domain *domain)
+                                   {
+            if (domain)
+                domain->Discretization().PrepareBoundaryObservation(); }, "another domain could not prepare its boundary output");
         return Capture(domains, simulation._controlReductions, deflate, staging, false);
     }
 
     PreparedVisualization HistoryBatch::CaptureSingle(Domain &domain, int deflate, OutputStaging &staging, bool internal)
     {
+        domain.Discretization().PrepareBoundaryObservation();
         auto result = Capture({&domain}, domain.Discretization().Reductions(), deflate, staging, internal);
         return std::move(*result.front());
     }

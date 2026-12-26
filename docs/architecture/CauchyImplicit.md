@@ -514,11 +514,15 @@ orders four operations around the common linear solve.
    The same protocol handles both stage slots and ordinary implicit updates.
 
 The independent `perDomain` providers have separate solver workspaces,
-matrices, stopping criteria and reports. For multiple domains,
+matrices, stopping criteria and reports. For any number of simulation domains,
 [the independent controller](CauchyIteration.md#independent-implicit-matrices)
 also uses the common forecast, trial and publication protocol. It batches
 ready actions from the separate systems, including smoothers on
 [mixed polynomial hierarchies](CauchyIteration.md#mixed-polynomial-hierarchies).
+The group prepares component widths once. Every level using mean-state GMRES
+scaling reduces fresh partials before its smoother consumes them. Coarse
+positivity forecasts use the resolved smoother mode and the coarse-level
+opt-in. Inactive slots contribute the appropriate identity.
 Only `rankLocal` inserts the
 interface blocks into a combined matrix.
 

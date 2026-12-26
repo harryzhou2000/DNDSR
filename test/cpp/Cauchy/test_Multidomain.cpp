@@ -1541,13 +1541,53 @@ TEST_CASE("Independent ACM domains preserve their free pressure references on pa
     }
 }
 
+TEST_CASE("Independent FAS resolves GMRES scaling and positivity per smoother level")
+{
+    if (mpi.size < 2)
+        return;
+    auto domains = Domains(false);
+    if (mpi.size >= 4)
+    {
+        // One ordinary system, one distributed hierarchy and an idle rank.
+        domains[0]["ranks"] = {0};
+        domains[1]["ranks"] = {2, 1};
+    }
+    auto measure = [&](bool scaled, bool finePP, bool coarsePP, bool optIn)
+    {
+        C::Json input{
+            {"domains", domains}, {"time", {{"method", "bdf1"}}}, {"linearCoupling", "perDomain"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"positivity", true}, {"reconstructionIterations", 1}, {"reconstructionTolerance", 0}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}, {"implicit", {{"collectiveChecks", false}, {"iterations", 1}, {"minIterations", 1}, {"requireConvergedReconstruction", false}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"positivity", {{"rhsFPPMode", finePP ? "rhs" : "none"}, {"rhsFPPReduction", "minimumAll"}}}, {"linear", {{"method", "jacobi"}, {"iterations", 1}, {"stopping", "fixedCount"}}}}}}}};
+        auto &mg = input["domains"][1]["overrides"]["implicit"]["multigrid"];
+        mg = {{"levels", 1}, {"cycles", 1}, {"preSmooth", 1}, {"postSmooth", 1}, {"coarseSmooth", 1}, {"coarseRHSFPP", optIn}};
+        auto &coarse = mg["coarseLevelSettings"]["1"]["solver"];
+        coarse["linear"] = {{"method", "gmres"}, {"preconditioner", "jacobi"}, {"stopping", "residual"}, {"componentScaling", scaled ? "meanState" : "none"}, {"relativeTolerance", 0}, {"absoluteTolerance", 0}};
+        coarse["positivity"]["rhsFPPMode"] = coarsePP ? "rhs" : "none";
+        auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                          { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+        postedNormVotes = 0;
+        countingNorms = true;
+        const auto step = run.Advance(.0001);
+        countingNorms = false;
+        REQUIRE(step.accepted);
+        if (run.Local(1))
+            REQUIRE(run.GetDomain(1).LastImplicitStages().back().multigridCycles == 1);
+        return postedNormVotes.load();
+    };
+    // One coarse mean-state sum. Each permitted RHS forecast adds a
+    // count and a minimum, including the two distinct fine smoothers.
+    const int base = measure(false, false, false, false);
+    CHECK(measure(true, false, true, false) == base + 1);
+    CHECK(measure(true, false, true, true) == base + 3);
+    CHECK(measure(true, true, false, true) == base + 5);
+}
+
 TEST_CASE("Independent implicit solves keep collective counts fixed across domain widths")
 {
     if (mpi.size < 4)
         return;
     for (bool split : {false, true})
         for (const std::string timeMethod : {"bdf1", "ditr"})
-            for (const std::string linearMethod : {"jacobi", "sgs", "ilu", "gmres", "multigrid", "nested"})
+            for (const std::string linearMethod : {"jacobi", "sgs", "ilu", "gmres", "multigrid", "nested", "scaledFAS"})
             {
                 CAPTURE(split);
                 CAPTURE(timeMethod);
@@ -1562,7 +1602,7 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                         domains[0]["ranks"] = {0};
                         domains[1]["ranks"] = {2, 1};
                     }
-                    if (linearMethod == "multigrid")
+                    if (linearMethod == "multigrid" || linearMethod == "scaledFAS")
                         domains[1]["overrides"]["implicit"]["multigrid"]["levels"] = 0;
                     if (linearMethod == "nested")
                         domains[1]["overrides"]["implicit"]["multigrid"]["levels"] = 1;
@@ -1575,7 +1615,7 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                     }
                     C::Json input{
                         {"domains", domains}, {"time", {{"method", timeMethod}}}, {"linearCoupling", "perDomain"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", false}}}, {"implicit", {{"collectiveChecks", false}, {"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", linearMethod}, {"iterations", 2}, {"stopping", "fixedCount"}}}}}}}};
-                    if (linearMethod == "multigrid" || linearMethod == "nested")
+                    if (linearMethod == "multigrid" || linearMethod == "nested" || linearMethod == "scaledFAS")
                     {
                         auto &numerics = input["defaults"]["numerics"];
                         numerics["reconstruction"] = "variational";
@@ -1592,8 +1632,9 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                             implicit["multigrid"] = {{"levels", 2}, {"reuseCoarseRate", false}, {"coarseSmooth", 2}, {"postSmooth", 1}, {"scratchPool", true}, {"updateComponents", {1, 2}}};
                         }
                     }
-                    if (linearMethod == "gmres")
+                    if (linearMethod == "gmres" || linearMethod == "scaledFAS")
                     {
+                        input["defaults"]["implicit"]["linear"]["method"] = "gmres";
                         input["defaults"]["implicit"]["linear"]["stopping"] = "residual";
                         input["defaults"]["implicit"]["linear"]["componentScaling"] = "meanState";
                     }
@@ -1631,19 +1672,33 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                         {
                             input["domains"] = C::Json::array({pair[i]});
                             const auto isolated = C::SimulationConfig::ResolveCollective(input, mpi.comm);
-                            REQUIRE_FALSE(isolated.Domains().front().settings.coordinatedLinear);
+                            REQUIRE(isolated.Domains().front().settings.coordinatedLinear);
                             C::Simulation oracle(isolated, mpi.comm, [](I, const auto &, const auto &domainMPI)
                                                  { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
                             REQUIRE(oracle.Advance(.0001).accepted);
                             REQUIRE(oracle.Advance(.0001).accepted);
                             if (!oracle.Placement().LocalDomains().empty())
                             {
-                                const auto actual = Values(run.GetDomain(i)), reference = Values(oracle.GetDomain(0));
-                                REQUIRE(actual.size() == reference.size());
-                                double difference = 0;
-                                for (size_t j = 0; j < actual.size(); ++j)
-                                    difference = std::max(difference, std::abs(actual[j] - reference[j]));
-                                CHECK(difference < 1.e-11);
+                                // The one-domain simulation also batches now.
+                                // Retain an independent correction oracle by
+                                // advancing a standalone domain on the same ranks.
+                                const DNDS::MPIInfo group(oracle.GetDomain(0).Communicator());
+                                C::Domain standalone("reference", CauchyTest::PeriodicQuads(group, 4, 10),
+                                                     isolated.Domains().front().settings, isolated.Time());
+                                REQUIRE_FALSE(standalone.Discretization().Settings().coordinatedLinear);
+                                REQUIRE(oracle.GetDomain(0).Discretization().Settings().coordinatedLinear);
+                                REQUIRE(standalone.Advance(.0001).accepted);
+                                REQUIRE(standalone.Advance(.0001).accepted);
+                                const auto reference = Values(standalone);
+                                for (auto *domain : {&run.GetDomain(i), &oracle.GetDomain(0)})
+                                {
+                                    const auto actual = Values(*domain);
+                                    REQUIRE(actual.size() == reference.size());
+                                    double difference = 0;
+                                    for (size_t j = 0; j < actual.size(); ++j)
+                                        difference = std::max(difference, std::abs(actual[j] - reference[j]));
+                                    CHECK(difference < 1.e-11);
+                                }
                             }
                         }
                     }

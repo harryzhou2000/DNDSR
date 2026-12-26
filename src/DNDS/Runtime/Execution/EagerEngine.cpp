@@ -251,19 +251,37 @@ namespace DNDS::Runtime
                     explicit ProgressScope(bool &value) : active(value) { active = true; }
                     ~ProgressScope() { active = false; }
                 } scope(_progressingDependencies);
-                std::vector<StreamEvent> events;
+                struct Dependency
+                {
+                    StreamEvent event;
+#ifdef DNDS_COMMUNICATION_AUDIT
+                    Audit::Origin origin;
+#endif
+                    explicit Dependency(const CPUCommand &command)
+                        : event(command.dependency)
+#ifdef DNDS_COMMUNICATION_AUDIT
+                          ,
+                          origin(command.origin)
+#endif
+                    {
+                    }
+                };
+                std::vector<Dependency> events;
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
                     for (const auto &weak : _lanes)
                         if (auto lane = weak.lock())
                             for (const auto &command : lane->commands)
                                 if (command.wait && !command.dependencyCompleted->load())
-                                    events.push_back(command.dependency);
+                                    events.emplace_back(command);
                 }
                 for (const auto &event : events)
                     try
                     {
-                        event.Ready();
+#ifdef DNDS_COMMUNICATION_AUDIT
+                        const Audit::Scope progress(event.origin, Audit::Activity::Progress);
+#endif
+                        event.event.Ready();
                     }
                     catch (...)
                     {
@@ -392,9 +410,32 @@ namespace DNDS::Runtime
             }
             void Wait(const std::shared_ptr<CPULane> &lane, uint64_t prefix)
             {
+                if (Ready(lane, prefix))
+                    return;
+                // A recorded prefix is immutable. Only an unresolved import
+                // within it can require controller progress. A worker running
+                // ordinary compute must not make the caller poll unrelated
+                // foreign events. For real imports retain fair progress across
+                // lanes, since the peer may consume them in another order.
+                bool imports = false;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    auto position = lane->completed + uint64_t(lane->running);
+                    for (const auto &command : lane->commands)
+                    {
+                        if (position++ >= prefix)
+                            break;
+                        if (command.wait && !command.dependencyCompleted->load())
+                        {
+                            imports = true;
+                            break;
+                        }
+                    }
+                }
                 while (!Ready(lane, prefix))
                 {
-                    ProgressDependencies();
+                    if (imports)
+                        ProgressDependencies();
                     if (_workers.empty() && Step())
                         continue;
                     // Controller waits drive foreign backend progress. Worker

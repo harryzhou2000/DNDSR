@@ -1,4 +1,6 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/IO/PreparedVisualization.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
@@ -428,8 +430,27 @@ namespace DNDS::Cauchy
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
-        CheckpointMetadata::AgreePath(MPIInfo(_placement.Control()), prefix);
-        LocalDomains(_placement, [&](index iDomain)
-                     { GetDomain(iDomain).WriteVisualization(prefix + (_domains.size() == 1 ? "" : "_domain" + std::to_string(iDomain)), hdfDeflateLevel); });
+        const MPIInfo control(_placement.Control());
+        CheckpointMetadata::AgreePath(control, prefix);
+        const int level = hdfDeflateLevel >= 0 && hdfDeflateLevel <= 9 ? hdfDeflateLevel : -1;
+        std::array<int, 2> levels{level, -level};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(levels, control.comm);
+        DNDS_check_throw_info(levels[0] >= 0 && levels[0] == -levels[1],
+                              "visualization needs the same compression level in [0,9] on every control rank");
+        const auto &members = _spatialBatch->LocalSlots();
+        std::vector<std::string> prefixes;
+        MPI::LocalStage(control, [&]
+                        {
+            prefixes.resize(_domains.size());
+            for (auto id : members)
+                prefixes[id] = prefix + (_domains.size() == 1 ? "" : "_domain" + std::to_string(id)); });
+
+        // Match scheduled output. Prepare all accepted endpoints before any
+        // file provider can block a later overlapping membership.
+        HistoryBatch::PrepareVisualization(*this);
+        OutputStaging staging;
+        auto images = HistoryBatch::CaptureVisualization(*this, hdfDeflateLevel, staging);
+        Geom::Setup::PrepareGroups(control, members, [&](index id)
+                                   { images[id]->Write(prefixes[id], GetDomain(id).Discretization().Metrics().Communication()); }, "another domain could not write its visualization");
     }
 }

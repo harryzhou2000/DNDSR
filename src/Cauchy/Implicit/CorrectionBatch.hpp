@@ -17,7 +17,8 @@ namespace DNDS::Cauchy
         std::vector<index> _local;
         std::shared_ptr<Runtime::CommunicationContext> _control;
         std::unique_ptr<PackedSums> _pressure;
-        bool _forecast = false, _increment = false, _freeGauge = false, _refreshAuxiliary = false;
+        std::vector<bool> _forecast{false};
+        bool _increment = false, _freeGauge = false, _refreshAuxiliary = false;
         std::shared_ptr<Runtime::CommunicationContext> _transfers;
         Runtime::Array<index> _zero, _counts, _limited;
         Runtime::Array<real> _one, _minima, _alpha;
@@ -29,7 +30,7 @@ namespace DNDS::Cauchy
     public:
         CorrectionBatch(const SimulationConfig &, const DomainPlacement &, std::shared_ptr<RankExecution>);
         void Bind(const NumericalParticipants &);
-        void Forecast(const std::vector<DomainLinearRows> &);
+        void Forecast(const std::vector<DomainLinearRows> &, index level = 0);
         void Apply(const std::vector<DomainLinearRows> &, const std::vector<const EquationDofs *> &increments);
     };
 

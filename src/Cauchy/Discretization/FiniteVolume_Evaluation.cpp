@@ -38,6 +38,11 @@ namespace DNDS::Cauchy
         real time = 0;
         ImmersedTrace trace;
         std::optional<R::TransferBinding> transfer;
+
+        bool Matches(const ImmersedWall &wall, real requested) const
+        {
+            return time == requested || wall.stationary;
+        }
     };
 
     std::shared_ptr<const FiniteVolume::ReconstructionState::ImmersedSampling>
@@ -47,7 +52,7 @@ namespace DNDS::Cauchy
         // time on every member. Its immutable owner fixes geometry and policy.
         // binding.Check has already checked both mean allocations locally.
         // Never let a local buffer/version test select a collective rebind.
-        if (immersedSampling && (immersedSampling->time == time || owner->geometry.Immersed()->stationary))
+        if (immersedSampling && immersedSampling->Matches(*owner->geometry.Immersed(), time))
             return immersedSampling;
 
         std::shared_ptr<ImmersedSampling> candidate;
@@ -1012,8 +1017,31 @@ namespace DNDS::Cauchy
         bool hasTraces = false;
         if (!samplingOnly)
         {
-            control.LocalStage([&]
-                               { halos.Check(); });
+            // The stage controller already agreed the stage and its clock.
+            // A checked standalone call has no controller. Include the pose
+            // and hit decision in the existing validation vote, before any
+            // cold rank enters collective wall preparation. Choose this path
+            // from the plan even if its local frame failed validation.
+            const auto *direct = !batch && control.ChecksCollectivePreflight() ? requests.front().input.plan._data.get() : nullptr;
+            if (direct && direct->geometry.Immersed() && !direct->shiftedWallSites)
+            {
+                std::array<real, 5> bounds{};
+                if (!halos.Failure())
+                {
+                    const auto &frame = *frames.front();
+                    const auto &cache = frame.reconstruction.immersedSampling;
+                    const real hit = cache && cache->Matches(*direct->geometry.Immersed(), frame.time);
+                    bounds = {1, frame.time, -frame.time, hit, -hit};
+                }
+                MPI::AllreduceInPlace<MPI::Reduction::Min>(bounds, control.Communicator());
+                halos.Check();
+                MPI::CheckPreflight(bounds[0] != 0, "projected IBM input failed on another rank");
+                MPI::CheckPreflight(bounds[1] == -bounds[2] && bounds[3] == -bounds[4],
+                                    "projected IBM time or trace cache selection differs across ranks");
+            }
+            else
+                control.LocalStage([&]
+                                   { halos.Check(); });
             for (auto &f : frames)
                 if (f->NeedsHostTrace())
                 {

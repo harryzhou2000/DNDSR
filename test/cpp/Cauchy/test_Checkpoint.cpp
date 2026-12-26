@@ -562,6 +562,17 @@ TEST_CASE("Accepted manifest reports separate boundary observations even on a no
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const auto &group)
                              { return CFVTest::CartesianHexes(group, 3); });
+    const C::OutputPlan plan(config.Output(), 2);
+    // One writer cannot open its history. Every rank must reject before
+    // the manifest gather, including members of the other group only.
+    const auto blocked = plan.HistoryBare(0) + ".csv";
+    if (mpi.rank == 0)
+        std::filesystem::create_directories(blocked);
+    MPI_Barrier(mpi.comm);
+    CHECK_THROWS(C::OutputCoordinator(simulation, config, mpi, MPI_Wtime()));
+    if (mpi.rank == 0)
+        std::filesystem::remove(blocked);
+    MPI_Barrier(mpi.comm);
     {
         C::OutputCoordinator outputs(simulation, config, mpi, MPI_Wtime());
         outputs.BeginAttempt(.001, 0, .001);
@@ -571,7 +582,6 @@ TEST_CASE("Accepted manifest reports separate boundary observations even on a no
         outputs.Finalize(C::RunStop::None, true);
     }
 
-    const C::OutputPlan plan(config.Output(), 2);
     C::Json manifest;
     std::ifstream(plan.SnapshotManifestPath(C::OutputPlan::StepToken(1))) >> manifest;
     std::array<bool, 2> seen{};
@@ -596,6 +606,20 @@ TEST_CASE("Accepted manifest reports separate boundary observations even on a no
         }
     CHECK(seen[0]);
     CHECK(seen[1]);
+
+    // The explicit API must publish both files even when this rank has no
+    // local mesh. Reusing the current endpoint must leave means untouched.
+    std::array<uint64_t, 2> epochs{};
+    for (auto id : simulation.Placement().LocalDomains())
+        epochs[id] = simulation.GetDomain(id).Dofs().CoupledField().Owned().MutationEpoch();
+    const auto direct = directory + "/explicit";
+    if (mpi.size > 1)
+        CHECK_THROWS(simulation.WriteVisualization(direct, mpi.rank == 0 ? 1 : 0));
+    simulation.WriteVisualization(direct, 0);
+    for (auto id : simulation.Placement().LocalDomains())
+        CHECK(simulation.GetDomain(id).Dofs().CoupledField().Owned().MutationEpoch() == epochs[id]);
+    CHECK(std::filesystem::exists(direct + "_domain0.vtkhdf"));
+    CHECK(ReadVTKField<double>(direct + "_domain1_bnd.vtkhdf", "FieldData/flux_evaluation_time", H5T_NATIVE_DOUBLE).at(0) == simulation.Time());
     MPI_Barrier(mpi.comm);
     if (mpi.rank == 0)
         std::filesystem::remove_all(directory);

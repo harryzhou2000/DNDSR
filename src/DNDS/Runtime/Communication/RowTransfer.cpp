@@ -723,15 +723,20 @@ namespace DNDS::Runtime
 
     FixedBindingBatch::Bindings FixedBindingBatch::Prepare(const MPIInfo &control, const Requests &requests)
     {
+        int inter = 0;
+        DNDS_check_throw_info(control.comm != MPI_COMM_NULL &&
+                                  MPI_Comm_test_inter(control.comm, &inter) == MPI_SUCCESS && !inter,
+                              "fixed binding batch needs a control intracommunicator");
         const int count = requests.size() <= size_t(INT_MAX) / TagSet::stride ? int(requests.size()) : -1;
-        // Fold the need for MPI tags into the existing extent vote. Native
-        // provider-only batches have no tag window to allocate or reduce.
-        std::array<int, 3> range{count, -count, 1};
+        // Validate control metadata and the need for tags in the existing
+        // extent vote, including on ranks without any local slots.
+        std::array<int, 4> range{count, -count, 1, MPIInfo(control.comm) == control};
         for (const auto &slot : requests)
             for (const auto &field : slot)
                 if (!field._options.provider)
                     range[2] = 0;
         MPI::AllreduceInPlace<MPI::Reduction::Min>(range, control.comm);
+        DNDS_check_throw_info(range[3], "invalid fixed binding control metadata");
         DNDS_check_throw_info(count >= 0 && range[0] == -range[1], "invalid or inconsistent fixed binding slot count");
         if (!count)
             return {};
@@ -758,6 +763,9 @@ namespace DNDS::Runtime
                 const auto &route = requests[i].front()._route;
                 DNDS_check_throw_info(route._state && route.Valid(), "invalid or stale fixed binding route");
                 const auto context = route.Context();
+                DNDS_check_throw_info(context && context->Communicator() != MPI_COMM_NULL &&
+                                          MPI_Comm_test_inter(context->Communicator(), &inter) == MPI_SUCCESS && !inter,
+                                      "fixed binding group needs an intracommunicator");
                 const MPIInfo group(context->Communicator());
                 firstSlot[i] = namespaces.emplace(context->_state.get(), i).first->second;
                 auto &set = tags[firstSlot[i]];
@@ -1131,7 +1139,9 @@ namespace DNDS::Runtime
                                                     bool callerValid, bool observeProducer,
                                                     EagerEngine *emptyEngine, Posting posting) const
     {
-        DNDS_check_throw_info(_state, "managed MPI begin requires an MPI binding; native providers use Enqueue");
+        // A batch retains the route and buffers for Matches even for native
+        // providers, but that description owns no MPI launch communicator.
+        DNDS_check_throw_info(_state && !_provider, "managed MPI begin requires an MPI binding; native providers use Enqueue");
         const bool emptyDirect = emptyEngine && HasEmptyDirectPayload();
         auto managed = emptyDirect ? std::shared_ptr<TransferOperation::ManagedState>{}
                                    : std::make_shared<TransferOperation::ManagedState>();
@@ -1208,7 +1218,7 @@ namespace DNDS::Runtime
     TransferOperation TransferBinding::StartChecked(const ExecutionStream &stream,
                                                     bool callerValid, bool observeProducer, Posting posting) const
     {
-        DNDS_check_throw_info(_state, "BeginChecked is an MPI bridge; native providers use Enqueue");
+        DNDS_check_throw_info(_state && !_provider, "BeginChecked is an MPI bridge; native providers use Enqueue");
         auto tracking = stream._tracking;
         uint64_t lane = 0;
         bool valid = callerValid;

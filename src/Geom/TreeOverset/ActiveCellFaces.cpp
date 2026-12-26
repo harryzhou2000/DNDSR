@@ -115,13 +115,19 @@ namespace DNDS::Geom::TreeOverset
         if (!pending.empty())
             DNDS_check_throw_info(MPI_Waitall(int(pending.size()), pending.data(), MPI_STATUSES_IGNORE) == MPI_SUCCESS,
                                   "active-face domain retention failed");
+        // Acquire every completed duplicate before the first fallible local
+        // classification. The fallback namespace always uses checked preflight.
+        std::vector<std::shared_ptr<Runtime::CommunicationContext>> owners(inputs.size());
         context->LocalStage([&]
                             {
+            for (size_t i = 0; i < retained.size(); ++i)
+                if (retained[i] != MPI_COMM_NULL)
+                    owners[i] = Runtime::CommunicationContext::AdoptPreparedChecked(retained[i]);
             for(size_t i=0;i<inputs.size();++i)
                 if(auto &input=inputs[i])
                 {
-                    if (retained[i] != MPI_COMM_NULL)
-                        input->cells = input->cells.WithCommunication(Runtime::CommunicationContext::Adopt(retained[i]));
+                    if (owners[i])
+                        input->cells = input->cells.WithCommunication(owners[i]);
                     DNDS_check_throw_info(input->cells.Communication(), "missing active-face domain context");
                     auto &active = input->ownedActive;
                     active.reserve(fields[i]->values.size());

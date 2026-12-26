@@ -5,6 +5,7 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Euler/Gas.hpp"
 #include "CartesianFixture.hpp"
+#include <atomic>
 #include <limits>
 #include <iomanip>
 
@@ -12,8 +13,19 @@ namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 namespace A = DNDS::Algebra;
 static DNDS::MPIInfo mpi;
-TEST_CASE("A local CFL observation leaves unrelated rank progress to its controller")
+TEST_CASE("Local CFL and state observations leave unrelated rank progress to their controller")
 {
+    struct Foreign final : R::StreamEvent::State
+    {
+        mutable std::atomic<int> polls{0};
+        std::atomic<bool> released{false};
+        bool Ready() const override
+        {
+            ++polls;
+            return released;
+        }
+        void Wait() const override { DNDS_check_throw_info(released, "premature foreign wait"); }
+    };
     struct Pending final : R::ExecutionProgress
     {
         int calls = 0;
@@ -24,7 +36,8 @@ TEST_CASE("A local CFL observation leaves unrelated rank progress to its control
         }
     };
     C::DomainSettings settings;
-    C::FiniteVolume fv(CauchyTest::PeriodicQuads(mpi, 4), settings, C::EquationSystem::Resolve(settings.equation));
+    C::Domain domain("observer", CauchyTest::PeriodicQuads(mpi, 4), settings, C::TimeSettings{});
+    const auto &fv = domain.Discretization();
     const auto &metrics = fv.Metrics();
     R::Array<double> sums(R::RowLayout::Dense(metrics.NumCell(), 1));
     {
@@ -39,10 +52,22 @@ TEST_CASE("A local CFL observation leaves unrelated rank progress to its control
         C::TimeStageOperators stages(metrics, lane.Context());
         auto pending = std::make_shared<Pending>();
         engine.RegisterProgress(pending);
+        auto foreign = std::make_shared<Foreign>();
+        const auto communication = engine.CreateCPUStream();
+        communication.WaitFor(R::StreamEvent(foreign));
+        const auto before = foreign->polls.load();
         CHECK(stages.MinimumStableStep({engine, lane}, sums, .5) > 0);
+        C::StateDiagnostics diagnostics(metrics, fv.Equation(), lane.Context());
+        const auto &mean = domain.Dofs();
+        CHECK(diagnostics.LocalBounds({engine, lane}, mean).size() == size_t(2 * mean.ComponentNumber()));
+        const auto values = diagnostics.Evaluate({engine, lane}, mean, mean);
+        CHECK(std::isfinite(values[0]));
         CHECK(pending->calls == 0);
+        CHECK(foreign->polls.load() == before);
+        foreign->released = true;
         engine.Synchronize();
         CHECK(pending->calls == 1);
+        CHECK(foreign->polls.load() > before);
     }
 }
 TEST_CASE("An explicit initial stage rejects a finite state with nonzero discrete continuity")

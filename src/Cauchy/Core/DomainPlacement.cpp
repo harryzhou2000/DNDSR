@@ -61,7 +61,7 @@ namespace DNDS::Cauchy
             MPI_Comm domain = MPI_COMM_NULL;
             DNDS_check_throw_info(MPI_Comm_create_group(control, members.value, 0, &domain) == MPI_SUCCESS && domain != MPI_COMM_NULL,
                                   "failed to create domain communicator");
-            state->contexts[i] = Runtime::CommunicationContext::Adopt(domain);
+            state->contexts[i] = Runtime::CommunicationContext::AdoptPreparedChecked(domain);
         }
         state->groups = std::move(groups);
         _state = std::move(state);

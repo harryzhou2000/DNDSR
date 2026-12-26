@@ -81,7 +81,7 @@ static std::string effect(llvm::StringRef name)
 {
     auto n = name.lower();
     // These MPI queries do not wait for or communicate with another rank.
-    for (auto local : {"mpi_comm_rank", "mpi_comm_size", "mpi_comm_compare", "mpi_query_thread", "mpi_initialized", "mpi_finalized", "mpi_wtime", "mpi_wtick"})
+    for (auto local : {"mpi_comm_rank", "mpi_comm_size", "mpi_comm_compare", "mpi_query_thread", "mpi_is_thread_main", "mpi_initialized", "mpi_finalized", "mpi_wtime", "mpi_wtick"})
         if (n == local)
             return "";
     if (n.find("mpi_") != std::string::npos || n.find("nccl") != std::string::npos)
@@ -93,7 +93,9 @@ static std::string effect(llvm::StringRef name)
     if ((n.find("executionstream::") != std::string::npos || n.find("eagerengine::") != std::string::npos) &&
         (n.find("registerprogress") != std::string::npos || n.find("lockengine") != std::string::npos || n.find("progress") != std::string::npos))
         return "runtime progress/capability";
-    if ((n.find("transferbinding::") != std::string::npos || n.find("transferoperation::") != std::string::npos || n.find("transferbatch::") != std::string::npos || n.find("globalreductionbinding::") != std::string::npos) &&
+    if ((n.find("transferbinding::") != std::string::npos || n.find("transferoperation::") != std::string::npos ||
+         n.find("transferbatch::") != std::string::npos || n.find("transfergroup::") != std::string::npos ||
+         n.find("globalreductionoperation::") != std::string::npos || n.find("globalreductionbinding::") != std::string::npos) &&
         (n.find("submit") != std::string::npos || n.find("wait") != std::string::npos || n.find("progress") != std::string::npos || n.find("enqueue") != std::string::npos || n.find("begin") != std::string::npos))
         return "distributed submission/progress/wait";
     if (n.find("eagerengine::") != std::string::npos &&
@@ -121,7 +123,7 @@ static std::string capability(QualType type, ASTContext &ctx)
         q = next;
     }
     auto n = llvm::StringRef(names).lower();
-    for (auto s : {"mpi_comm", "mpi_request", "ncclcomm", "ompi_communicator", "ompi_request", "transferoperation", "transferbinding", "transferbatch", "globalreductionbinding", "transferprovider", "communicationcontext", "distributedfuture", "transferfuture", "eagerengine"})
+    for (auto s : {"mpi_comm", "mpi_request", "ncclcomm", "ompi_communicator", "ompi_request", "transferoperation", "transferbinding", "transferbatch", "transfergroup", "globalreductionbinding", "globalreductionoperation", "transferprovider", "communicationcontext", "distributedfuture", "transferfuture", "eagerengine", "executionstream", "executionprogress", "mpiprogress"})
         if (n.find(s) != std::string::npos)
             return "distributed capability: " + spelled + " (canonical: " + canonical + ")";
     if (n.find("std::function<") != std::string::npos)
@@ -165,7 +167,9 @@ public:
             if (a->getAnnotation() == "dnds_local_operator")
                 annotated = true;
         std::string file = node.location;
-        bool defaultRoot = file.find("/Cauchy/") != std::string::npos && (file.find("Operators") != std::string::npos || file.find("Discretization/") != std::string::npos);
+        const bool domainMethod = node.name.rfind("DNDS::Cauchy::Domain::", 0) == 0;
+        bool defaultRoot = domainMethod || (file.find("/Cauchy/") != std::string::npos &&
+                                            (file.find("Operators") != std::string::npos || file.find("Discretization/") != std::string::npos));
         const bool requested = std::any_of(additionalRoots.begin(), additionalRoots.end(), [&](const auto &pattern)
                                            { return !pattern.empty() && node.name.find(pattern) != std::string::npos; });
         bool root = (annotated || requested || (!annotatedOnly && defaultRoot)) && (filter.empty() || node.name.find(filter) != std::string::npos);
@@ -185,6 +189,11 @@ public:
                 if (object->isPointerType())
                     object = object->getPointeeType();
                 auto *rec = object->getAsCXXRecordDecl();
+                // LocalCompute is the restricted facade. Its engine and lane
+                // are private. Continue to trace every actual call on it,
+                // including any helper that leaks or drives a provider.
+                if (rec && rec->getQualifiedNameAsString() == "DNDS::Runtime::LocalCompute")
+                    return;
                 if (rec)
                     rec = rec->getDefinition();
                 if (rec)
@@ -303,9 +312,11 @@ public:
     }
     bool VisitVarDecl(VarDecl *v)
     {
-        if (!current || !v->hasLocalStorage())
+        // Binding a reference does not destroy the referred object on scope
+        // exit. Materialized temporaries have their own expression edges.
+        if (!current || !v->hasLocalStorage() || v->getType()->isReferenceType())
             return true;
-        auto *record = v->getType().getNonReferenceType()->getAsCXXRecordDecl();
+        auto *record = v->getType()->getAsCXXRecordDecl();
         if (record && record->getDestructor() && !record->getDestructor()->isTrivial())
             graph[identity(current)].calls.push_back({identity(record->getDestructor()), location(v->getLocation(), ctx.getSourceManager()), "implicit destructor: " + record->getQualifiedNameAsString()});
         return true;

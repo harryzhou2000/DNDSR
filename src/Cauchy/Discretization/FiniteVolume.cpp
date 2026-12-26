@@ -31,6 +31,8 @@
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #ifdef DNDS_USE_CUDA
@@ -226,6 +228,29 @@ namespace DNDS::Cauchy
                                   "unknown Cauchy viscous gradient scheme");
         }
 
+        /// Membership and provider choices must agree before any slot may
+        /// construct a route. Exclude local counts, device ordinals and BC
+        /// tables. The stencil phase checks the exact used zones separately.
+        MPI::GroupDescription Schedule(const MPIInfo &control) const
+        {
+            const auto &geometry = input.geometry;
+            const MPIInfo group(geometry.Communicator());
+            const auto &settings = input.settings;
+            const auto &n = settings.numerics;
+            const auto *move = input.redistribution;
+            const auto description = Json::array({MPI::ControlRanks(group.comm, group.size, control.comm),
+                                                  geometry.IsCartesian(), geometry.Dimension(), bool(geometry.Activity()),
+                                                  bool(input.preparedMetrics), bool(input.preparedReconstruction),
+                                                  move ? int(move->policy) : -1, move ? int(move->context.device.space) : -1,
+                                                  settings.implicit.collectiveChecks, settings.implicit.nIterCellSmoothScale,
+                                                  input.equation.IsACM(), input.equation.HasRANS(), input.equation.HasMixture(),
+                                                  settings.equation.source == "chemical", settings.execution.device == "cpu",
+                                                  n.reconstruction == "variational", n.limiter == "LVR" && n.limitedVR.Active(),
+                                                  n.resolvedCellOmega, n.firstLayerCenterWallDistance, n.wallModel.search.enabled,
+                                                  !n.wallModel.archive.empty(), settings.immersedWall.Reconstructed(), settings.immersedWall.Stationary()});
+            return {group.size, group.rank == 0, description.dump()};
+        }
+
         void PrepareMetrics(std::optional<CFV::Detail::CellSmoothScalePreparation> *pending)
         {
             auto &geometry = input.geometry;
@@ -355,6 +380,15 @@ namespace DNDS::Cauchy
     std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::BuildImpl(
         const MPIInfo &control, std::vector<std::optional<Input>> inputs, std::optional<Execution> execution)
     {
+        // Even an idle control rank must follow the same outer schedule.
+        // The provider description exchange itself requires a common extent.
+        const int count = inputs.size() <= size_t(INT_MAX / 4) ? int(inputs.size()) : -1;
+        const int grouped = execution.has_value();
+        std::array<int, 4> extent{count, -count, grouped, -grouped};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
+        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1] && extent[2] == -extent[3],
+                              "inconsistent finite-volume preparation slots or execution mode");
+        std::vector<MPI::GroupDescription> descriptions;
         std::vector<std::optional<Candidate>> slots;
         std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
         std::vector<size_t> members;
@@ -362,6 +396,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<FiniteVolume>> plans;
         MPI::LocalStage(control, [&]
                         {
+            descriptions.resize(inputs.size());
             slots.resize(inputs.size());
             if (execution)
                 scales.resize(inputs.size());
@@ -370,9 +405,13 @@ namespace DNDS::Cauchy
             for(size_t i=0;i<inputs.size();++i)
                 if(auto &input=inputs[i])
                 {
-                    slots[i].emplace(*input).Validate();
+                    auto &candidate = slots[i].emplace(*input);
+                    candidate.Validate();
+                    descriptions[i] = candidate.Schedule(control);
                     members.push_back(i);
                 } }, "invalid finite-volume setup on another rank");
+        MPI::AgreeGroupDescriptions(control, descriptions);
+        descriptions.clear();
 
         // Geometry and quadrature providers may communicate on their own
         // membership. The stencil phase between them is strictly local.

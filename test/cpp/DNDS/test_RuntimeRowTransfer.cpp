@@ -461,6 +461,30 @@ TEST_CASE("Inherited named channels share a communicator and preserve concurrent
     auto independent = payload.Bind(a, y, TransferTransport::Direct, isolated);
     CHECK_THROWS(TransferGroup(context, {independent}));
 }
+TEST_CASE("Prepared group adoption does not vote inside local classification")
+{
+    MPI_Comm first = MPI_COMM_NULL, second = MPI_COMM_NULL;
+    MPI_Request requests[2];
+    MPI_Comm_idup(MPI_COMM_WORLD, &first, requests);
+    MPI_Comm_idup(MPI_COMM_WORLD, &second, requests + 1);
+    MPI_Waitall(2, requests, MPI_STATUSES_IGNORE);
+    CountReductions counts;
+    const auto a = CommunicationContext::AdoptPreparedChecked(first);
+    const auto b = CommunicationContext::AdoptPreparedChecked(second);
+    CHECK(first == MPI_COMM_NULL);
+    CHECK(second == MPI_COMM_NULL);
+    CHECK(a->ChecksCollectivePreflight());
+    CHECK(b->ChecksCollectivePreflight());
+    CHECK_FALSE(a->SharesResource(*b));
+    CHECK(reductionNumber.load() == 0);
+    CHECK(broadcastNumber.load() == 0);
+    CHECK_THROWS(CommunicationContext::AdoptPreparedChecked(first));
+    // A caller-selected policy must still agree, even for a shared alias.
+    auto local = b->WithPreflight(false);
+    CHECK_FALSE(local->ChecksCollectivePreflight());
+    CHECK(reductionNumber.load() == 1);
+}
+
 TEST_CASE("Communication context adoption and policy aliases retain one resource and tag namespace")
 {
     MPI_Comm raw = MPI_COMM_NULL;
@@ -667,6 +691,12 @@ TEST_CASE("Fixed binding admission rejects a malformed field collectively and re
     Array<double> a(layout), x(layout), b(layout), y(layout);
     using Batch = FixedBindingBatch;
     const Batch::Requests requests{{{route, a, x}}, {{route, b, y}}};
+    CHECK_THROWS(Batch::Prepare(DNDS::MPIInfo{}, requests));
+    auto malformed = control;
+    if (!control.rank)
+        malformed.rank = control.size;
+    CHECK_THROWS(Batch::Prepare(malformed, requests));
+    CHECK_THROWS(Batch::Prepare(malformed, {}));
     const auto reject = [&](const Batch::Request &fault)
     {
         auto invalid = requests;

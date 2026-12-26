@@ -43,3 +43,31 @@ DNDS_LOCAL_OPERATOR void transfer_wait(Fake::TransferOperation &op) { op.WaitDes
 extern "C" double MPI_Wtime() { return 1; }
 extern "C" double MPI_Wtick() { return 0.01; }
 DNDS_LOCAL_OPERATOR double local_clock() { return MPI_Wtime() + MPI_Wtick(); }
+namespace DNDS::Runtime
+{
+    struct ExecutionStream {};
+    struct TransferGroup {};
+    class LocalCompute
+    {
+        ExecutionStream stream;
+        EagerEngine &engine;
+
+    public:
+        explicit LocalCompute(EagerEngine &e) : engine(e) {}
+        void compute() const {}
+        void invalid() const { engine.Synchronize(); }
+    };
+}
+namespace DNDS::Cauchy
+{
+    struct Domain
+    {
+        void unmarked_method(Runtime::ExecutionStream &lane) { (void)lane; }
+    };
+}
+DNDS_LOCAL_OPERATOR void restricted_lane(const DNDS::Runtime::LocalCompute &lane) { lane.compute(); }
+DNDS_LOCAL_OPERATOR void leaked_lane(const DNDS::Runtime::LocalCompute &lane) { lane.invalid(); }
+DNDS_LOCAL_OPERATOR void raw_group(DNDS::Runtime::TransferGroup &group) { (void)group; }
+DNDS_LOCAL_OPERATOR void borrow_object(const Temp &t) { const auto &u = t; (void)u; }
+DNDS_LOCAL_OPERATOR void own_object() { Temp t; (void)t; }
+DNDS_LOCAL_OPERATOR void extend_object() { const Temp &t = Temp{}; (void)t; }

@@ -16,12 +16,22 @@ namespace DNDS::Cauchy
         for (const auto &domain : config.Domains())
         {
             const auto &s = domain.settings;
-            _refreshAuxiliary |= s.implicit.multigrid.levels > 0;
+            const auto &mg = s.implicit.multigrid;
+            _refreshAuxiliary |= mg.levels > 0;
+            if (size_t(mg.levels) >= _forecast.size())
+                _forecast.resize(mg.levels + 1);
             _freeGauge |= !s.connectedPressure && s.equation.system == "incompressibleACM";
             if (s.numerics.positivity && s.equation.system != "incompressibleACM")
             {
                 _increment = true;
-                _forecast |= s.implicit.positivity.rhsFPPMode != "none";
+                if (s.implicit.positivity.rhsFPPMode != "none")
+                    _forecast[0] = true;
+                // Coarse smoothers can override the inherited mode in
+                // either direction. Match PolynomialMultigrid::CoarseSettings.
+                if (mg.coarseRHSFPP)
+                    for (int level = 1; level <= mg.levels; ++level)
+                        if (s.implicit.ResolveCoarseLevel(level).positivity.rhsFPPMode != "none")
+                            _forecast[level] = true;
             }
         }
     }
@@ -105,7 +115,7 @@ namespace DNDS::Cauchy
 
     void CorrectionBatch::Combine(const std::vector<DomainLinearRows> &rows, bool forecast, std::vector<AlphaStatistics> &values)
     {
-        if (_statistics.empty() || (forecast && !_forecast))
+        if (_statistics.empty())
             return;
         auto &engine = _rank->Engine();
         const auto &compute = _rank->Compute(), &communication = _rank->Communication();
@@ -119,6 +129,9 @@ namespace DNDS::Cauchy
             std::fill_n(minimum.BorrowData(0), _placement.DomainNumber(), real(1));
             for (size_t k = 0; k < values.size(); ++k)
             {
+                const auto &c = rows[k].correction;
+                if (!c || !(forecast ? c->forecastLimited : c->incrementLimited))
+                    continue;
                 count.View()(0, _local[k]) = values[k].limited;
                 minimum.View()(0, _local[k]) = values[k].minimum;
             }
@@ -160,7 +173,7 @@ namespace DNDS::Cauchy
         }
     }
 
-    void CorrectionBatch::Forecast(const std::vector<DomainLinearRows> &rows)
+    void CorrectionBatch::Forecast(const std::vector<DomainLinearRows> &rows, index level)
     {
         CheckControls(rows);
         if (_refreshAuxiliary)
@@ -186,7 +199,8 @@ namespace DNDS::Cauchy
                              {
             for(size_t k=0;k<rows.size();++k)
                 if(const auto &c=rows[k].correction) values[k]=c->forecast(); });
-        Combine(rows, true, values);
+        if (_forecast.at(level))
+            Combine(rows, true, values);
         _control->LocalStage([&]
                              {
             for(size_t k=0;k<rows.size();++k)

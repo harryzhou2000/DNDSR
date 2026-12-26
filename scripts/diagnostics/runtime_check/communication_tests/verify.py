@@ -78,6 +78,11 @@ for root_name, line, expected in [
         assert 'EFFECT ' + impl + ':4:' in r.stdout, r.stdout
 r = types_run('--fail-on-findings', '--root-filter=good')
 assert r.returncode == 0, (r.stdout, r.stderr)
+r = types_run('--fail-on-findings', '--root-filter=borrow_object')
+assert r.returncode == 0 and 'EFFECT ' not in r.stdout, (r.stdout, r.stderr)
+for root_name in ('own_object', 'extend_object'):
+    r = types_run('--fail-on-findings', '--root-filter=' + root_name)
+    assert r.returncode == 1 and 'EFFECT ' + impl + ':4:' in r.stdout, (root_name, r.stdout, r.stderr)
 r = types_run('--fail-on-findings', '--root-filter=no_such_root')
 assert r.returncode == 2 and 'No local roots matched' in r.stderr, (r.stdout, r.stderr)
 r = types_run('--fail-on-findings', '--root-filter=gpu')
@@ -138,3 +143,12 @@ assert 'EFFECT ' + str(system) + ':4:' in r.stdout and 'via ' + str(inspect) + '
 r = check_system('inspect_opaque', inspect_option)
 assert r.returncode == 1 and 'UNKNOWN ' + str(inspect) + ':6:' in r.stdout, (r.stdout, r.stderr)
 assert 'opaque/unparsed: system_incomplete' in r.stdout, r.stdout
+
+for name, diagnostic in (('raw_group', 'distributed capability'), ('leaked_lane', 'engine-wide drain')):
+    r = types_run('--fail-on-findings', '--root-filter=' + name)
+    assert r.returncode == 1 and diagnostic in r.stdout, (r.stdout, r.stderr)
+r = types_run('--fail-on-findings', '--root-filter=restricted_lane')
+assert r.returncode == 0 and 'findings=0' in r.stdout, (r.stdout, r.stderr)
+r = subprocess.run([exe, '--fail-on-findings', '--root-filter=unmarked_method', types,
+                    '--', '-std=c++17'], text=True, capture_output=True)
+assert r.returncode == 1 and 'ExecutionStream' in r.stdout and 'distributed capability' in r.stdout, (r.stdout, r.stderr)

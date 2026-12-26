@@ -293,7 +293,7 @@ TEST_CASE("Portable CUDA consumer advances opposite-order packed sends as one ro
         // Use private MPI namespaces so either order is legal on each peer.
         bindings.push_back(payload.Bind(source.back(), destination.back(), R::TransferTransport::DevicePacked));
     }
-    for (int pass = 0; pass < 2; ++pass)
+    for (int pass = 0; pass < 6; ++pass)
     {
         for (int field = 0; field < 2; ++field)
             Fill(source[field], mpi.rank + mpi.size * (field + 2 * pass));
@@ -301,13 +301,37 @@ TEST_CASE("Portable CUDA consumer advances opposite-order packed sends as one ro
         // controller progress to start the sends. Waiting for just the
         // first operation on each rank would withhold both matching sends.
         const int first = (mpi.rank + pass) % 2;
-        auto pending = R::TransferBatch::SubmitAfter(control, engine, comm, compute.Record(),
-                                                     {&bindings[first], &bindings[1 - first]});
-        R::MPIProgress::EnqueueWait(compute, pending);
-        compute.Record().WaitHost();
+        std::vector<R::TransferOperation> pending;
+        if (pass < 4)
+            pending = R::TransferBatch::SubmitAfter(control, engine, comm, compute.Record(),
+                                                    {&bindings[first], &bindings[1 - first]});
+        else
+        {
+            // The raw API has per-binding preflight. Start in matching
+            // order, then vary only the local order of progress.
+            for (const auto &binding : bindings)
+                pending.push_back(binding.Begin(comm.Context()));
+            if (first)
+                std::swap(pending.front(), pending.back());
+        }
+        if (pass < 2)
+        {
+            R::MPIProgress::EnqueueWait(compute, pending);
+            compute.Record().WaitHost();
+            for (auto &operation : pending)
+                CHECK(operation.Test());
+        }
+        else
+        {
+            R::MPIProgress progress;
+            const auto a = progress.Import(std::move(pending[0]));
+            const auto b = progress.Import(std::move(pending[1]));
+            progress.Drain();
+            CHECK(a.Ready());
+            CHECK(b.Ready());
+        }
         for (int field = 0; field < 2; ++field)
         {
-            CHECK(pending[field].Test());
             const auto host = destination[field].To(R::Device::Host());
             const auto read = host.Read();
             for (I row = 0; row < 2; ++row)

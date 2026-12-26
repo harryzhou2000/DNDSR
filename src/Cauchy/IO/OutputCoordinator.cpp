@@ -539,70 +539,72 @@ namespace DNDS::Cauchy
                         bool(resolved),
                         "cannot write resolved Cauchy configuration");
                 } });
-            Visit([&](index iDomain, Domain &domain)
-                  { MPI::LocalStage(
-                        MPIInfo(domain.Discretization().Metrics().Communicator()),
-                        [&]
-                        {
-                            std::function<void(const CsvRow &)> retain;
-                            if (control)
-                                retain = [this, iDomain](const CsvRow &row)
-                                { control->RetainHistory(iDomain, row); };
-                            std::vector<BoundaryFluxSinkConfig> bndSinks;
-                            bndSinks.reserve(boundarySpecs[size_t(iDomain)].size());
-                            for (const auto &spec : boundarySpecs[size_t(iDomain)])
+            // Only the domain writer opens its history. Admit all local
+            // writers before the common manifest gather, even on idle ranks.
+            Json localDomains;
+            MPI::LocalStage(mpi, [&]
                             {
-                                std::optional<CsvLogPosition> bndResume;
-                                if (continueOutput && size_t(iDomain) < state.boundaryHistory.size())
-                                {
-                                    const auto it = state.boundaryHistory[size_t(iDomain)].find(spec.canonicalName);
-                                    if (it != state.boundaryHistory[size_t(iDomain)].end())
-                                        bndResume = it->second;
-                                }
-                                std::function<void(int, const CsvRow &)> bndRetain;
-                                if (control)
-                                    bndRetain = [this, iDomain](int zone, const CsvRow &row)
-                                    { control->UpdateBoundaryLatest(iDomain, zone, CsvRowToJson(row)); };
-                                bndSinks.push_back({spec,
-                                                    plan.BoundaryIntegrationBare(iDomain, spec.canonicalName),
-                                                    bndResume,
-                                                    std::move(bndRetain)});
-                            }
-                            progress[size_t(iDomain)] =
-                                std::make_unique<ProgressOutputController>(
-                                    domain.Equation().Schema(), output,
-                                    domains == 1 ? std::string{} : domain.Name(), plan.HistoryBare(iDomain),
-                                    simulation.Placement().DomainRank(iDomain) == 0,
-                                    logger,
-                                    continueOutput
-                                        ? std::optional(state.history.at(
-                                              size_t(iDomain)))
-                                        : std::nullopt,
-                                    std::move(retain),
-                                    std::move(bndSinks));
-                        }); });
-            Json localDomains = Json::array();
-            for (index iDomain = 0; iDomain < domains; ++iDomain)
-                if (simulation.Local(iDomain) &&
-                    simulation.Placement().DomainRank(iDomain) == 0)
-                {
-                    const auto &domain = simulation.GetDomain(iDomain);
-                    Json bndList = Json::array();
+                localDomains = Json::array();
+                Visit([&](index iDomain, Domain &domain)
+                      {
+                    std::function<void(const CsvRow &)> retain;
+                    if (control)
+                        retain = [this, iDomain](const CsvRow &row)
+                        { control->RetainHistory(iDomain, row); };
+                    std::vector<BoundaryFluxSinkConfig> bndSinks;
+                    bndSinks.reserve(boundarySpecs[size_t(iDomain)].size());
                     for (const auto &spec : boundarySpecs[size_t(iDomain)])
-                        bndList.push_back({{"zone", spec.zone},
-                                           {"rawName", spec.rawName},
-                                           {"canonicalName", spec.canonicalName},
-                                           {"csv", plan.BoundaryIntegrationBare(iDomain, spec.canonicalName) + ".csv"},
-                                           {"sign", "negative_outward_rhs_flux"}});
-                    localDomains.push_back(
-                        {{"index", iDomain},
-                         {"name", domain.Name()},
-                         {"history", plan.HistoryBare(iDomain) + ".csv"},
-                         {"eventLog", output.eventLog ? Json(output.prefix + "-events-rank" + std::to_string(mpi.rank) + ".log") : Json()},
-                         {"components", EquationComponentNames(
-                                            domain.Equation().Schema())},
-                         {"boundaryIntegrations", std::move(bndList)}});
-                }
+                    {
+                        std::optional<CsvLogPosition> bndResume;
+                        if (continueOutput && size_t(iDomain) < state.boundaryHistory.size())
+                        {
+                            const auto it = state.boundaryHistory[size_t(iDomain)].find(spec.canonicalName);
+                            if (it != state.boundaryHistory[size_t(iDomain)].end())
+                                bndResume = it->second;
+                        }
+                        std::function<void(int, const CsvRow &)> bndRetain;
+                        if (control)
+                            bndRetain = [this, iDomain](int zone, const CsvRow &row)
+                            { control->UpdateBoundaryLatest(iDomain, zone, CsvRowToJson(row)); };
+                        bndSinks.push_back({spec,
+                                            plan.BoundaryIntegrationBare(iDomain, spec.canonicalName),
+                                            bndResume,
+                                            std::move(bndRetain)});
+                    }
+                    progress[size_t(iDomain)] =
+                        std::make_unique<ProgressOutputController>(
+                            domain.Equation().Schema(), output,
+                            domains == 1 ? std::string{} : domain.Name(), plan.HistoryBare(iDomain),
+                            simulation.Placement().DomainRank(iDomain) == 0,
+                            logger,
+                            continueOutput
+                                ? std::optional(state.history.at(
+                                      size_t(iDomain)))
+                                : std::nullopt,
+                            std::move(retain),
+                            std::move(bndSinks));
+                      });
+                for (index iDomain = 0; iDomain < domains; ++iDomain)
+                    if (simulation.Local(iDomain) &&
+                        simulation.Placement().DomainRank(iDomain) == 0)
+                    {
+                        const auto &domain = simulation.GetDomain(iDomain);
+                        Json bndList = Json::array();
+                        for (const auto &spec : boundarySpecs[size_t(iDomain)])
+                            bndList.push_back({{"zone", spec.zone},
+                                               {"rawName", spec.rawName},
+                                               {"canonicalName", spec.canonicalName},
+                                               {"csv", plan.BoundaryIntegrationBare(iDomain, spec.canonicalName) + ".csv"},
+                                               {"sign", "negative_outward_rhs_flux"}});
+                        localDomains.push_back(
+                            {{"index", iDomain},
+                             {"name", domain.Name()},
+                             {"history", plan.HistoryBare(iDomain) + ".csv"},
+                             {"eventLog", output.eventLog ? Json(output.prefix + "-events-rank" + std::to_string(mpi.rank) + ".log") : Json()},
+                             {"components", EquationComponentNames(
+                                                domain.Equation().Schema())},
+                             {"boundaryIntegrations", std::move(bndList)}});
+                    } });
             const auto manifestDomains = GatherJsonArrays(mpi, localDomains);
             MPI::LocalStage(mpi, [&]
                             {

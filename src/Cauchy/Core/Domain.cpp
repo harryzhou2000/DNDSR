@@ -72,11 +72,11 @@ namespace DNDS::Cauchy
         _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
         _state.separateInitial = _sourceStrang || _problem.finiteVolume.HasRANSWallFunctionTargets();
         // Owned read scopes may coexist with a retained accepted-state reader.
-        // Drain earlier engine work, then queue both copies on the same lane.
+        // Observe the admitted compute prefix and queue both copies on that lane.
         // Trial initialization is an explicit publication boundary before the
         // method may take immediate reconstruction/history reservations.
         {
-            _execution.Synchronize();
+            _execution.ComputeStream().Record().WaitHost();
             EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.accepted);
             // Establish the constraints on the new trial before taking any
             // immutable time-history or rate bindings. A fresh checkpoint may
@@ -84,7 +84,7 @@ namespace DNDS::Cauchy
             _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
                                                         _state.trial, _state.time);
             EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.trial);
-            _execution.Synchronize();
+            _execution.ComputeStream().Record().WaitHost();
         }
         _lastFallbacks = 0;
         _lastAlpha = _lastBeta = 1;
@@ -100,7 +100,7 @@ namespace DNDS::Cauchy
             ChemicalHalfStep(_state.accepted, _state.trial, .5 * dt);
             {
                 EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.trial);
-                _execution.Synchronize();
+                _execution.ComputeStream().Record().WaitHost();
             }
             // Euler's physical split does not reuse multistep transport
             // history across source jumps. Accepted split history is empty.
@@ -111,7 +111,7 @@ namespace DNDS::Cauchy
     void Domain::ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt)
     {
         {
-            _execution.Synchronize();
+            _execution.ComputeStream().Record().WaitHost();
             const auto &workers = _execution.ChemicalWorkers();
             DNDS_check_throw_info(_problem.equation.HasMixture() && workers, "chemical source step requires its explicit mixture worker");
             AdvanceChemicalSource(_problem.finiteVolume.Metrics(), _problem.equation, input, output, *workers, dt, _reactorControls);
@@ -126,7 +126,7 @@ namespace DNDS::Cauchy
         ChemicalHalfStep(_state.trial, _state.initial, .5 * _state.trialDt);
         {
             EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.initial);
-            _execution.Synchronize();
+            _execution.ComputeStream().Record().WaitHost();
         }
         if (!LocalAdmissible(_state.trial))
             return StepResult::Rejected("chemical source candidate is inadmissible");
@@ -427,7 +427,7 @@ namespace DNDS::Cauchy
     void Domain::SampleHistory(HistorySample &row, bool bounds, const DomainSettings *profile)
     {
         auto &exec = _execution;
-        exec.Synchronize();
+        exec.ComputeStream().Record().WaitHost();
         row.member = true;
         auto &state = _state.accepted;
         const auto &fv = Discretization();
@@ -436,7 +436,7 @@ namespace DNDS::Cauchy
             exec.stateDiagnostics.emplace(fv.Metrics(), _problem.equation, exec.ComputeStream().Context(),
                                           exec.ChemicalWorkers(), fv.Reductions());
         auto &v = row.diagnostics;
-        v = exec.stateDiagnostics->Evaluate(exec.Engine(), exec.ComputeStream(), state, rhs ? *rhs : state);
+        v = exec.stateDiagnostics->Evaluate({exec.Engine(), exec.ComputeStream()}, state, rhs ? *rhs : state);
         row.residualAvailable = bool(rhs);
         v[8] = fv.LastReconstructionIterations(*exec.workspace);
         v[9] = fv.LastReconstructionUpdate(*exec.workspace);
@@ -463,10 +463,10 @@ namespace DNDS::Cauchy
             StateDiagnostics diagnostics(fv.Metrics(), _problem.equation, _execution.ComputeStream().Context(),
                                          _execution.ChemicalWorkers(), fv.Reductions());
             diagnostics.PrepareBounds();
-            return diagnostics.LocalBounds(_execution.Engine(), _execution.ComputeStream(), _state.trial);
+            return diagnostics.LocalBounds({_execution.Engine(), _execution.ComputeStream()}, _state.trial);
         }
         PrepareStateBounds();
-        return _execution.stateDiagnostics->LocalBounds(_execution.Engine(), _execution.ComputeStream(), trial ? _state.trial : _state.accepted);
+        return _execution.stateDiagnostics->LocalBounds({_execution.Engine(), _execution.ComputeStream()}, trial ? _state.trial : _state.accepted);
     }
 
     std::vector<real> Domain::MeasureStateBounds(bool trial)
@@ -484,7 +484,7 @@ namespace DNDS::Cauchy
     {
         if (zones.empty())
             return {};
-        _execution.Synchronize();
+        _execution.ComputeStream().Record().WaitHost();
         if (_immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
             return _immersed->alternate->volume.LocalBoundaryFluxIntegrals(*_immersed->alternate->workspace, zones, _execution.ComputeStream());
         return _problem.finiteVolume.LocalBoundaryFluxIntegrals(*_execution.workspace, zones, _execution.ComputeStream());
@@ -496,7 +496,7 @@ namespace DNDS::Cauchy
             return {};
         if (!_stepClaim)
             EnsureEndpointFlux();
-        _execution.Synchronize();
+        _execution.ComputeStream().Record().WaitHost();
         if (_immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
             return _immersed->alternate->volume.LastBoundaryFluxIntegrals(*_immersed->alternate->workspace, zones, _execution.ComputeStream());
         return _problem.finiteVolume.LastBoundaryFluxIntegrals(*_execution.workspace, zones, _execution.ComputeStream());

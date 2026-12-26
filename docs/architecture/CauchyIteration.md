@@ -210,8 +210,11 @@ the correction-boundary stop request and each session's iteration publication.
 
 ## Independent implicit matrices
 
-For multidomain solves, `perDomain` selects
-separate Jacobians and independent linear stopping decisions.
+The `perDomain` policy gives each domain its own Jacobian and linear stopping
+decision. A simulation uses the same group controller for one or many
+independent implicit systems. Direct construction of a standalone `Domain`
+keeps that domain's solver checks even when the caller supplies settings
+resolved by a simulation.
 [Linear preparation](CauchyImplicit.md#independent-linear-preparation)
 binds solver inputs at initialization and redistribution. The group
 prepares all correcting rows, including the local positivity forecasts,

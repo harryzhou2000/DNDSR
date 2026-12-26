@@ -173,7 +173,9 @@ namespace DNDS::Cauchy
                 (!_state.timeStepper || _state.timeStepper->HasPendingTrial()),
             "domain has no complete candidate");
         auto data = std::make_unique<CandidateReservation::Data>(*this);
-        _execution.Synchronize();
+        // The stage controller retired the transfers. Only outstanding
+        // compute leases can still prevent candidate reservation.
+        _execution.ComputeStream().Record().WaitHost();
         try
         {
             data->destination =
