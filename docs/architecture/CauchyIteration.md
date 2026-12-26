@@ -239,7 +239,9 @@ held means fixed while their donors remain available. The endpoint consumes
 the intermediate rate from this iteration. With
 `stageFrozen` coupling both stage packets remain fixed. With
 `nonlinearIteration` the policy posts a separate refresh for each slot.
-[DITR callbacks](../../src/Cauchy/Core/Domain_ImplicitStep.cpp) · [Policy ordering](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
+[DITR storage and rate evaluation](DITR.md#ownership-and-execution-contract)
+· [Stage bindings](../../src/Cauchy/Core/Domain_ImplicitStep.cpp)
+· [Policy ordering](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
 
 ## Spatial evaluation and halo dependencies
 

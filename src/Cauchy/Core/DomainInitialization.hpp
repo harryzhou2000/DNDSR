@@ -18,11 +18,19 @@ namespace DNDS::Cauchy
             Diagnostics::SetupProgress progress;
             real *seconds;
         };
+        static void BindImmersed(Domain &);
+        static DomainCoupledStageOperator BuildMiddle(Domain &, EquationDofs &, const DomainSettings &);
         static void BindImplicit(Domain &, const DomainSettings &);
         static void Complete(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,
                              const std::vector<Input> &, const std::vector<index> &membership, bool gauges, bool nccl);
 
     public:
+        /// The moving IBM provider is the only stage-dependent geometry.
+        /// Fixed-support stages validate the identity prepared at setup.
+        static void BindStage(Domain &);
+        /// Private to a setup or detached restart transaction. Publish this
+        /// bundle together with the prepared time stepper.
+        static std::optional<DomainCoupledStageOperator> PrepareMiddle(Domain &, EquationTimeStepper &, const DomainSettings &);
         /// Reuse solver binding after a migration has transferred the
         /// gauge and all time controls on its provider group.
         static void Rebind(Domain &, const DomainSettings &);

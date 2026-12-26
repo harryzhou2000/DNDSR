@@ -90,7 +90,6 @@ namespace DNDS::Cauchy
         bool AcceptsCappedRate() const;
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
-        void PrepareImmersedStage();
         std::vector<ImmersedLoads> ObserveImmersed(const std::vector<std::optional<index>> &bodies,
                                                    std::vector<ImmersedSiteObservation> *rows = nullptr);
         NonlinearSolver &StageSolver(int stage) const;
@@ -114,7 +113,9 @@ namespace DNDS::Cauchy
         [[nodiscard]] StepResult FinishChemicalStep();
         void PublishTrial(real time, StateEpoch epoch);
         void PrepareImplicit(const DomainSettings &settings, const TimeSettings &time, int groupRank);
-        void PrepareGroupOperators(bool resume);
+        DomainStageGroup DescribeStage();
+        void SeedStage(const DomainStageGroup &);
+        void SeedMiddle(bool resume);
         NonlinearSession CreateCoupledNonlinearSession(
             bool resume);
         NonlinearSolveControl ProgressControl();

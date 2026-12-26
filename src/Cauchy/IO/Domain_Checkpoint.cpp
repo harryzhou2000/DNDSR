@@ -82,7 +82,11 @@ namespace DNDS::Cauchy
         _state.internalResume = false;
         _state.stageGroup.reset();
         if (checkpoint.stepper)
+        {
             _state.timeStepper.swap(checkpoint.stepper);
+            _coupledMiddle.swap(checkpoint.middle);
+            _execution.coupledPreparedTrial = std::numeric_limits<uint64_t>::max();
+        }
         _state.lastAcceptedDt = checkpoint.lastDt;
         if (checkpoint.pressureComponents)
             _state.pressureComponents.swap(checkpoint.pressureComponents);
@@ -141,8 +145,8 @@ namespace DNDS::Cauchy
                                   "DITR internal checkpoint lacks midpoint reconstruction");
             auto &middle = _state.timeStepper->GroupState(
                 _state.timeStepper->ActiveGroup(), _state.trial, 0);
-            _coupledMiddle = _execution.coupledFactory(middle);
-            _execution.coupledMiddleOwner = middle.PhysicalField(0).Owned().SharedStorage();
+            DNDS_check_throw_info(_coupledMiddle && _coupledMiddle->owner == middle.PhysicalField(0).Owned().SharedStorage(),
+                                  "checkpoint DITR storage differs from prepared solver");
             if (polynomial)
                 _problem.finiteVolume.RestoreReconstructionState(*_coupledMiddle->state, *checkpoint.middleWarm,
                                                                  *checkpoint.middleFinal,

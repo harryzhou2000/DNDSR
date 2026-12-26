@@ -107,7 +107,7 @@ namespace DNDS::Cauchy
             }
         if (source._coupledMiddle && _state.stageGroup)
         {
-            PrepareGroupOperators(true);
+            DomainInitialization::BindStage(*this);
             _problem.finiteVolume.TransferReconstruction(*_coupledMiddle->state, *source._coupledMiddle->state, transfer);
             _execution.coupledPreparedTrial = source._execution.coupledPreparedTrial;
         }

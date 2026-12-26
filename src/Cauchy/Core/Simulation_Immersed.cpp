@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Simulation.hpp"
 #include "ImmersedExecution.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
@@ -48,7 +49,6 @@ namespace DNDS::Cauchy
             if (domain._immersed->alternate)
             {
                 domain._coupledMiddle.reset();
-                domain._execution.coupledMiddleOwner.reset();
             }
             domain._immersed.reset();
         }
@@ -140,35 +140,33 @@ namespace DNDS::Cauchy
         return next;
     }
 
-    void Domain::PrepareImmersedStage()
+    void DomainInitialization::BindImmersed(Domain &domain)
     {
-        const auto &group = *_state.stageGroup;
-        // The controller and the coupled-session constructor can both
-        // request this same DITR group. Keep its bound middle operator.
-        if (group.coupledStages == 2 && _immersed->alternate)
+        const auto &group = *domain._state.stageGroup;
+        if (group.coupledStages == 2 && domain._immersed->alternate)
             return;
-        _immersed->alternate.reset();
+        domain._immersed->alternate.reset();
         if (!group.implicit)
             return;
         const int stage = group.coupledStages == 2 ? 0 : group.stage;
-        const auto &binding = _immersed->stages.at(stage);
+        const auto &binding = domain._immersed->stages.at(stage);
         if (!binding.geometry)
             return;
-        auto &state = _state.timeStepper->GroupState(group, _state.trial, 0);
-        const auto &settings = _problem.finiteVolume.Settings();
-        auto fv = _problem.finiteVolume.WithImmersedStage(*binding.geometry);
-        auto workspace = fv.BuildWorkspace(state, _execution.ChemicalWorkers(),
+        auto &state = domain._state.timeStepper->GroupState(group, domain._state.trial, 0);
+        const auto &settings = domain._problem.finiteVolume.Settings();
+        auto fv = domain._problem.finiteVolume.WithImmersedStage(*binding.geometry);
+        auto workspace = fv.BuildWorkspace(state, domain._execution.ChemicalWorkers(),
                                            FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, true, true});
         auto reconstruction = fv.BuildReconstructionState(state);
         auto solver = std::make_shared<NonlinearSolver>(fv, state, reconstruction, workspace,
-                                                        _execution.Context(), settings,
-                                                        Algebra::ComponentSelection(state.ComponentNumber(), _ditrComponents),
-                                                        _state.pressureGauge);
-        solver->UpdateImplicitSettings(_implicitControls);
-        _immersed->alternate.emplace(ImmersedExecution::Operator{stage, std::move(fv), std::move(workspace),
-                                                                 std::move(reconstruction), std::move(solver)});
+                                                        domain._execution.Context(), settings,
+                                                        Algebra::ComponentSelection(state.ComponentNumber(), domain._ditrComponents),
+                                                        domain._state.pressureGauge);
+        solver->UpdateImplicitSettings(domain._implicitControls);
+        domain._immersed->alternate.emplace(ImmersedExecution::Operator{stage, std::move(fv), std::move(workspace),
+                                                                        std::move(reconstruction), std::move(solver)});
         if (group.coupledStages == 2)
-            _immersed->middleResidual.emplace(EquationDofOperations::NewVector(state));
+            domain._immersed->middleResidual.emplace(EquationDofOperations::NewVector(state));
     }
 
     NonlinearSolver &Domain::StageSolver(int stage) const

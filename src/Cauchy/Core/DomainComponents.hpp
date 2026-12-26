@@ -87,19 +87,14 @@ namespace DNDS::Cauchy
         std::array<real, 2> times{};
     };
 
-    /// Two-stage nonlinear operator bundle consumed by the registered DITR
-    /// update policy. Durable midpoint/end reconstruction state remains owned
-    /// by Domain/time-method storage; these callables are synchronous borrows.
+    /// Prepared DITR midpoint. The owner supplies the solver and the
+    /// reconstruction binding together. Corrections use the same controller
+    /// as endpoint rows, with no stored callback that can start a solve.
     struct DomainCoupledStageOperator
     {
-        std::function<NonlinearIterationReport(
-            const ODE::CoupledStageEquation<EquationDofs> &,
-            const EquationDofs &, real)>
-            correct;
-        std::function<std::pair<int, real>()> reconstruction;
+        Runtime::ArrayStorage::Shared owner;
         std::function<void(const BoundaryInputs &)> bindBoundary;
         std::shared_ptr<FiniteVolume::ReconstructionState> state;
-        std::function<void(const ImplicitSettings &)> updateSettings;
         std::shared_ptr<NonlinearSolver> solver;
         std::shared_ptr<PolynomialMultigrid> multigrid;
     };
@@ -137,9 +132,6 @@ namespace DNDS::Cauchy
         std::optional<EquationDofs> timePPResidual;
         std::shared_ptr<DomainInterfaceState> interfaces =
             std::make_shared<DomainInterfaceState>();
-        std::function<DomainCoupledStageOperator(EquationDofs &)>
-            coupledFactory;
-        Runtime::ArrayStorage::Shared coupledMiddleOwner;
         uint64_t coupledPreparedTrial = std::numeric_limits<uint64_t>::max();
         std::optional<EquationDofs> coupledResidual;
         /// DITR retains two rates across alternating corrections. Their source

@@ -95,41 +95,6 @@ namespace DNDS::Cauchy
                 ditr ? NonlinearDetail::ResidualObservation::AfterUpdate
                      : NonlinearDetail::ResidualObservation::BeforeUpdate,
                 ditr});
-        _execution.coupledFactory = [this, settings](EquationDofs &middle)
-        {
-            const auto *op = _immersed && _immersed->alternate ? &*_immersed->alternate : nullptr;
-            const auto reconstruction = op ? op->reconstruction : _problem.finiteVolume.BuildReconstructionState(middle);
-            // DITR can share scratch across sequential visits to the same
-            // support. A distinct middle mask owns its reconstruction,
-            // solver and workspace for the duration of the coupled solve.
-            const auto workspace = _execution.workspace;
-            const auto solver = op ? op->solver : std::make_shared<NonlinearSolver>(_problem.finiteVolume, middle, reconstruction, workspace, _execution.Context(), settings, Algebra::ComponentSelection(middle.ComponentNumber(), _ditrComponents), _state.pressureGauge);
-            std::shared_ptr<PolynomialMultigrid> multigrid;
-            if (settings.implicit.multigrid.levels)
-                multigrid = std::make_shared<PolynomialMultigrid>(
-                    _problem.finiteVolume, middle, *solver, _execution.Context(), settings);
-            return DomainCoupledStageOperator{
-                [this, solver, multigrid](const auto &equation, const auto &rate, real cfl)
-                {
-                    const auto &c = equation.coefficients;
-                    _state.progressTime = c.time;
-                    SetTimeStage(equation.coupledStage);
-                    NonlinearSolveControl correction{1, cfl};
-                    correction.queuedPublication = true;
-                    correction.iterationOrdinal = _state.coupledNonlinear->iteration + 1;
-                    return multigrid ? multigrid->ApplyCycle(equation.resOther, c.inverseDt, c.rhsScale, c.time, equation.coupledStage, cfl, std::cref(rate), _execution.StageDerivative(0))
-                                     : solver->CorrectOnce(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time,
-                                                           equation.coupledStage, correction, std::cref(rate), _execution.StageDerivative(0));
-                },
-                [solver]
-                { return solver->ReconstructionStats(); },
-                multigrid ? multigrid->PrepareBoundaryInputBinding()
-                          : std::function<void(const BoundaryInputs &)>{},
-                reconstruction,
-                [solver](const ImplicitSettings &updated)
-                { solver->UpdateImplicitSettings(updated); },
-                solver, multigrid};
-        };
         {
             // The ODE driver checks local bindings. Peers agree at the
             // enclosing stage boundary, never inside a method callback.
@@ -167,6 +132,7 @@ namespace DNDS::Cauchy
         if (settings.implicit.multigrid.levels)
             execution.multigrid = std::make_unique<PolynomialMultigrid>(
                 fv, state.trial, *execution.implicit, execution.Context(), settings);
+        domain._coupledMiddle = PrepareMiddle(domain, *state.timeStepper, settings);
     }
     void Domain::UpdateImplicitSettings(const ImplicitSettings &settings)
     {
@@ -187,8 +153,8 @@ namespace DNDS::Cauchy
             _execution.nonlinearSetup->settings = _implicitControls;
         if (_execution.implicit)
             _execution.implicit->UpdateImplicitSettings(_implicitControls);
-        if (_coupledMiddle && _coupledMiddle->updateSettings)
-            _coupledMiddle->updateSettings(_implicitControls);
+        if (_coupledMiddle)
+            _coupledMiddle->solver->UpdateImplicitSettings(_implicitControls);
     }
 
     void Domain::CopyImmersedInitialRate(EquationDofs &rate, real time)
@@ -289,22 +255,58 @@ namespace DNDS::Cauchy
             }
         }
     }
-    void Domain::PrepareGroupOperators(bool resume)
+    std::optional<DomainCoupledStageOperator> DomainInitialization::PrepareMiddle(
+        Domain &domain, EquationTimeStepper &stepper, const DomainSettings &settings)
     {
-        if (_immersed)
-            PrepareImmersedStage();
-        if (!_state.stageGroup || _state.stageGroup->coupledStages != 2)
+        if (stepper.CoupledStageNumber() != 2 || (settings.immersedWall.enabled && !settings.immersedWall.Stationary()))
+            return {};
+        auto &middle = stepper.InitializeIntermediate(domain._state.trial);
+        return BuildMiddle(domain, middle, settings);
+    }
+
+    DomainCoupledStageOperator DomainInitialization::BuildMiddle(Domain &domain, EquationDofs &middle, const DomainSettings &settings)
+    {
+        auto &execution = domain._execution;
+        const auto &fv = domain.Discretization();
+        const auto *alternate = domain._immersed && domain._immersed->alternate ? &*domain._immersed->alternate : nullptr;
+        // Sequential equal-support stages can share scratch. A distinct IBM
+        // midpoint has its own numerical support and reconstruction.
+        auto reconstruction = alternate ? alternate->reconstruction : fv.BuildReconstructionState(middle);
+        auto solver = alternate ? alternate->solver : std::make_shared<NonlinearSolver>(fv, middle, reconstruction, execution.workspace, execution.Context(), settings, Algebra::ComponentSelection(middle.ComponentNumber(), domain._ditrComponents), domain._state.pressureGauge);
+        std::shared_ptr<PolynomialMultigrid> hierarchy;
+        if (settings.implicit.multigrid.levels)
+            hierarchy = std::make_shared<PolynomialMultigrid>(fv, middle, *solver, execution.Context(), settings);
+        return DomainCoupledStageOperator{middle.PhysicalField(0).Owned().SharedStorage(),
+                                          hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
+                                          std::move(reconstruction), std::move(solver), std::move(hierarchy)};
+    }
+
+    void DomainInitialization::BindStage(Domain &domain)
+    {
+        auto &state = domain._state;
+        if (!state.stageGroup)
             return;
-        auto &middle = _state.timeStepper->GroupState(
-            *_state.stageGroup, _state.trial, 0);
-        const auto owner = middle.PhysicalField(0).Owned().SharedStorage();
-        if (!_coupledMiddle || _execution.coupledMiddleOwner != owner)
+        if (domain._immersed)
+            BindImmersed(domain);
+        if (state.stageGroup->coupledStages != 2)
+            return;
+        auto &middle = state.timeStepper->GroupState(*state.stageGroup, state.trial, 0);
+        // A moving wall can leave every sampled mask and the tree unchanged.
+        // In that case there is no replacement geometry or ImmersedExecution.
+        // Bind the ordinary midpoint once and reuse it until support changes.
+        const auto &settings = domain.Discretization().Settings();
+        if (!domain._coupledMiddle && settings.immersedWall.enabled && !settings.immersedWall.Stationary())
         {
-            _coupledMiddle = _execution.coupledFactory(middle);
-            _execution.coupledMiddleOwner = owner;
-            _execution.coupledPreparedTrial =
-                std::numeric_limits<uint64_t>::max();
+            domain._coupledMiddle = BuildMiddle(domain, middle, settings);
+            domain._execution.coupledPreparedTrial = std::numeric_limits<uint64_t>::max();
         }
+        DNDS_check_throw_info(domain._coupledMiddle && domain._coupledMiddle->owner == middle.PhysicalField(0).Owned().SharedStorage(),
+                              "time group refers to an unbound DITR midpoint");
+    }
+
+    void Domain::SeedMiddle(bool resume)
+    {
+        DNDS_check_throw_info(_coupledMiddle, "DITR midpoint is not bound");
         if (!resume &&
             _execution.coupledPreparedTrial != _state.trialEpoch.trial)
         {
@@ -319,7 +321,7 @@ namespace DNDS::Cauchy
     }
     NonlinearSession Domain::CreateCoupledNonlinearSession(bool resume)
     {
-        PrepareGroupOperators(resume);
+        DNDS_check_throw_info(_coupledMiddle, "DITR session requires a prepared midpoint");
         auto &endpoint = _state.trial;
         if (!_execution.coupledResidual)
             _execution.coupledResidual.emplace(EquationDofOperations::NewVector(endpoint));
@@ -414,7 +416,7 @@ namespace DNDS::Cauchy
                 norms[j] = _implicitControls.normOrder == 1 ? sum[j] : std::sqrt(sum[j]); },
              [this]
              {
-            const auto a = _coupledMiddle->reconstruction();
+            const auto a = _coupledMiddle->solver->ReconstructionStats();
             const auto b = _execution.implicit->ReconstructionStats();
             return std::make_pair(std::max(a.first, b.first), std::max(a.second, b.second)); },
              [this, prepare, control, finish](int coupledStage, auto &iteration, bool applyCorrection)
@@ -425,15 +427,10 @@ namespace DNDS::Cauchy
                      const auto &c = equation.coefficients;
                      const auto rate = _state.timeStepper->CachedRate(*_state.stageGroup);
                      DNDS_check_throw_info(rate, "DITR update requires its method rate");
-                     NonlinearIterationReport work;
-                     if (coupledStage == 0)
-                         work = _coupledMiddle->correct(equation, *rate, iteration.pseudoCFL);
-                     else if (_execution.multigrid)
-                         work = _execution.multigrid->ApplyCycle(equation.resOther, c.inverseDt, c.rhsScale, c.time,
-                                                                 coupledStage, iteration.pseudoCFL, rate, _execution.StageDerivative(1));
-                     else
-                         work = _execution.implicit->CorrectOnce(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time,
-                                                                 coupledStage, control(iteration), rate, _execution.StageDerivative(1));
+                     auto &solver = coupledStage == 0 ? *_coupledMiddle->solver : *_execution.implicit;
+                     auto *hierarchy = coupledStage == 0 ? _coupledMiddle->multigrid.get() : _execution.multigrid.get();
+                     const auto derivative = _execution.StageDerivative(coupledStage);
+                     const auto work = hierarchy ? hierarchy->ApplyCycle(equation.resOther, c.inverseDt, c.rhsScale, c.time, coupledStage, iteration.pseudoCFL, rate, derivative) : solver.CorrectOnce(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time, coupledStage, control(iteration), rate, derivative);
                      NonlinearDetail::AccumulateWork(iteration, work);
                  }
                  finish(coupledStage, iteration, applyCorrection);

@@ -206,6 +206,21 @@ namespace DNDS::ODE
         /// Serialized group count: DIRK tableau stages, otherwise one group.
         int GroupNumber() const { return _dirk ? _dirk->StageNumber() : 1; }
         int CoupledStageNumber() const { return _ditr ? 2 : 1; }
+
+        /// Bind storage-dependent operators before the first trial. A fresh
+        /// midpoint has no physical value until BeginStep. Seed its existing
+        /// allocation for providers that validate their initial state. The
+        /// caller must preserve the binding. This creates no rate or history.
+        Field &InitializeIntermediate(const Field &seed)
+        {
+            DNDS_check_throw_info(_ditr && !_pending && !_stagesActive && !_stagePrepared && !_stageGeneration,
+                                  "intermediate setup requires a fresh coupled stepper");
+            Check(seed);
+            auto &middle = _ditr->IntermediateState();
+            Operations::RequireDistinct(middle, seed);
+            _operations.Copy(middle, seed);
+            return middle;
+        }
         /// Physical spatial rate at a completed coupled update. Both rates
         /// are retained by the method. A singular mass operator can require
         /// separate constraint norms even when I+H already meets its target.

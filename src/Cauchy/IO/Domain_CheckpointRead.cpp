@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Implicit/ScalarPressureControl.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
@@ -458,6 +459,8 @@ namespace DNDS::Cauchy
             checkpoint->lastDt = lastDt;
             checkpoint->epoch.acceptedStep = uint64_t(step);
             checkpoint->stepper = std::move(restoredStepper);
+            if (checkpoint->stepper)
+                checkpoint->middle = DomainInitialization::PrepareMiddle(*this, *checkpoint->stepper, Discretization().Settings());
             checkpoint->equationGuess = std::move(guess);
             checkpoint->limitedVRHistory = std::move(mappedLimitedVRHistory);
             return checkpoint;
@@ -523,6 +526,8 @@ namespace DNDS::Cauchy
         checkpoint->lastDt = lastDt;
         checkpoint->epoch.acceptedStep = uint64_t(step);
         checkpoint->stepper = std::move(restoredStepper);
+        if (checkpoint->stepper)
+            checkpoint->middle = DomainInitialization::PrepareMiddle(*this, *checkpoint->stepper, Discretization().Settings());
         checkpoint->equationGuess = std::move(guess);
         checkpoint->limitedVRHistory = std::move(mappedLimitedVRHistory);
         return checkpoint;

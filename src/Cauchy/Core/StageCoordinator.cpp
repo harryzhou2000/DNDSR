@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
@@ -44,7 +45,7 @@ namespace DNDS::Cauchy
     {
         std::vector<DomainStageGroup> prepared(Size());
         Visit([&](size_t i, Domain &d)
-              { prepared[i] = d.PrepareGroup(); });
+              { prepared[i] = d.DescribeStage(); });
         auto group = prepared.front();
         if (!_single)
         {
@@ -59,6 +60,14 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(local.stage == group.stage && local.coupledStages == group.coupledStages &&
                                       local.implicit == group.implicit && local.times == group.times,
                                   "domain time-group descriptions differ"); });
+        // All local time groups have the agreed shape. Geometry-dependent
+        // stage providers can now bind changed storage. No solver is created
+        // during a local domain visit or from a correction callback.
+        for (size_t i = 0; i < Size(); ++i)
+            if (auto *domain = At(i))
+                DomainInitialization::BindStage(*domain);
+        Visit([&](size_t i, Domain &d)
+              { d.SeedStage(prepared[i]); });
         return group;
     }
 

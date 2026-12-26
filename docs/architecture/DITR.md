@@ -39,12 +39,21 @@ the initial guess or last refreshed rate for that stage. Correction operators
 can consume it while separately refreshing spectral auxiliary values and
 chemical-Jacobian samples, without another reconstruction or chemical-rate pass.
 
-Callbacks may refresh ghosts but preserve owned rate-input values, bindings,
-other-stage inputs and forcing. Version/binding checks stay outside hot loops.
-The controller serializes calls, agrees ordering and coordinates failures before
-MPI. Callbacks complete outputs before returning and retain no temporary raw
-views. Outputs guarantee owned values only. The equation operations use the
-domain compute stream. A host observation must wait for its producing work.
+The ODE method asks the controller to evaluate a rate for a specified state,
+time and stage. It makes the same request for both stages. Cauchy prepares
+the spatial inputs together, coordinates the halo exchanges, then publishes
+the rates through the ODE completion callbacks. These callbacks preserve
+owned input values, bindings, other-stage inputs and forcing. Version checks
+stay outside hot loops. The equation operations use the rank compute stream.
+A host observation waits for its producing work.
+
+Midpoint solver setup is a separate operation. For a fixed support,
+`DomainInitialization` binds the solver to the method's intermediate storage
+before stepping. The initialization copy gives providers admissible values
+for validation. It produces no physical history. A restart prepares a
+replacement binding with the detached stepper before publication. For
+moving IBM, stage geometry can change the support. The stage controller
+prepares that binding once the stage geometry is known.
 
 The midpoint and endpoint have independent states, rates, source derivatives
 and durable reconstruction coefficients. Their serialized corrections share

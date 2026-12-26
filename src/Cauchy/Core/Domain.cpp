@@ -290,6 +290,14 @@ namespace DNDS::Cauchy
     }
     DomainStageGroup Domain::PrepareGroup()
     {
+        auto group = DescribeStage();
+        DomainInitialization::BindStage(*this);
+        SeedStage(group);
+        return group;
+    }
+
+    DomainStageGroup Domain::DescribeStage()
+    {
         _execution.Context().ClearEvaluationDependency();
         DNDS_check_throw_info(
             _stepClaim && _state.coordinatedStage < GroupNumber() &&
@@ -309,13 +317,19 @@ namespace DNDS::Cauchy
             group.coupledStages = prepared.coupledStages;
             group.implicit = prepared.implicit;
             group.times = prepared.times;
-            PrepareGroupOperators(_state.internalResume);
         }
         else
         {
             static constexpr real times[]{0, 1, .5};
             group.times[0] = _state.time + times[group.stage] * _state.trialDt;
         }
+        return group;
+    }
+
+    void Domain::SeedStage(const DomainStageGroup &group)
+    {
+        if (group.coupledStages == 2)
+            SeedMiddle(_state.internalResume);
         if (!_state.internalResume)
         {
             // Single-stage guesses and explicit stages need the wall targets
@@ -333,7 +347,6 @@ namespace DNDS::Cauchy
             if (!op && group.coupledStages == 2)
                 _problem.finiteVolume.BeginLimitedVRStage(*_coupledMiddle->state);
         }
-        return group;
     }
 
     std::optional<NonlinearSession> Domain::PrepareGroupSolve()
