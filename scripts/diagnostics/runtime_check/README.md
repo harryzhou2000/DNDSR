@@ -250,7 +250,11 @@ inventory for Plan 44. It merges Clang canonical declaration USRs across
 all translation units passed in one invocation; pass all defining TUs from
 one build configuration together. Use `-p <compile-database-directory>` and
 source paths, or compiler arguments after `--`. `--root-filter=<substring>`
-limits roots by qualified name. The defaults include Cauchy Domain methods
+limits roots by qualified name. Repeat `--root-file=<path>` to select
+definitions by exact reported file path before graph traversal. Other
+parsed files remain available as providers. This prevents a nearer
+unrelated root from masking a shared helper in a focused check.
+The defaults include Cauchy Domain methods
 and definitions in Cauchy Discretization and Operators files. Public
 standalone adapters and distributed controllers in mixed files require
 individual review. Mark additional entry points
@@ -295,7 +299,7 @@ agreement after the loop is legal. This check runs independently of
 
 The host CI command checks this driver in a single graph spanning FV
 construction, placement, workspace creation, wall buffer preparation,
-station search and Runtime binding. It verifies compile commands and
+station search, Runtime binding and grouped route construction. It verifies compile commands and
 provider definitions, since an unparsed helper can otherwise break a
 witness chain. The same scan checks the annotated local station operators
 for recognized effects and capabilities. It requires both the host column

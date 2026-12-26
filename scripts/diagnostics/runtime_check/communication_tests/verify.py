@@ -22,6 +22,13 @@ assert missing.returncode == 2 and 'SUMMARY ' not in missing.stdout, (missing.st
 # roots reach remote(), so check the precise route in its own invocation.
 direct = run('--fail-on-findings', '--root-filter=forbidden')
 assert direct.returncode == 1 and 'via ' + a + ':5:' in direct.stdout, direct.stdout
+# Make remote itself a second root in the provider TU. File selection
+# must preserve the wall caller's path through it while leaving that TU
+# available as a provider.
+selected = run('--fail-on-findings', '--additional-root=remote', '--root-file=' + a)
+assert selected.returncode == 1 and 'ROOT ' + b + ':' not in selected.stdout, selected.stdout
+assert 'EFFECT ' + b + ':2:' in selected.stdout and '[root remote]' not in selected.stdout, selected.stdout
+assert run('--fail-on-findings', '--root-file=' + a + '.missing').returncode == 2
 assert 'UNKNOWN ' + a + ':6:' in r.stdout, r.stdout
 assert 'implicit destructor: Guard' in r.stdout, r.stdout
 r = run('--fail-on-findings', '--root-filter=instance')

@@ -49,12 +49,18 @@ def check_group_callbacks(args, commands):
         directory / 'FiniteVolume_RHSQueued.cpp': ns + 'FiniteVolume::Workspace::PrepareWallBuffers',
         Path('src/Cauchy/Boundary/WallRaySearch.cpp'): ns + 'WallModel::BuildWallRayBatch',
         Path('src/DNDS/Runtime/Communication/RowTransfer.cpp'): 'DNDS::Runtime::FixedBindingBatch::Prepare',
+        Path('src/DNDS/Runtime/Communication/RowTransfer_Route.cpp'): 'DNDS::Runtime::RowTransferPlan::KnownGroups',
+    }
+    wall_files = {
+        directory / 'FiniteVolume_HostWallColumns.cpp': '::HostWallColumns::HostWallColumns',
+        Path('src/Cauchy/Boundary/WallRaySearch.cpp'): '::Rays::March',
     }
     sources = [str(checked_source(commands, path)) for path in providers]
     # A coordinator may wait after posting the entire batch. Restrict the
     # prohibition to the loop. Phase records check definition coverage only.
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=2',
                              '--forbid-loop-waits=DNDS::Geom::Setup::PrepareGroups',
+                             *('--root-file=' + str(path.resolve()) for path in wall_files),
                              *('--phase-owner=' + name for name in providers.values()),
                              '-p', str(args.database.resolve()), *sources], text=True, stdout=subprocess.PIPE)
     lines = result.stdout.splitlines()
@@ -74,18 +80,15 @@ def check_group_callbacks(args, commands):
     # A helper can accidentally take a provider even without using it.
     # Also inspect the annotated local wall operators, including constructors
     # reached through standard-library factories outside the parsed graph.
-    wall_files = {
-        directory / 'FiniteVolume_HostWallColumns.cpp': '::HostWallColumns::HostWallColumns',
-        Path('src/Cauchy/Boundary/WallRaySearch.cpp'): '::Rays::March',
-    }
     local = set()
     for path, required in wall_files.items():
         roots = {line.split(' ', 2)[2] for line in lines if line.startswith(f'ROOT {path.resolve()}:')}
         if not any(name.endswith(required) for name in roots):
             raise ValueError(f'missing local operator {required} in {path}')
         local.update(roots)
-    effects = [line for line in lines if line.startswith('EFFECT ') and
-               any(line.endswith(f'[root {name}]') for name in local)]
+    # The graph is seeded solely by the wall operators. A shared helper can
+    # have just one shortest witness, irrespective of how many roots use it.
+    effects = [line for line in lines if line.startswith('EFFECT ')]
     for effect in effects:
         print(effect)
     print(f'WALL-OPERATORS roots={len(local)} effects={len(effects)}')

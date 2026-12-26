@@ -27,6 +27,7 @@ static llvm::cl::opt<bool> annotatedOnly("annotated-only", llvm::cl::desc("Seed 
 static llvm::cl::list<std::string> inspectHeaders("inspect-system-header", llvm::cl::desc("Also traverse definitions in this system header basename (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::desc("Also seed functions or lexical lambda names containing this string"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
+static llvm::cl::list<std::string> rootFiles("root-file", llvm::cl::desc("Only seed definitions in this exact source path (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> loopOwners("loop-owner", llvm::cl::desc("Review loops in matching coordinator functions for paths to blocking calls"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> forbiddenLoops("forbid-loop-waits", llvm::cl::desc("Reject paths from a loop in this exact qualified function to a known wait (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> phaseOwners("phase-owner", llvm::cl::desc("Review direct calls in a coordinator by qualified name or name suffix (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
@@ -174,7 +175,12 @@ public:
                                             (file.find("Operators") != std::string::npos || file.find("Discretization/") != std::string::npos));
         const bool requested = std::any_of(additionalRoots.begin(), additionalRoots.end(), [&](const auto &pattern)
                                            { return !pattern.empty() && node.name.find(pattern) != std::string::npos; });
-        bool root = (annotated || requested || (!annotatedOnly && defaultRoot)) && (filter.empty() || node.name.find(filter) != std::string::npos);
+        // Restrict seeds before finding shortest paths. Filtering the printed
+        // witnesses afterwards loses a shared callee to a nearer unrelated root.
+        const bool selected = rootFiles.empty() || std::any_of(rootFiles.begin(), rootFiles.end(), [&](const auto &path)
+                                                               { return file.compare(0, path.size(), path) == 0 && file.size() > path.size() && file[path.size()] == ':'; });
+        const bool root = selected && (annotated || requested || (!annotatedOnly && defaultRoot)) &&
+                          (filter.empty() || node.name.find(filter) != std::string::npos);
         node.root |= root;
         if (root)
         {
