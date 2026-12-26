@@ -249,7 +249,7 @@ namespace DNDS::Cauchy
         {
             DNDS_check_throw_info(slots.size() == 1 && slots.front().domain, "immersed output needs its owning domain");
             observation->wall = std::make_shared<PreparedImmersedWall>(
-                slots.front().domain->CaptureImmersedWall(false, observation->wallSequence));
+                CaptureImmersedWall(*slots.front().domain, false, observation->wallSequence));
         }
         control.LocalStage([&]
                            {
@@ -296,7 +296,7 @@ namespace DNDS::Cauchy
             if (!slots[i].bodies.empty())
             {
                 DNDS_check_throw_info(slots.size() == 1, "immersed loads require a single domain");
-                for (const auto &loads : d.ObserveImmersed(slots[i].bodies))
+                for (const auto &loads : ObserveImmersed(d, slots[i].bodies))
                     for (int k = 0; k < 3; ++k)
                         v[5 + k] += loads.pressureForce[k] + loads.viscousForce[k];
             }

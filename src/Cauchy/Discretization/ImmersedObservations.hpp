@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ImmersedDiagnostics.hpp"
+#include "DNDS/Runtime/Array/Array.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
 #include <memory>
 #include "CFV/Math/CartesianTaylorBasis.hpp"
@@ -21,6 +23,8 @@ namespace DNDS::Cauchy
     }
     class FiniteVolume;
     class ImmersedColumnWorkspace;
+    class EquationSystem;
+    struct BoundarySettings;
 
     /// A physical quadrature site is assigned to a single visible immersed
     /// face. One-hot weights preserve its integral even across MPI cuts.
@@ -57,6 +61,13 @@ namespace DNDS::Cauchy
         CFV::Math::CartesianTaylorBasisParameters _basis;
         std::vector<ImmersedReceiver> _sites;
         std::shared_ptr<const WallLoad::Plan> _plan;
+        friend class ImmersedLoadBatch;
+        /// Read only ready mean, reconstruction and optional station values.
+        /// Local output rows are appended in quadrature order.
+        DNDS_LOCAL_OPERATOR ImmersedLoads MeasureLocal(
+            const EquationSystem &, const std::map<std::string, BoundarySettings> &,
+            const CFV::DonorInputs &, std::optional<index>, const Runtime::Array<real> *stations,
+            Runtime::ExecutionContext, std::vector<ImmersedSiteObservation> *) const;
         void Pack(const FiniteVolume &, const std::map<index, ImmersedCurvature> &);
 
     public:

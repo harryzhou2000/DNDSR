@@ -4,6 +4,7 @@
 #include "CFV/Transition/CellAverageTransfer.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/ImmersedGeometry.hpp"
+#include "Geom/Setup/ControlRecord.hpp"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Solver/TimeIntegration/DIRKTableau.hpp"
 
@@ -122,32 +123,38 @@ namespace DNDS::Cauchy
             std::vector<CFV::ImmersedSite> sites;
             const auto read = space.Mesh().AcquireRead();
             const auto view = read.HostView();
-            for (size_t b = 0; b < wall.bodies.size(); ++b)
-            {
-                std::vector<tPoint> points;
-                std::vector<real> sizes;
-                for (size_t i = 0; i < needed.size(); ++i)
-                    if (needed[i] && owner[i] == int(b))
+            std::vector<ImmersedWall::Projection> queries;
+            context->LocalStage([&]
+                                {
+                queries.resize(wall.bodies.size());
+                for (size_t b = 0; b < wall.bodies.size(); ++b)
+                {
+                    auto &query = queries[b];
+                    for (size_t i = 0; i < needed.size(); ++i)
+                        if (needed[i] && owner[i] == int(b))
+                        {
+                            const auto row = numbering.LeafToCell(index(i));
+                            DNDS_check_throw_info(row >= 0, "immersed extension target missing union row");
+                            result.rows.push_back(row);
+                            const auto x = view.CellCenter(index(i));
+                            tPoint point = tPoint::Zero();
+                            std::copy(x.begin(), x.end(), point.data());
+                            query.points.push_back(point);
+                            query.ranges.push_back(view.CellSide(index(i)));
+                        }
+                } });
+            wall.Project(poses, queries, context);
+            context->LocalStage([&]
+                                {
+                for (size_t b = 0; b < queries.size(); ++b)
+                {
+                    const auto &query = queries[b];
+                    for (size_t i = 0; i < query.points.size(); ++i)
                     {
-                        const auto row = numbering.LeafToCell(index(i));
-                        DNDS_check_throw_info(row >= 0, "immersed extension target missing union row");
-                        result.rows.push_back(row);
-                        const auto x = view.CellCenter(index(i));
-                        tPoint point = tPoint::Zero();
-                        std::copy(x.begin(), x.end(), point.data());
-                        points.push_back(point);
-                        sizes.push_back(view.CellSide(index(i)));
-                    }
-                const auto &stage = poses[b];
-                const auto hits = wall.bodies[b].surface.Project(stage.pose, points, sizes);
-                context->LocalStage([&]
-                                    {
-                    for (size_t i = 0; i < points.size(); ++i)
-                    {
-                        sites.push_back(stage.Site(hits[i], points[i], sizes[i], sizes[i]));
+                        sites.push_back(poses[b].Site(query.hits[i], query.points[i], query.ranges[i], query.ranges[i]));
                         wall.CheckSupport(poses, b, sites.back());
-                    } });
-            }
+                    }
+                } });
             result.extension.emplace(CFV::ImmersedExtension::Prepare(space, active, sites, &numbering));
             update.remoteHistoryDonors += MPI::AllreduceValue<MPI::Reduction::Sum>(result.extension->Counters().remoteDonors, comm);
             return result;
@@ -316,20 +323,21 @@ namespace DNDS::Cauchy
                             "restored passive source would change IBM travel scale");
                     });
                 }
-                for (size_t i = 0; i < std::max<size_t>(1, cart.solids.size()); ++i)
-                {
-                    auto single = cart;
-                    if (!cart.solids.empty()) single.solids = {cart.solids[i]};
-                    const auto &law = control.Motion(single.solids.empty() ? single.wall.bodies.front().id : single.solids.front().id);
-                    const bool stationaryImport = input.ImportedWall() && control.Stationary();
-                    auto surface = C::ImmersedSurface::Prepare(dim, context, single, input.ImportedWall(), stationaryImport);
-                    if (stationaryImport)
-                        wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, source.solid, *input.ImportedWall(),
-                            surface.Body(), surface.Zone(), size_t(cart.wall.maximumFacetsPerRound)));
-                    const real radius = surface.RadiusAbout(tPointConstMap(law.center.data()));
-                    const bool centered = !cart.solids.empty() && cart.solids[i].region.center == law.center;
-                    wall->bodies.push_back({std::move(surface), RigidMotion(law, dim), radius, centered});
-                }
+                const bool stationaryImport = input.ImportedWall() && control.Stationary();
+                auto surfaces = C::ImmersedSurface::PrepareCatalog(dim, context, cart, input.ImportedWall(), stationaryImport);
+                if (stationaryImport)
+                    wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, source.solid, *input.ImportedWall(),
+                        surfaces.front().Body(), surfaces.front().Zone(), size_t(cart.wall.maximumFacetsPerRound)));
+                context->LocalStage([&]
+                                    {
+                    for (size_t i = 0; i < surfaces.size(); ++i)
+                    {
+                        auto &surface = surfaces[i];
+                        const auto &law = control.Motion(surface.Body());
+                        const real radius = surface.RadiusAbout(tPointConstMap(law.center.data()));
+                        const bool centered = !cart.solids.empty() && cart.solids[i].region.center == law.center;
+                        wall->bodies.push_back({std::move(surface), RigidMotion(law, dim), radius, centered});
+                    } });
                 wall->finest = Finest(space);
                 wall->viscosity = settings.equation.viscosity;
                 wall->maximumTravel = control.maximumTravelFraction * wall->finest;
@@ -402,20 +410,22 @@ namespace DNDS::Cauchy
                 const auto comm = context->Communicator();
                 const auto times = StageTimes(begin, dt, end, time);
                 update.finestSide = finest;
-                for (const auto &body : bodies)
-                {
-                    real bound = 0;
-                    context->LocalStage([&]
-                                        {
-                        bound = body.motion.TravelUpper(begin, std::max(begin + dt, end), body.radius);
+                Geom::Setup::ControlRecord bounds;
+                context->LocalStage([&]
+                                    {
+                    bounds.Append(bodies.size());
+                    for (const auto &body : bodies)
+                    {
+                        const real bound = body.motion.TravelUpper(begin, std::max(begin + dt, end), body.radius);
                         DNDS_check_throw_info(bound <= maximumTravel * (1 + 1e-12),
                                               "immersed wall travel exceeds maximumTravelFraction of the finest tree leaf");
                         for (real t : times) body.motion.ValidateTravelSample(begin, t, body.radius, bound);
                         body.motion.ValidateTravelSample(begin, begin + dt, body.radius, bound);
-                    });
-                    Geom::Setup::AgreeControl(context, std::array<uint64_t, 1>{C::SolidDetail::Bits(bound)});
-                    update.travelBound = std::max(update.travelBound, bound);
-                }
+                        bounds.Append(uint64_t(body.surface.Body()));
+                        bounds.Append(C::SolidDetail::Bits(bound));
+                        update.travelBound = std::max(update.travelBound, bound);
+                    } });
+                bounds.Agree(context);
                 const auto &cart = settings.mesh.cartesian;
                 if (settings.immersedWall.followBand > 0)
                 {
@@ -424,15 +434,16 @@ namespace DNDS::Cauchy
                     space = C::UpdateAnalyticalSizing(space, posed,geometry.PassiveSizing().get(),PassiveMotion(settings,begin,end), false);
                     DNDS_check_throw_info(Finest(space) == finest, "moving wall sizing changed the finest travel scale");
                 }
-                std::vector<Poses> poses;
+                const auto poses = Stages(times, context);
                 std::vector<std::vector<C::ImmersedGeometryBody>> samples;
                 std::vector<real> travel;
-                for (real t : times)
-                {
-                    poses.push_back(At(t, context));
-                    samples.push_back(GeometryBodies(*this, poses.back()));
-                    travel.push_back(t == begin ? update.travelBound : 0);
-                }
+                context->LocalStage([&]
+                                    {
+                    for (size_t j = 0; j < times.size(); ++j)
+                    {
+                        samples.push_back(GeometryBodies(*this, poses[j]));
+                        travel.push_back(times[j] == begin ? update.travelBound : 0);
+                    } });
                 const auto makeInterval = [&](const auto &candidate)
                 {
                     return C::ImmersedGeometry(candidate, samples, travel,

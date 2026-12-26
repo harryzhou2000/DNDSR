@@ -43,6 +43,8 @@ namespace DNDS::Cauchy::CheckpointMetadata
     /// of the selected closure/transport controls of a fresh solve.
     nlohmann::json EquationStateIdentity(Json value);
     bool ConfigurationSelected(const Json &saved, const Json &current, bool exactInternal = false);
+    /// Agree a common file path before any rank opens a collective reader.
+    void AgreePath(const MPIInfo &mpi, const std::string &path);
     void AgreeLoadMode(const MPIInfo &mpi, CheckpointLoadMode mode);
     nlohmann::json CompatibleConfig(Json config, CheckpointLoadMode mode = CheckpointLoadMode::Resume);
     Json EquationMetadata(const EquationSystem &equation);

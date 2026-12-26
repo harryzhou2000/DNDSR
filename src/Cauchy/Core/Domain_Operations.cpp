@@ -1,5 +1,6 @@
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/IO/CheckpointBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -208,8 +209,13 @@ namespace DNDS::Cauchy
     Domain::CheckpointCandidate Domain::PrepareCheckpoint(
         const std::string &path, const Json &resolved, CheckpointLoadMode mode)
     {
-        return CheckpointCandidate(std::make_unique<CheckpointCandidate::Data>(
-            *this, PrepareCheckpointRead(path, resolved, mode)));
+        return CheckpointBatch::Wrap(*this, PrepareCheckpointRead(path, resolved, mode));
+    }
+    Domain::CheckpointCandidate CheckpointBatch::Wrap(
+        Domain &domain, std::unique_ptr<IO::DomainCheckpointRead> input)
+    {
+        return Domain::CheckpointCandidate(std::make_unique<Domain::CheckpointCandidate::Data>(
+            domain, std::move(input)));
     }
     Domain::InternalCheckpointCandidate
     Domain::PrepareInternalCheckpoint(const std::string &path,

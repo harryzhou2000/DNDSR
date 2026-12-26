@@ -54,11 +54,12 @@ CSV rows use the same `ProgressOutputController` reports.
 `min_<component>` and `max_<component>` cover every logical component of
 the owned cell means, including RANS and species. Nonlinear rows use the
 state at the residual observation, DITR uses its endpoint, and step rows
-use the accepted state. The extrema are reduced over each domain only at
-history observation points. The history observer runs after the domain convergence
-decision and before the observed state can be updated. The bounds scan waits
-on its compute stream and reduces its extrema on the domain communicator.
-CUDA copies just the reduced values to the host.
+use the accepted state. At a history observation, each member computes local
+bounds. CUDA transfers only the extrema to the host. `HistoryBatch` combines
+the partial results for all domains in packed reductions on the simulation
+control communicator. The result for each domain includes only its members.
+The grouped nonlinear solve uses the same mechanism for iteration history,
+including boundary integrals and positivity diagnostics when requested.
 Use `output.historyStateBounds=false` to retain the previous CSV header when
 appending to a history produced before these columns were added.
 
@@ -66,7 +67,7 @@ At step end the configured force zones use accepted boundary momentum
 flux in mesh axes, with sign `pressure*n - traction`. Internal history still
 uses the observed iterate. The frontend writes the configured aggregate.
 [Immersed bodies](CartesianImmersedWall.md#output-and-restart) contribute
-their physical wall loads. Writers consume detached observations.
+their physical wall loads. The history writer consumes the completed observations.
 
 Each domain's communicator root writes its history and console progress.
 In dislocated placement this can be a nonzero world rank, so the output
@@ -130,8 +131,13 @@ result. Internal visualizations retain the current stage semantics.
 Boundary VTKHDF `FieldData` records `flux_evaluation_time`, `flux_trial`,
 `flux_stage`, `flux_coupled_stage` and `flux_iteration`. An iteration
 of -1 denotes an evaluation outside the nonlinear loop. The manifest's
-`facialFluxes.observationTime` records the sampled time. Capture runs before
-handoff to the asynchronous writer.
+`facialFluxes.observationTime` records the sampled time. For accepted
+snapshots, a single packed minimum combines the times across domains.
+A missing observation on any member suppresses the time for that domain
+and sets `facialFluxes.available` to false. Ranks outside the domain are
+neutral. Synchronous output completes this reduction after writing the files
+and before publishing the JSON manifest. The asynchronous writer uses its
+own file-completion barrier.
 
 ## Controls
 
@@ -139,6 +145,9 @@ The main controls are:
 
 ```text
 output.checkpointInterval
+output.checkpointReconstruction          # include compatible VR warm state
+output.checkpointFullMesh                # embed the unstructured mesh
+output.asynchronous                      # bounded file writer
 output.visualizationInterval            # -1 inherits checkpoint cadence
 output.checkpointTimeInterval
 output.visualizationTimeInterval        # -1 inherits checkpoint time cadence
@@ -230,8 +239,10 @@ Its volume clock stays at zero and the returned cell field list is empty.
 Face statistics use ordinary time weighting regardless of the `weighting`
 setting. A window that overlaps the accepted step contributes its boundary
 request even when `output.boundaryFacialFluxes` is off. The recorder
-accumulates local values from the prepared sample. Direct callers of
-`Simulation::Advance` receive updated statistics on return.
+accumulates local values from the prepared sample. The driver combines this
+request with other accepted-step observations. Direct calls to
+`Simulation::Advance` schedule the sample before returning. A subsequent
+`Domain::ReadStatistics()` waits for its completion.
 
 The recorder takes one right-endpoint sample per accepted step. It excludes
 rejected attempts, nonlinear corrections and intermediate stages. Only the
@@ -281,17 +292,22 @@ Checkpoints written before the `volume` selector assume `volume: true`.
 Means-only loads, latest-iterate initial conditions and older checkpoints
 without moments also start fresh. Restart and redistribution map rows by
 persistent cell ID and faces by parent, zone and center. Both unstructured
-and Cartesian tree meshes must remain fixed. Reordering and repartitioning
-are supported. Tree adaptation and hole-mask changes invalidate the recording.
-Ghost cells never contribute and inactive cell outputs are NaN.
+and Cartesian tree meshes must retain the same physical support and active
+mask. Reordering and repartitioning are supported. The controller transfers
+the recorded rows for all relocating domains together. Moving fitted overset
+and IBM cases reject enabled statistics. Ghost cells never contribute.
+When inactive Cartesian leaves are included in visualization, their
+statistics fields contain NaN.
 
 Single-threaded CPU execution updates the recorder on the caller. CPU runs
 with host workers or multiple distributed OpenMP threads and all
 CUDA engines send a detached sample to one ordered host worker per domain.
 Device copies finish before the worker reads them. One pending or running
 sample is allowed, so the next capture waits when needed. MPI stays on the
-controller. Reads, output and migration drain the recorder before copying.
-This worker is independent of the asynchronous file writer.
+controller. Reads, checkpoint capture, migration and visualization that
+includes moments drain the recorder before copying. This worker is independent
+of the asynchronous file writer. Only a recorder that samples faces needs
+the cached boundary geometry and its domain-group setup.
 
 ## Exact-time stepping
 
@@ -477,12 +493,9 @@ IBM saves ordinary checkpoints and visualization at accepted steps. The
 independent physical wall dump can sample a nonlinear iterate, including
 the endpoint of a DITR group.
 
-An internal observer is a domain-quiescent callback, not a simulation-wide
-barrier. It flushes and broadcasts only that domain's CSV cursor on the domain
-communicator. It must not enter simulation-control collectives: dislocated
-domains may reach different nonlinear iteration counts. Accepted-step and final
-snapshots are coordinated by `OutputCoordinator` after `Simulation::Advance`
-and may therefore capture all domain cursors with simulation-wide collectives.
+An internal snapshot uses the observing domain's I/O group.
+Only an exact internal checkpoint captures that domain's CSV cursors. Accepted-step checkpoints capture all domain
+cursors together after the numerical step has committed.
 
 ### Graceful stop and live queries
 
@@ -514,21 +527,11 @@ requests a warning before the time limit. For an interactive request,
 forwarding with the launcher and allow time to reach the boundary, drain
 queued writes, and close the checkpoint.
 
-A future optional HTTP listener can use the bundled Boost.Asio and Beast
-headers from the CLI on rank zero. Its handlers can query the copied
-configuration and recent rows or enqueue commands. The listener must not
-drive MPI or access live fields. Rank-zero history covers its local domain
-roots. Simulation-wide history would require publication from the other
-roots through a solver-managed exchange.
-
-For HTTP controls, use a per-run random bearer key read from a private
-file. The listener should reject mutations without a valid
-`Authorization: Bearer <key>` header and compare the supplied key in
-constant time. Bind to loopback by default and reach it through SSH
-forwarding. Keep the key out of resolved configuration, checkpoints, URLs,
-and event logs. A control request can return a request ID when enqueued.
-Its completion should be reported only after the solver applies the
-command or finishes the checkpoint.
+The [HTTP monitor](../guides/cauchy_monitor.md) exposes recent telemetry
+and paged CSV history. HTTP workers enqueue requests and read published
+data. The solver thread applies requests at supported boundaries.
+With asynchronous output, a request can be acknowledged before the files
+close. Use the completion manifest when consuming a snapshot.
 
 Checkpoint controller metadata includes exact-time event ordinals, resolved
 cadence and typed CSV segment cursors. Continuing with the same output prefix
@@ -536,22 +539,60 @@ validates and appends at those cursors without duplicating the initial/accepted
 row. Choosing a new prefix starts a new output bundle from the restored
 numerical state.
 
+## Checkpoint capture and publication
+
+Call `Simulation::WriteCheckpoint` and `Simulation::ReadCheckpoint` on every
+simulation rank, including ranks with no local domain. One domain spanning
+the simulation communicator uses a direct HDF5 file. Other placements use
+a simulation manifest and one file per domain. Copy the manifest together
+with its `<manifest>.parts/` directory and any required input meshes.
+The separate snapshot JSON lists the products of an output event.
+
+1. `CheckpointBatch` pins the accepted fields, method history and requested
+   reconstruction. The controller agrees on each domain's sections and
+   full-mesh inventory across the same ordered list of domains. It combines
+   the topology and coordinate hashes for all domains in one reduction.
+   Empty owners participate. Nonmembers contribute no data.
+2. `output.checkpointFullMesh=true` embeds the unstructured mesh. A Cartesian
+   checkpoint always includes its tree and solid mask. Cartesian capture
+   still validates tree balance collectively on the owning group.
+3. The controller prepares every local image before opening a child file.
+   Synchronous CPU output can retain read leases on the solver fields until
+   writing finishes. `Domain::PrepareCheckpoint` defaults to a detached
+   image with its own copies of mutable fields. Immutable geometry and its
+   read leases can remain shared through I/O.
+4. Each group writes its file collectively. A new generation in
+   `<manifest>.parts/` leaves the previous generation intact. After all
+   child files close successfully, the controller or background writer
+   renames the new HDF5 manifest into place. This generation protocol
+   applies to manifest checkpoints only.
+
+On restart, the controller checks all child paths before opening them and
+checks their clocks against the manifest. File reads and persistent-ID directory construction use each domain group.
+The controller exchanges variable-length records together, then restores fixed-width
+fields in one round across groups. For coupled domains the controller
+exchanges the restored means and any warm coefficients together, then rebuilds
+the interface packets. DITR and moving fitted handoff use separate temporary
+reconstruction state for their accepted-time traces. Every destination must
+be reserved before publication. A rejected reservation leaves the previously
+accepted state in place. A failed collective I/O operation can be fatal.
+
 ## Asynchronous accepted-step output
 
-`output.asynchronous` defaults to `false`. When enabled, `OutputCoordinator`
-uses one file writer for accepted-step and internal nonlinear output. One
-batch includes every requested checkpoint and visualization for that emission.
-The controller waits for the preceding batch to finish writing its files and
-publishing its manifest before starting the next capture.
+`output.asynchronous=false` selects synchronous writes. With the option enabled,
+each rank runs one file worker and permits one pending or running batch.
+A new capture waits for the preceding batch to finish and release its
+staging slots. An accepted-step batch contains the requested checkpoint
+and visualization products for all local domains. Internal snapshots use
+the observing domain's separate I/O context.
 
-CPU capture copies mutable fields. CUDA capture prepares volume and boundary
-fields and transfers the requested checkpoint, history, and visualization data
-to reusable pinned host slots on the domain compute stream. Submission
-finishes these transfers before returning. The solver can then overwrite the
-source fields, including on an unrelated stream. The writer uses the frozen
-host values for HDF5, boundary sampling and file-order redistribution on the
-domain I/O communicator. Computation can proceed during the write. The next
-dump reuses the same slots after that write completes.
+The solver thread captures detached CPU fields and waits for requested CUDA
+copies to reusable pinned host storage on the rank's compute stream. Once
+submission returns, the solver can update its fields while the worker writes
+the frozen images. The worker handles file-order redistribution and HDF5
+on the dedicated I/O communicators. This overlaps file writing with the
+next computation. Capture, endpoint flux preparation and device-to-host
+copies still cost foreground time.
 
 Set `DNDS_CAUCHY_OUTPUT_PROFILE=1` to emit process-local timings in seconds for controller capture, D2H, file writes, queue-full waits and drains. The `bytes` value on `pinned_reserve` is the current total reserved pinned payload in bytes. Its maximum is the controller's pinned high-water mark. The file timers cover HDF5 writes and close. The `write_batch` interval ends after manifest publication. Compare `start_ns` and `end_ns` within one process to check capture/write ordering. The D2H timers include the host wait for the copy. Controller and worker times can overlap.
 The `checkpoint_read` phase covers loading and applying a restart after the
@@ -562,49 +603,42 @@ Set `DNDS_VTKHDF_PROFILE=1` for finer writer-phase wall and process CPU timings:
 mesh preparation, shared mesh hashing/writes, field packing, dataset writes,
 and close. These local diagnostics add no MPI synchronization. Process CPU
 time can include other threads; it is not a device timer or a storage-bandwidth
-measurement. Geom writes contiguous, uncompressed VTKHDF datasets by default.
-When chunking is requested, each chunk is clamped to the dataset extent
-(at least one row for empty chunked datasets). A 65,536-row chunk contains
-512 KiB for a scalar double array.
+measurement.
 
-Chunking and gzip are independently configurable for each file type:
+### HDF5 configuration and limits
 
-| File type | Chunk size | Deflate level | Defaults |
-|---|---|---|---|
-| Visualization | `output.hdfChunkSize` | `output.hdfDeflateLevel` | 0 / 0 |
-| Checkpoint | `output.checkpointHdfChunkSize` | `output.checkpointHdfDeflateLevel` | 0 / 0 |
-| Partitioned mesh archive | `defaults.mesh.hdfChunkSize` | `defaults.mesh.hdfDeflateLevel` | 65536 / 5 |
+| File type | Chunk length | Filter |
+|---|---|---|
+| Visualization | `output.hdfChunkSize` | `output.hdfCompression` |
+| Checkpoint | `output.checkpointHdfChunkSize` | `output.checkpointHdfCompression` |
+| Partitioned mesh | `defaults.mesh.hdfChunkSize` | `defaults.mesh.hdfCompression` |
 
-Domain overrides may replace the mesh settings. A zero chunk size means
-contiguous storage and requires deflate zero; compression levels 1–9 require
-positive chunks. For compatibility, specifying only a positive visualization
-deflate level selects 65,536 rows per chunk. An explicit zero chunk size
-with a positive deflate level is rejected. Chunked uncompressed storage is also supported. Checkpoint
-and mesh Runtime payloads use byte-array datasets, so 65536 stored elements
-means 64 KiB there. A checkpoint that embeds a mesh uses the checkpoint
-writer's settings for the entire file. Reading automatically recognizes the
-saved layout and compression; these controls only affect new writes.
+The default filter is `auto`. With parallel filtered writes and a positive
+chunk length, each writer group selects a common encoder, preferring
+Zstandard and then Bitshuffle + LZ4. Otherwise automatic selection falls
+back to contiguous storage. An omitted chunk length with `auto` or enabled
+compression resolves to 65,536 elements. Zero requests contiguous storage
+and is invalid with explicit compression. VTKHDF counts rows. Runtime field
+payloads count bytes. An embedded mesh uses the checkpoint settings.
+The legacy `hdfDeflateLevel` and `checkpointHdfDeflateLevel` controls still
+accept gzip levels 1 through 9.
 
-The current backend is parallel HDF5 and **requires MPI_THREAD_MULTIPLE**.
-FUNNELED/SERIALIZED configurations reject this option explicitly. Dedicated
-congruent control/domain communicators are duplicated once at service setup
-and shared by requests, separating I/O collectives from solver collectives.
-SerializerH5 file sessions and Geom VTKHDF transactions share a process-local
-recursive lock, including builds with HDF5 thread safety disabled. This lock
-does not order distributed collectives and does not cover external raw
-HDF5/CGNS calls; callers must respect the drain boundary.
+Asynchronous file output requires `MPI_THREAD_MULTIPLE`. Synchronous file
+output does not. The file service duplicates congruent control and domain
+communicators at setup.
+Collective filter selection, per-file HDF5 operations and boundary
+redistribution still require the participating ranks. The worker closes
+the requested files before publishing completion manifests. Collective
+writer failures abort the run. Finalization drains queued output.
 
-Each domain writes a collective volume and boundary file for a visualization. The worker
-publishes completion manifests only after every required file has closed
-successfully across its ranks/domains. Exceptions from collective file paths
-trigger an independent abort, with no collective exception recovery. Final output and shutdown drain the writer before reporting files as complete.
-
-
+SerializerH5 and Geom VTKHDF share a process-local recursive lock. It
+cannot order collectives across ranks or protect unrelated raw HDF5 or
+CGNS calls. Drain the writer before using those APIs.
 
 ### Sharing the visualization mesh
 
-With `output.visualizationSharedMesh=true` (default), volume and boundary
-snapshots keep cell and point fields in each `.vtkhdf` file. Standard relative
+With `output.visualizationSharedMesh=true` (default), unstructured volume
+and boundary snapshots keep cell and point fields in each `.vtkhdf` file. Standard relative
 HDF5 external links resolve Points, Offsets, Connectivity and Types. Mesh files
 named `dnds-vtk-points-*.h5` and `dnds-vtk-topology-*.h5` live next to the
 snapshots. Copy these companions when moving a series. New coordinates generate

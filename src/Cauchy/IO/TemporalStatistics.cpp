@@ -117,6 +117,23 @@ namespace DNDS::Cauchy
                 _faces.push_back({row.cell, row.zone, {x[0], x[1], x[2]}});
             }
         }
+        Allocate(fv.Device() != R::Device::Host() || fv.Settings().execution.hostThreads > 0 || OMP::DistributedThreads() > 1);
+    }
+
+    TemporalStatistics::TemporalStatistics(const TemporalStatistics &layout, EmptyLayout)
+        : _settings(layout._settings), _acm(layout._acm), _favre(layout._favre), _components(layout._components),
+          _level(layout._level), _active(layout._active), _faces(layout._faces), _fluxNames(layout._fluxNames)
+    {
+        Allocate(bool(layout._queue));
+    }
+
+    std::shared_ptr<TemporalStatistics> TemporalStatistics::Fresh() const
+    {
+        return std::make_shared<TemporalStatistics>(*this, EmptyLayout{});
+    }
+
+    void TemporalStatistics::Allocate(bool asynchronous)
+    {
         if (_settings.volume)
             _cells = Table(index(_active.size()), Extra + (!_acm && !_favre ? 9 : 0), "cellMoments");
         _boundary = Table(index(_faces.size()), FaceWidth + _components, "faceMoments");
@@ -128,7 +145,7 @@ namespace DNDS::Cauchy
                 for (index j = 0; j < rows.Width(); ++j)
                     rows(i, j) = 0;
         }
-        if (fv.Device() != R::Device::Host() || fv.Settings().execution.hostThreads > 0 || OMP::DistributedThreads() > 1)
+        if (asynchronous)
             _queue = std::make_unique<OutputQueue>([](std::exception_ptr) {}, 1);
     }
 

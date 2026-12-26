@@ -1,6 +1,7 @@
 #include "ImmersedSurface.hpp"
 #include "StaticMesh.hpp"
 #include "LogicalSymmetryPlane.hpp"
+#include "Geom/Setup/ControlRecord.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
@@ -80,85 +81,116 @@ namespace DNDS::Geom::Cartesian
                                                                      (pose.rotation.col(2) - tPoint::UnitZ()).squaredNorm() == 0)),
                                   "invalid immersed wall query or 2D pose");
         }
+
+        bool Outside(const RigidPose &pose, const tPoint &point) const
+        {
+            Check(pose, point);
+            const tPoint x = pose.Inverse(point);
+            return (x - center).squaredNorm() > radius * radius;
+        }
     };
 
     ImmersedSurface ImmersedSurface::Prepare(int dim, const std::shared_ptr<R::CommunicationContext> &context,
                                              const CartesianInput::CartesianMeshSettings &settings,
                                              std::shared_ptr<const PreparedBoundaryQueries> imported, bool stationary)
     {
-        auto data = std::make_shared<Data>();
-        data->dim = dim;
-        data->context = context;
+        context->LocalStage([&]
+                            { DNDS_check_throw_info(settings.solids.size() <= 1, "immersed geometry needs a single surface"); });
+        auto catalog = PrepareCatalog(dim, context, settings, std::move(imported), stationary);
+        return std::move(catalog.front());
+    }
+
+    std::vector<ImmersedSurface> ImmersedSurface::PrepareCatalog(int dim, const std::shared_ptr<R::CommunicationContext> &context,
+                                                                 const CartesianInput::CartesianMeshSettings &settings,
+                                                                 std::shared_ptr<const PreparedBoundaryQueries> imported, bool stationary)
+    {
+        const MPIInfo mpi(context->Communicator());
         const bool analytic = settings.wall.file.empty();
+        const size_t count = analytic ? settings.solids.size() : 1;
+        std::vector<ImmersedSurface> catalog;
+        std::shared_ptr<Data> boundary;
+        Setup::ControlRecord controls;
         context->LocalStage([&]
                             {
             settings.Validate(dim);
             DNDS_check_throw_info((dim == 2 || dim == 3) &&
-                (analytic ? settings.solids.size() == 1 && settings.solids[0].region.kind == "sphere" :
-                 settings.solids.empty() && settings.wall.bodies.size() == 1),
-                "immersed geometry needs one disk, sphere or convex P1 wall");
-            data->body = analytic ? settings.solids.front().id : settings.wall.bodies.front().id;
-            data->zone = analytic ? settings.solids.front().zone : settings.wall.bodies.front().zone;
-            data->guards.maximumHoleVolumeFraction = settings.maximumHoleVolumeFraction;
-            data->guards.minimumActiveVolumeFraction = settings.minimumActiveVolumeFraction;
-            for (const auto &p : settings.requiredFluidProbes)
-                data->guards.requiredFluidProbes.emplace_back(tPointConstMap(p.data())); });
-        Setup::AgreeControl(context, std::array<uint64_t, 6>{uint64_t(dim), analytic, uint64_t(data->body), uint64_t(data->zone), bool(imported), stationary});
-        if (analytic)
-        {
-            const auto &region = settings.solids.front().region;
-            data->center = tPointConstMap(region.center.data());
-            data->radius = region.radius;
-            tPoint extent = tPoint::Constant(region.radius);
-            if (dim == 2)
-                extent.z() = 0;
-            data->lower = data->center - extent;
-            data->upper = data->center + extent;
-            Setup::AgreeControl(context, SolidDetail::BoxControl({data->lower, data->upper}));
-            const std::array<real, 4> shape{data->center.x(), data->center.y(), data->center.z(), region.radius};
-            data->fingerprint = IO::ContentHash(uint64_t(dim), shape.data(), sizeof(shape));
-            auto &a = data->angular;
-            a.dim = dim;
-            data->symmetrySide = settings.wall.symmetrySide;
-            if (data->symmetrySide >= 0)
+                (analytic ? count > 0 : settings.solids.empty() && settings.wall.bodies.size() == 1),
+                "immersed geometry needs disks, spheres or one convex P1 wall");
+            controls.Append(std::array<uint64_t, 5>{uint64_t(dim), analytic, count, bool(imported), stationary});
+            catalog.reserve(count);
+            for (size_t i = 0; i < count; ++i)
             {
-                const auto plane = LogicalSymmetryPlane::FromSettings(settings, dim);
-                const real distance = plane.Distance(data->center);
-                a.half = std::abs(distance) <= plane.tolerance;
-                DNDS_check_throw_info(a.half || distance + plane.tolerance >= data->radius,
-                                      "a symmetry plane crossing a sphere must pass through its center");
-                if (a.half)
+                auto data = std::make_shared<Data>();
+                data->dim = dim;
+                data->context = context;
+                data->body = analytic ? settings.solids[i].id : settings.wall.bodies.front().id;
+                data->zone = analytic ? settings.solids[i].zone : settings.wall.bodies.front().zone;
+                data->guards.maximumHoleVolumeFraction = settings.maximumHoleVolumeFraction;
+                data->guards.minimumActiveVolumeFraction = settings.minimumActiveVolumeFraction;
+                for (const auto &p : settings.requiredFluidProbes)
+                    data->guards.requiredFluidProbes.emplace_back(tPointConstMap(p.data()));
+                controls.Append(uint64_t(data->body));
+                controls.Append(uint64_t(data->zone));
+                catalog.push_back(ImmersedSurface(data));
+                if (!analytic)
                 {
-                    if (dim == 2)
-                    {
-                        a.frame.col(0) = plane.inward;
-                        a.frame.col(1) = tPoint::UnitZ().cross(plane.inward);
-                    }
-                    else
-                    {
-                        a.frame.col(2) = plane.inward;
-                        a.frame.col(0) = plane.inward.unitOrthogonal();
-                        a.frame.col(1) = plane.inward.cross(a.frame.col(0));
-                    }
+                    boundary = std::move(data);
+                    continue;
                 }
-                data->fingerprint ^= IO::ContentHash(uint64_t(data->symmetrySide), plane.inward.data(), 3 * sizeof(real));
-            }
-            a.nPhi = dim == 2 ? (a.half ? 128 : 256) : 64;
-            a.nZ = dim == 2 ? 1 : (a.half ? 16 : 32);
-            const MPIInfo mpi(context->Communicator());
-            const real weight = data->radius * (2 * std::acos(real(-1))) / (dim == 2 ? 256 : 64) *
-                                (dim == 2 ? 1 : 2 * data->radius / 32);
-            for (int i = mpi.rank; i < a.nPhi * a.nZ; i += mpi.size)
-            {
-                const auto n = a.Direction(i % a.nPhi + .5, i / a.nPhi + .5);
-                WallIntercept site{data->center + data->radius * n, n, weight};
-                site.site = site.primitive = i;
-                site.ownerRow = index(data->rule.size());
-                site.ownerRank = mpi.rank;
-                data->rule.push_back(std::move(site));
-            }
-        }
-        else
+                DNDS_check_throw_info(settings.solids[i].region.kind == "sphere", "analytic immersed geometry needs disks or spheres");
+                const auto &region = settings.solids[i].region;
+                data->center = tPointConstMap(region.center.data());
+                data->radius = region.radius;
+                tPoint extent = tPoint::Constant(region.radius);
+                if (dim == 2)
+                    extent.z() = 0;
+                data->lower = data->center - extent;
+                data->upper = data->center + extent;
+                controls.Append(SolidDetail::BoxControl({data->lower, data->upper}));
+                const std::array<real, 4> shape{data->center.x(), data->center.y(), data->center.z(), region.radius};
+                data->fingerprint = IO::ContentHash(uint64_t(dim), shape.data(), sizeof(shape));
+                auto &a = data->angular;
+                a.dim = dim;
+                data->symmetrySide = settings.wall.symmetrySide;
+                if (data->symmetrySide >= 0)
+                {
+                    const auto plane = LogicalSymmetryPlane::FromSettings(settings, dim);
+                    const real distance = plane.Distance(data->center);
+                    a.half = std::abs(distance) <= plane.tolerance;
+                    DNDS_check_throw_info(a.half || distance + plane.tolerance >= data->radius,
+                                          "a symmetry plane crossing a sphere must pass through its center");
+                    if (a.half)
+                    {
+                        if (dim == 2)
+                        {
+                            a.frame.col(0) = plane.inward;
+                            a.frame.col(1) = tPoint::UnitZ().cross(plane.inward);
+                        }
+                        else
+                        {
+                            a.frame.col(2) = plane.inward;
+                            a.frame.col(0) = plane.inward.unitOrthogonal();
+                            a.frame.col(1) = plane.inward.cross(a.frame.col(0));
+                        }
+                    }
+                    data->fingerprint ^= IO::ContentHash(uint64_t(data->symmetrySide), plane.inward.data(), 3 * sizeof(real));
+                }
+                a.nPhi = dim == 2 ? (a.half ? 128 : 256) : 64;
+                a.nZ = dim == 2 ? 1 : (a.half ? 16 : 32);
+                const real weight = data->radius * (2 * std::acos(real(-1))) / (dim == 2 ? 256 : 64) *
+                                    (dim == 2 ? 1 : 2 * data->radius / 32);
+                for (int siteId = mpi.rank; siteId < a.nPhi * a.nZ; siteId += mpi.size)
+                {
+                    const auto n = a.Direction(siteId % a.nPhi + .5, siteId / a.nPhi + .5);
+                    WallIntercept site{data->center + data->radius * n, n, weight};
+                    site.site = site.primitive = siteId;
+                    site.ownerRow = index(data->rule.size());
+                    site.ownerRank = mpi.rank;
+                    data->rule.push_back(std::move(site));
+                }
+            } });
+        controls.Agree(context);
+        if (const auto &data = boundary)
         {
             std::optional<BoundarySymmetry> symmetry;
             if (settings.wall.symmetrySide >= 0)
@@ -208,9 +240,10 @@ namespace DNDS::Geom::Cartesian
                     }, 3); });
             data->fingerprint = MPI::AllreduceValue<MPI::Reduction::BitXor>(data->fingerprint, context->Communicator());
         }
-        return ImmersedSurface(std::move(data));
+        return catalog;
     }
 
+    bool ImmersedSurface::Analytic() const { return !_data->boundary; }
     uint64_t ImmersedSurface::Fingerprint() const { return _data->fingerprint; }
     int ImmersedSurface::Dimension() const { return _data->dim; }
     index ImmersedSurface::Body() const { return _data->body; }
@@ -241,9 +274,7 @@ namespace DNDS::Geom::Cartesian
             {
                 OMP::ForSetupRows(0, index(points.size()), [&](index i)
                                   {
-                    _data->Check(pose, points[size_t(i)]);
-                    const tPoint x = pose.Inverse(points[size_t(i)]);
-                    flags[size_t(i)] = (x - _data->center).squaredNorm() > _data->radius * _data->radius;
+                    flags[size_t(i)] = _data->Outside(pose, points[size_t(i)]);
                 });
                 return;
             }
@@ -266,38 +297,56 @@ namespace DNDS::Geom::Cartesian
         return flags;
     }
 
+    std::vector<WallIntercept> ImmersedSurface::ProjectAnalytic(const RigidPose &pose, const std::vector<tPoint> &points,
+                                                                const std::vector<real> &ranges) const
+    {
+        DNDS_check_throw_info(Analytic(), "local projection requires an analytic surface");
+        pose.Validate();
+        DNDS_check_throw_info(points.size() == ranges.size(), "missing immersed query range");
+        std::vector<WallIntercept> result(points.size());
+        OMP::ForSetupRows(0, index(points.size()), [&](index row)
+                          {
+            const size_t i = size_t(row);
+            _data->Check(pose, points[i]);
+            DNDS_check_throw_info(std::isfinite(ranges[i]) && ranges[i] > 0, "invalid immersed query range");
+            const tPoint x = pose.Inverse(points[i]);
+            const tPoint dx = x - _data->center;
+            const real distance = dx.norm();
+            DNDS_check_throw_info(distance > 0 && std::abs(distance - _data->radius) <= ranges[i],
+                                  "unresolved immersed sphere intercept");
+            const tPoint n = dx / distance;
+            result[i] = {pose.Apply(_data->center + _data->radius * n), pose.rotation * n}; });
+        return result;
+    }
+
     std::vector<WallIntercept> ImmersedSurface::Project(const RigidPose &pose, const std::vector<tPoint> &points,
                                                         const std::vector<real> &ranges) const
     {
         const auto &context = _data->context;
-        std::vector<WallIntercept> result(points.size());
+        std::vector<WallIntercept> result;
         std::vector<BoundaryNearestQuery> queries;
         context->LocalStage([&]
                             {
+            if (Analytic())
+            {
+                result = ProjectAnalytic(pose, points, ranges);
+                return;
+            }
             pose.Validate();
             DNDS_check_throw_info(points.size() == ranges.size(), "missing immersed query range");
-            std::vector<std::optional<BoundaryNearestQuery>> prepared(_data->boundary ? points.size() : 0);
+            result.resize(points.size());
+            std::vector<std::optional<BoundaryNearestQuery>> prepared(points.size());
             OMP::ForSetupRows(0, index(points.size()), [&](index row)
                               {
                 const size_t i = size_t(row);
                 _data->Check(pose, points[i]);
                 DNDS_check_throw_info(std::isfinite(ranges[i]) && ranges[i] > 0, "invalid immersed query range");
                 const tPoint x = pose.Inverse(points[i]);
-                if (_data->boundary)
-                    prepared[i] = BoundaryNearestQuery{Body(), PointQuery::FromCoordinates(x), ranges[i]};
-                else
-                {
-                    const tPoint dx = x - _data->center;
-                    const real distance = dx.norm();
-                    DNDS_check_throw_info(distance > 0 && std::abs(distance - _data->radius) <= ranges[i],
-                                          "unresolved immersed sphere intercept");
-                    const tPoint n = dx / distance;
-                    result[i] = {pose.Apply(_data->center + _data->radius * n), pose.rotation * n};
-                }
+                prepared[i] = BoundaryNearestQuery{Body(), PointQuery::FromCoordinates(x), ranges[i]};
             });
             queries.reserve(prepared.size());
             for (auto &query : prepared) queries.push_back(std::move(*query)); });
-        if (!_data->boundary)
+        if (Analytic())
             return result;
 
         const auto hits = _data->boundary->NearestWithin(queries);
@@ -398,6 +447,22 @@ namespace DNDS::Geom::Cartesian
     }
 
     template <int dim>
+    std::vector<uint8_t> ImmersedSurface::ClassifyAnalytic(const CartesianCellSpace<dim> &space, const RigidPose &pose) const
+    {
+        const auto &tree = space.Mesh().Topology();
+        DNDS_check_throw_info(Analytic() && _data->dim == dim && tree.Context() == _data->context,
+                              "local classification requires an analytic surface on this tree context");
+        const RootQueryGeometry<dim> root(space.Mesh().Root(), tree.Topology().Height());
+        pose.Validate();
+        std::vector<uint8_t> flags(size_t(tree.OwnedCount()));
+        OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                          { flags[size_t(row)] = _data->Outside(pose, root.Sample(tree.OwnedNode(row), 1u << dim)); });
+        for (const auto &p : _data->guards.requiredFluidProbes)
+            DNDS_check_throw_info(_data->Outside(pose, p), "required fluid probe in immersed body");
+        return flags;
+    }
+
+    template <int dim>
     std::vector<uint8_t> ImmersedSurface::Classify(const CartesianCellSpace<dim> &space, const RigidPose &pose) const
     {
         const auto &tree = space.Mesh().Topology();
@@ -430,6 +495,8 @@ namespace DNDS::Geom::Cartesian
         return mask;
     }
 
+    template std::vector<uint8_t> ImmersedSurface::ClassifyAnalytic(const CartesianCellSpace<2> &, const RigidPose &) const;
+    template std::vector<uint8_t> ImmersedSurface::ClassifyAnalytic(const CartesianCellSpace<3> &, const RigidPose &) const;
     template std::vector<uint8_t> ImmersedSurface::Classify(const CartesianCellSpace<2> &, const RigidPose &) const;
     template std::vector<uint8_t> ImmersedSurface::Classify(const CartesianCellSpace<3> &, const RigidPose &) const;
     template CartesianSolidMask<2> ImmersedSurface::Mask(const CartesianCellSpace<2> &, const std::vector<uint8_t> &, uint64_t) const;

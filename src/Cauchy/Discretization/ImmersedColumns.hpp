@@ -46,6 +46,7 @@ namespace DNDS::Cauchy
         ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan>, const PerfectGas &,
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
                                 Runtime::TransferOptions options = {});
+        index RemoteStations() const { return _plan->remote; }
         const Runtime::TransferBinding &Binding() const { return *_binding; }
         /// Endpoint observation may use accepted state rather than the trial
         /// buffer. Its coordinator owns this transient binding.

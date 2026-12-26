@@ -30,21 +30,6 @@ namespace DNDS::Cauchy
                 if (placement.DomainRank(iDomain) >= 0)
                     action(iDomain);
         }
-        void AgreePath(const MPIInfo &mpi, const std::string &path)
-        {
-            std::string reference;
-            int length = 0;
-            MPI::LocalStage(mpi, [&]
-                            {
-                DNDS_check_throw_info(!path.empty() && path.size() <= size_t(INT_MAX), "invalid Cauchy archive path");
-                if (mpi.rank == 0) length = int(path.size()); });
-            MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
-            MPI::LocalStage(mpi, [&]
-                            { reference = mpi.rank == 0 ? path : std::string(size_t(length), '\0'); });
-            MPI_Bcast(reference.data(), length, MPI_CHAR, 0, mpi.comm);
-            MPI::LocalStage(mpi, [&]
-                            { DNDS_check_throw_info(path == reference, "Cauchy archive paths differ between control ranks"); });
-        }
         void AgreeJson(const MPIInfo &mpi, const Json &value)
         {
             const auto encoded = value.dump();
@@ -83,7 +68,7 @@ namespace DNDS::Cauchy
                                      Json outputController) const
     {
         const MPIInfo control(_placement.Control());
-        AgreePath(control, path);
+        CheckpointMetadata::AgreePath(control, path);
         AgreeJson(control, outputController);
         const auto history = OversetCheckpoint();
         int flags[]{int(includeReconstruction), -int(includeReconstruction)};
@@ -151,7 +136,7 @@ namespace DNDS::Cauchy
     SimulationConfig Simulation::ResolveRestartConfiguration(const SimulationConfig &config, const std::string &path, MPI_Comm comm)
     {
         const MPIInfo mpi(comm);
-        AgreePath(mpi, path);
+        CheckpointMetadata::AgreePath(mpi, path);
         std::string file = path, text;
         for (int depth = 0; depth < 2; ++depth)
         {
@@ -287,7 +272,7 @@ namespace DNDS::Cauchy
     {
         const OutputMeasurement reading("checkpoint_read");
         const MPIInfo control(_placement.Control());
-        AgreePath(control, path);
+        CheckpointMetadata::AgreePath(control, path);
         CheckpointMetadata::AgreeLoadMode(control, mode);
         const bool resume = mode == CheckpointLoadMode::Resume;
         const std::filesystem::path manifest(path);
@@ -372,21 +357,19 @@ namespace DNDS::Cauchy
             }
             else DNDS_check_throw_info(!_tree || !_config.TreeOverset()->motionInterval,
                                         "moving restart lacks the admitted assembly"); });
-        std::vector<std::optional<Domain::CheckpointCandidate>> checkpoints;
+        std::vector<Domain *> domains;
         std::optional<Domain::InternalCheckpointCandidate> internalCheckpoint;
         MPI::LocalStage(control, [&]
                         {
             DNDS_check_throw_info(std::isfinite(time) && time >= 0 && step >= 0, "invalid Cauchy simulation archive clock");
-            checkpoints.resize(_domains.size());
+            domains.resize(_domains.size());
             for (auto id : _spatialBatch->LocalSlots())
-                DNDS_check_throw_info(std::filesystem::is_regular_file(paths[id]), "missing Cauchy domain checkpoint: " + paths[id]); });
+            {
+                DNDS_check_throw_info(std::filesystem::is_regular_file(paths[id]), "missing Cauchy domain checkpoint: " + paths[id]);
+                domains[id] = &GetDomain(id);
+            } });
 
-        // Child HDF5 readers and persistent-ID import own their collective
-        // protocol. A readable but incompatible file can be rejected by one
-        // member group after closing it. Finish other scheduled memberships
-        // and report that rejection before any rank proceeds to the clock.
-        Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
-                                   { checkpoints[id].emplace(GetDomain(id).PrepareCheckpoint(paths[id], _config.Root(), mode)); }, "another domain rejected its checkpoint");
+        auto checkpoints = CheckpointBatch::Prepare(_placement.ControlContext(), *_rank, domains, paths, _config.Root(), mode);
         MPI::LocalStage(control, [&]
                         {
             for (auto id : _spatialBatch->LocalSlots())
@@ -445,7 +428,7 @@ namespace DNDS::Cauchy
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
-        AgreePath(MPIInfo(_placement.Control()), prefix);
+        CheckpointMetadata::AgreePath(MPIInfo(_placement.Control()), prefix);
         LocalDomains(_placement, [&](index iDomain)
                      { GetDomain(iDomain).WriteVisualization(prefix + (_domains.size() == 1 ? "" : "_domain" + std::to_string(iDomain)), hdfDeflateLevel); });
     }

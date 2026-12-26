@@ -109,7 +109,7 @@ The CLI and Python `pyCauchy` call the same [run controller](../../src/Cauchy/IO
 `Simulation::SelectPhysicalStep` prepares the next interval, batches the
 spectral and positivity probes and returns per-domain limits. The output
 controller can snap this step to an exact time. Within an attempt,
-`Simulation::Advance` coordinates every participating domain. The expanded loop
+`Simulation::AdvanceState` coordinates every participating domain. The expanded loop
 below is the single-stage implicit policy used by steady and ESDIRK Orion runs.
 ESDIRK visits this loop for each implicit stage.
 
@@ -251,15 +251,14 @@ uses local checks by default and retains explicit collective requests.
 Optional iteration-check collectives are selected from the full simulation
 configuration, not from rank-local domain membership.
 
-Each domain's residual norms, CFL/PP reductions and native halos use its
-subset communicator. The [implicit policy](CauchyImplicit.md#multidomain-correction)
+The controller batches native halo requests across the local domains. Each
+route still uses its own membership. Packed residual and history reductions
+retain distinct domain slots and stopping criteria. CFL and positivity limits
+constrain the common physical step. The [implicit policy](CauchyImplicit.md#multidomain-correction)
 can solve per domain or combine all local active rows into one rank-local
 system. Local donor blocks couple domains directly. Remote increments are
-exchanged between sweeps. Dislocated ranks instantiate only the
-domains they occupy; other domain slots are empty. All control ranks retain the
-small configuration/placement metadata. The simulation communicator handles
-cross-domain interfaces, stage/iteration agreement and joint termination;
-it does not combine domain residual norms into one stopping criterion.
+exchanged between sweeps. The simulation communicator handles stage
+agreement, interface coordination and joint termination.
 
 Serialized BDF/DIRK stages and coupled DITR groups use the same candidate
 reservation/commit transaction. For DITR with interfaces, the controller first
@@ -455,8 +454,8 @@ ranks call `advance`, including ranks with no local domain. Destroy communicator
 owners on an MPI-permitted thread before finalization. The initial Python tests
 cover shared meshes and reversed split communicators; the geometric rotating-IV
 fixture is in the C++ suite. Production output/restart supports these domain
-placements through one child archive per domain and a coordinated manifest;
-single-domain archives retain their existing file naming and representation.
+placements through one child archive per domain and a coordinated manifest.
+A single domain spanning all simulation ranks uses a direct archive.
 
 Python `Domain.advance`/`Simulation.advance` use the same C++ engine and release
 the GIL. `defaults.execution.overlap=true` enables native halo/core overlap;
@@ -488,14 +487,6 @@ coordinated restart/output controller. On normal exits, domain and communicator
 owners are destroyed before MPI finalization. Unexpected exceptions abort MPI
 immediately without a final agreement/finalization; see the
 [distributed exception contract](RuntimeCallerContract.md#distributed-exceptions).
-
-`CoordinatedSchedule` is a scalar mock of the frozen-trace contract, not a fluid
-integrator. All domains read the same old trace snapshot for a round. Only each
-domain root publishes its candidate to the control communicator. Failure leaves
-accepted time and traces unchanged; retry uses a fresh trial identity. Domain
-callbacks own their internal collective phases. Unexpected exceptions propagate
-directly to the fatal boundary. Only a nonfinite returned candidate is agreed
-after all callbacks return. MPI process failure recovery is not promised.
 
 The [equation-state contract](CauchyState.md) describes semantic `EquationDofs`
 bindings, physical ownership, layout-aware block views and explicit kernel
@@ -529,17 +520,12 @@ preserve every block. See [interface reconstruction](../guides/cauchy_multidomai
 for the admitted mixture fluxes, limiter choices and complete-row fallback.
 RANS and incompressible physical models are not supplied by the bundle container.
 
-Checkpoint writing calls native `Runtime::WriteArray` on the owned field;
-there is no normalization buffer to AoS. Contiguous-row arrays use format3
-row-ordered values. Column/tiled arrays use format4 component datasets and
-physical-layout descriptors, omitting unused padding. Runtime reads may restore
-matching-rank placement or select another physical layout through direct HDF5
-memory/file selections. Cauchy explicitly reads file row shards and transfers
-by persistent cell ID into the configured target arrays, so writer layout/rank
-count is not a restart requirement. This may involve shard allocations and the
-redistribution transfer, not an application payload copy to normalize writing.
-The present HDF5 backend accepts host buffers only; device-resident direct I/O
-still rejects. See `RuntimeArrayIO` and `Cauchy/Checkpoint` distributed tests.
+Checkpoint field I/O uses `Runtime::WriteArray`. Contiguous rows use Runtime
+format 3. Column and tiled arrays use format 4 component datasets and layout
+descriptors, omitting unused padding. These are array storage formats within
+a Cauchy checkpoint. The parallel HDF5 backend accepts host buffers. CUDA
+capture stages the requested data on the host. Asynchronous output also
+detaches mutable host fields before handing them to the writer.
 
 For explicit in-memory conversion, `Runtime::ConvertLayout(array, layout)`
 allocates a destination and copies logical entries between AoS, SoA and AoSoA;
@@ -551,15 +537,6 @@ ghosts separately. Neither operation permutes an allocation in place.
 `array = ConvertLayout(array, layout)` rebinds the handle; retained views keep
 the former allocation alive. Ordinary `Array::CopyFrom` requires matching
 physical layouts.
-
-The foundation tests run at np1/2/4/8. They use an independent two-variable
-recurrence to compare shared and disjoint execution, reversed rank namespaces,
-rank-local rejection and retry epochs, empty local ownership, mixed physical
-field formats, subset updates and numerically poisoned ghosts. These foundation
-mocks do not establish physical inter-domain coupling. Real single-domain
-`Domain`, residuals, SSPRK3, basic IO and Python stepping are implemented
-separately below. The physical stage/packet controller described above has its
-own distributed fluid tests; the scalar mocks remain independent placement tests.
 
 `Config/SimulationConfig` expands immutable domain profiles, solver defaults,
 domain overrides and CLI pointers, retaining leaf provenance. Domain rank groups
@@ -663,23 +640,20 @@ discard the step first. Recomputing can advance the warm VR state and overwrites
 residual scratch. Use `Diagnostics()` for passive observation. First-stage tests
 cover planar/3D geometry, all three table layouts, inline/worker execution, empty
 owners, periodic constants, spatial order, smooth transport, shear and retry.
-`Simulation::Advance` coordinates domain candidates and the accepted clock;
-the executable uses this entry. `Simulation::ReadCheckpoint` currently restores a single domain's
-simulation and domain epochs. Directly advancing its contained Domain creates a
-clock mismatch that is rejected at the next coordinated advancement. Standalone
-Python Domain stepping remains a supported debugging/tuning frontend for domains
-without inter-domain boundaries. Interface domains advance through Simulation.
+`Simulation::Advance` wraps `AdvanceState` and schedules statistics after a
+successful step. The run controller calls `AdvanceState` directly so it can
+combine statistics with other accepted-step observations. Directly advancing a contained `Domain` breaks
+the shared clock. Use standalone Python `Domain` stepping only for domains
+without inter-domain boundaries.
 
-`cauchy_solver` builds `app/cauchy.exe`; it reads a Cauchy JSON and optional
-`--restart path.h5`. Paths are relative to its invocation directory. The current
-executable requires one domain spanning all simulation ranks. Mesh input uses
-`mesh.boundaryIds` for explicit CGNS name/zone mapping; physical BCs are keyed by
-those zone integers. Python `DNDSR.Cauchy.Domain` accepts an already prepared native
-mesh and the same config JSON; `flow` is the same shared Runtime Array allocation.
-No per-element Python loop or duplicate Python state participates in stepping.
-CGNS zone IDs retain Geom's reserved meanings: `0` interior, `1` invalid/null,
-and `-1..-6` periodic frames. Cauchy validates the boundary-name map before mesh
-collectives; ordinary physical IDs must be at least2.
+`cauchy_solver` builds `app/cauchy.exe`. The executable accepts single-domain
+and [multidomain cases](../guides/cauchy_multidomain.md) with a Cauchy JSON
+configuration and optional `--restart path.h5`. Paths are relative to the
+invocation directory. `mesh.boundaryIds` maps CGNS names to zone integers.
+Physical IDs start at 2. Geom reserves 0 for interior, 1 for invalid or null
+and −1 through −6 for periodic frames. Python `DNDSR.Cauchy.Domain` accepts
+a prepared native mesh and the same configuration. Its `flow` field shares
+the native Runtime allocation.
 
 `initialProfile` supplies quadrature-integrated conservative cell averages;
 `initialPrimitive` remains the constant/background physical input. Standard
@@ -704,20 +678,13 @@ library). Python changes additionally require rebuilding `cauchy_pybind11` and
 installing the `py` component; rebuilding the DNDS/Geom/CFV/EulerP bindings alone
 does not refresh Cauchy's shared library or its configuration parser.
 
-Diagnostics and output use independent reconstruction scratch, so changing
-history/output cadence cannot change a fixed-sweep solution. CSV history records
-conservation, minima, accepted-state residual, body force, reconstruction update,
-analytic error and stage fallback counts. Force is the integrated numerical wall
-momentum flux (pressure minus Newtonian traction), with outward fluid normal.
-Final output includes a matching-partition restart and collective volume and
-boundary VTKHDF files. The [output contract](CauchyOutput.md) specifies the
-optional boundary flux fields and their signs.
-`output.hdfDeflateLevel` selects VTKHDF compression from0to9; the new frontend
-defaults to0. Per-call Geom output settings leave the shared mesh's defaults
-unchanged and must agree across ranks. The initial cs compressed-output campaign
-exposed intermittent unreadable offset chunks. This is an open MPI/HDF5 I/O
-investigation, not proof of a numerical-array mismatch; preserve the affected
-files and validate stored datasets independently before using them as evidence.
+`HistoryBatch` captures the residual from the last spatial evaluation before
+refreshing stale accepted-time boundary fluxes. History, visualization and
+temporal statistics share the requested endpoint evaluation. It borrows idle
+solver storage and preserves accepted means, warm coefficients and limiter
+history. Force uses the integrated numerical momentum flux with the outward
+fluid normal. See the [output contract](CauchyOutput.md) for observation
+times, signs, file formats and live controls.
 
 Optional `numerics.positivity` prepares an equation-owned internal-energy-density
 bound at `temperatureFloor`. The common policy tests density and total energy
@@ -774,27 +741,24 @@ flow5 policy tests. Extended equations retain uncompressed explicit residual
 updates with whole-step rejection and caller-controlled smaller-dt retry;
 see [the explicit acceptance contract](CauchyPositivity.md#explicit-stage-acceptance-and-retry).
 
-Checkpoint format4 records structured numerical/physical metadata, canonical
-`cell_ids`, owned means and physical time history. Reconstruction coefficients
-are omitted by default; an explicit option saves a compatible warm guess.
-Missing or incompatible polynomial caches cold-start at zero. A cold restart
-does not promise bit-identical finite-sweep continuation. Formats2/3 remain
-readable under their documented compatibility checks. Ghosts and iteration
-scratch are regenerated.
+Cauchy checkpoint format 6 records physical and numerical metadata, persistent
+cell IDs, owned means and applicable time history. The reader supports
+formats 2 through 6 subject to compatibility checks. Set
+`output.checkpointReconstruction=true` to retain a compatible VR warm start.
+Missing or incompatible coefficients start at zero, which can change a
+finite-sweep continuation. Ghosts and iteration scratch are regenerated.
 
-Native I/O writes retained Array storage directly, including SoA/AoSoA, without
-an AoS normalization buffer. Reading uses parallel file shards and canonical
-row transfers keyed by persistent cell IDs, supporting changed rank counts,
-ownership, local order and physical layout on the same physical mesh/schema.
-Validation precedes accepted-state replacement and preserves existing field
-allocations/bindings. See [the checkpoint contract](CauchyImplicit.md) for cache,
-history, geometry and legacy-format details. Broader visualization/statistics
-and user-defined outputs remain later composition work.
+`Simulation::ReadCheckpoint` imports file shards by persistent cell ID.
+A compatible physical mesh and equation schema can resume with a different
+rank count, partition, local order or array layout. The controller checks
+the domain clocks, prepares interface traces and reserves all destinations
+before replacing accepted fields. See [checkpoint capture and publication](CauchyOutput.md#checkpoint-capture-and-publication)
+and [temporal statistics](CauchyOutput.md#temporal-statistics).
 
-Caller responsibilities: invoke domain collectives in matching order on its
-communicator; serialize each Domain/Workspace, mesh publication and debug edits;
-release retained writable/debug views before stepping or loading. Read-only flow
-views may coexist with candidate evaluation but intentionally block commit.
+All simulation ranks enter coordinated operations in matching order.
+Serialize each domain and workspace, mesh publication and debug edits.
+Release retained writable views before stepping, capture or restart.
+Read-only flow views may coexist with candidate evaluation but block commit.
 Release residual views before the next evaluation. Do not rebind domain-owned
 fields, alias residual output to an input, or use escaped raw pointers. Keep MPI
 contexts and solver objects alive until operations finish and destroy them before

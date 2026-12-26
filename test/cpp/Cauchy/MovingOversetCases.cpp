@@ -1,8 +1,13 @@
 #include "doctest.h"
+#include <algorithm>
+#include <array>
 #include <filesystem>
+#include <numeric>
+#include <type_traits>
 #include <unistd.h>
 #include "StaticOversetFixture.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
+#include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Physics/ACMFlux.hpp"
 
@@ -430,14 +435,113 @@ TEST_CASE("Moving free pressure keeps its implicit datum at AMR and on the new d
     CHECK(advanced[1] / advanced[0] == doctest::Approx(-2.).epsilon(1.e-11));
 }
 
+namespace
+{
+    struct RestartCell
+    {
+        std::array<T::I, 2> key;
+        T::I active, age;
+        std::array<double, 5> mean{};
+    };
+
+    // Small fixture oracle. Keep every leaf, including holes with no BG
+    // numerical row. The field comparison is keyed independently of rank
+    // and storage order and cannot be satisfied by a permutation of means.
+    std::vector<RestartCell> RestartCells(const C::Simulation &simulation)
+    {
+        static_assert(std::is_trivially_copyable_v<RestartCell>);
+        const DNDS::MPIInfo comm(simulation.Placement().Control());
+        std::vector<RestartCell> local;
+        for (const auto d : simulation.Placement().LocalDomains())
+        {
+            const auto &domain = simulation.GetDomain(d);
+            const auto &geometry = domain.Discretization().PreparedGeometry();
+            const auto ids = C::CheckpointMetadata::CellIds(domain, true);
+            const auto keys = ids.Read();
+            const auto mask = geometry.Activity()->AcquireRead();
+            std::optional<T::R::Array<uint32_t>::ReadLease> ages;
+            if (geometry.BackgroundAge())
+                ages.emplace(geometry.BackgroundAge()->Read());
+            const auto read = domain.Dofs().ReadOwned();
+            const auto layout = read.ComponentLayout();
+            const auto values = layout.View();
+            REQUIRE(values.ComponentNumber() == 5);
+            for (T::I i = 0; i < ids.RowCount(); ++i)
+            {
+                RestartCell row{{d, keys.View()(i, 0)}, mask.HostView().IsActive(i), ages ? T::I(ages->View()(i, 0)) : -1};
+                if (row.active)
+                {
+                    const auto cell = geometry.IsCartesian() ? geometry.CartesianNumbering().LeafToCell(i) : i;
+                    for (int j = 0; j < 5; ++j)
+                        row.mean[j] = values(cell, j);
+                }
+                local.push_back(row);
+            }
+        }
+        const int bytes = int(local.size() * sizeof(RestartCell));
+        std::vector<int> counts(comm.size), offsets(comm.size);
+        MPI_Allgather(&bytes, 1, MPI_INT, counts.data(), 1, MPI_INT, comm.comm);
+        std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+        std::vector<RestartCell> all((offsets.back() + counts.back()) / sizeof(RestartCell));
+        MPI_Allgatherv(local.data(), bytes, MPI_BYTE, all.data(), counts.data(), offsets.data(), MPI_BYTE, comm.comm);
+        std::sort(all.begin(), all.end(), [](const auto &a, const auto &b)
+                  { return a.key < b.key; });
+        return all;
+    }
+
+    void CompareRestartCells(const std::vector<RestartCell> &expected, const std::vector<RestartCell> &actual, double tolerance)
+    {
+        REQUIRE(expected.size() == actual.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            const auto &a = expected[i], &b = actual[i];
+            CAPTURE(a.key[0]);
+            CAPTURE(a.key[1]);
+            if (i)
+                CHECK(expected[i - 1].key != a.key);
+            CHECK(a.key == b.key);
+            CHECK(a.active == b.active);
+            CHECK(a.age == b.age);
+            if (a.active)
+                for (int j = 0; j < 5; ++j)
+                    CHECK(std::abs(a.mean[j] - b.mean[j]) <= tolerance * std::max(1., std::abs(a.mean[j])));
+        }
+    }
+
+    using History = std::array<std::vector<C::NonlinearProgress>, 3>;
+
+    History AdvanceAndObserve(C::Simulation &simulation)
+    {
+        History history;
+        for (auto d : simulation.Placement().LocalDomains())
+            simulation.GetDomain(d).SetProgressObserver([&, d](const auto &row)
+                                                        { history[d].push_back(row); });
+        const auto result = simulation.Advance(.001);
+        for (auto d : simulation.Placement().LocalDomains())
+            simulation.GetDomain(d).SetProgressObserver({});
+        REQUIRE(result.accepted);
+        return history;
+    }
+}
+
 TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and new rank ownership")
 {
     DNDS::MPIInfo mpi;
     mpi.setWorld();
-    const auto make = [](int n)
+    bool compareStep = false;
+    SUBCASE("ILU at each interval phase") {}
+    SUBCASE("Jacobi after a cut") { compareStep = true; }
+    const auto make = [compareStep](int n)
     {
         auto input = MovingInput(n, false);
         input["treeOverset"]["backgroundMinActiveIntervals"] = 4;
+        // Rank-local ILU changes the preconditioner when the cut moves.
+        // One Jacobi sweep per halo retains the same iteration equations.
+        if (compareStep)
+        {
+            input["defaults"]["implicit"]["linear"]["method"] = "jacobi";
+            input["defaults"]["implicit"]["minIterations"] = 3;
+        }
         return input;
     };
     const auto config = C::SimulationConfig::ResolveCollective(make(mpi.size), mpi.comm);
@@ -455,7 +559,7 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
     int pid = getpid();
     MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
     const auto path = (std::filesystem::temp_directory_path() / ("cauchy-moving-" + std::to_string(pid) + ".h5")).string();
-    for (int phase = 0; phase < 3; ++phase)
+    for (int phase = 0; phase < (compareStep ? 1 : 3); ++phase)
     {
         if (phase == 1)
             REQUIRE(original.Advance(.002, .007).accepted);
@@ -464,6 +568,16 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
         original.WriteCheckpoint(path, true);
         const auto expected = PressureOrFlowMoments(original);
         const auto metadata = original.OversetCheckpoint();
+        const auto saved = RestartCells(original);
+        const auto savedStep = original.Step();
+        const auto savedTime = original.Time();
+        History history;
+        std::vector<RestartCell> continued;
+        if (compareStep)
+        {
+            history = AdvanceAndObserve(original);
+            continued = RestartCells(original);
+        }
         MPI_Comm readers = MPI_COMM_NULL;
         const int count = phase == 1 ? mpi.size : std::max(1, mpi.size / 2);
         MPI_Comm_split(mpi.comm, mpi.rank < count ? 0 : MPI_UNDEFINED, mpi.rank, &readers);
@@ -476,14 +590,43 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
                 CHECK_THROWS(next.PreparePhysicalInterval());
                 next.ReadCheckpoint(path);
                 CHECK(next.OversetCheckpoint() == metadata);
-                CHECK(next.Time() == original.Time());
-                CHECK(next.Step() == original.Step());
+                CHECK(next.Time() == savedTime);
+                CHECK(next.Step() == savedStep);
+                CompareRestartCells(saved, RestartCells(next), 0.);
                 const auto actual = PressureOrFlowMoments(next);
                 for (size_t i = 0; i < actual.size(); ++i)
                     CHECK(actual[i] == doctest::Approx(expected[i]).epsilon(5.e-12));
                 CHECK(next.PreparePhysicalInterval() == doctest::Approx(phase == 1 ? .003 : .005));
                 CHECK(next.GetOversetDiagnostics().epoch == uint64_t(phase == 2 ? 2 : 1));
-                REQUIRE(next.Advance(.001).accepted);
+                if (!compareStep)
+                    REQUIRE(next.Advance(.001).accepted);
+                else
+                {
+                    const auto replay = AdvanceAndObserve(next);
+                    CHECK(next.Time() == original.Time());
+                    CHECK(next.Step() == original.Step());
+                    CompareRestartCells(continued, RestartCells(next), 5.e-12);
+                    for (auto d : next.Placement().LocalDomains())
+                    {
+                        CAPTURE(d);
+                        REQUIRE_FALSE(history[d].empty());
+                        REQUIRE(replay[d].size() == history[d].size());
+                        CHECK(replay[d].back().terminal);
+                        for (size_t k = 0; k < history[d].size(); ++k)
+                        {
+                            const auto &a = history[d][k], &b = replay[d][k];
+                            CHECK(a.stage == b.stage);
+                            CHECK(a.iteration == b.iteration);
+                            CHECK(a.observedIteration == b.observedIteration);
+                            CHECK(a.converged == b.converged);
+                            CHECK(a.terminal == b.terminal);
+                            CHECK(a.linearIterations == b.linearIterations);
+                            REQUIRE(a.residual.size() == b.residual.size());
+                            for (size_t j = 0; j < a.residual.size(); ++j)
+                                CHECK(std::abs(a.residual[j] - b.residual[j]) <= 5.e-12 * std::max(1., std::abs(a.residual[j])));
+                        }
+                    }
+                }
             }
             MPI_Comm_free(&readers);
         }

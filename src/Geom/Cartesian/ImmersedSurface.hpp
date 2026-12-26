@@ -54,6 +54,18 @@ namespace DNDS::Geom::Cartesian
         static ImmersedSurface Prepare(int dim, const std::shared_ptr<Runtime::CommunicationContext> &context,
                                        const CartesianInput::CartesianMeshSettings &settings,
                                        std::shared_ptr<const PreparedBoundaryQueries> imported = {}, bool stationary = false);
+        /// One ordered analytic catalog or a single imported surface. Agreement
+        /// precedes any imported-wall provider call on this communicator.
+        static std::vector<ImmersedSurface> PrepareCatalog(int dim, const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                                           const CartesianInput::CartesianMeshSettings &settings,
+                                                           std::shared_ptr<const PreparedBoundaryQueries> imported = {}, bool stationary = false);
+        bool Analytic() const;
+        /// Purely local operations on analytic bodies, for callers admitting
+        /// an entire catalog in one checked phase.
+        template <int dim>
+        std::vector<uint8_t> ClassifyAnalytic(const CartesianCellSpace<dim> &space, const RigidPose &pose) const;
+        std::vector<WallIntercept> ProjectAnalytic(const RigidPose &pose, const std::vector<tPoint> &points,
+                                                   const std::vector<real> &ranges) const;
         int Dimension() const;
         index Body() const;
         int Zone() const;

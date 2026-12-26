@@ -36,6 +36,15 @@ namespace DNDS::CFV
         real worstCondition = 0, maximumAmplification = 0;
     };
 
+    /// Optional contiguous site ranges for observers that share a fit plan.
+    /// Input ends are local exclusive offsets, including repeated offsets for
+    /// empty ranges. Output counters retain an independent donor set per range.
+    struct ImmersedFitGroups
+    {
+        std::vector<size_t> ends;
+        std::vector<ImmersedFitCounters> counters;
+    };
+
     /// One-sided constant-density velocity/kinematic-pressure extension.
     /// Prepare collectively for one mask, pose and site order. Apply is
     /// collective even on ranks with no targets. No solid DOF is read.
@@ -51,7 +60,8 @@ namespace DNDS::CFV
         static ImmersedExtension Prepare(const Geom::Cartesian::CartesianCellSpace<dim> &space,
                                          const Geom::Cartesian::CellActivity &active,
                                          const std::vector<ImmersedSite> &sites,
-                                         const Geom::Cartesian::CartesianCellNumbering *numbering = nullptr);
+                                         const Geom::Cartesian::CartesianCellNumbering *numbering = nullptr,
+                                         ImmersedFitGroups *groups = nullptr);
         const ImmersedFitCounters &Counters() const;
         /// Each donor slot refers to one row of this immutable route.
         const Runtime::PayloadPlan &DonorPlan() const;

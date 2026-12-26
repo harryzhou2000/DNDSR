@@ -250,6 +250,26 @@ TEST_CASE("Cartesian cell consumers use active arithmetic volumes with neutral e
     StateConsumers<2>();
     StateConsumers<3>();
 }
+TEST_CASE("Cartesian FV admission rejects a prescribed trajectory without sampling it")
+{
+    T::Fixture<2> fixture(true, T::Solid::Low, 1, true);
+    auto settings = T::Settings(T::CompactGeometry(fixture.geometry), false);
+    auto motion = std::make_shared<T::C::PrescribedTrajectory>();
+    int calls = 0;
+    motion->revision = 1;
+    motion->sample = [&](double)
+    {
+        ++calls;
+        return T::C::RigidKinematics{};
+    };
+    motion->travelUpper = [](double, double, double)
+    { return 0.; };
+    settings.motion.trajectory = motion;
+    const auto equation = T::C::EquationSystem::Resolve(settings.equation);
+    const T::C::PreparedDomainGeometry geometry(fixture.space, fixture.mask);
+    CHECK_THROWS(T::C::FiniteVolume(geometry, settings, equation));
+    CHECK(calls == 0);
+}
 TEST_CASE("Cartesian conservative initialization seeds holes and averages active spatial overrides")
 {
     Initialization<2>();

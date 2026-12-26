@@ -140,7 +140,7 @@ namespace DNDS::CFV
     ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<dim> &space,
                                                  const C::CellActivity &active,
                                                  const std::vector<ImmersedSite> &sites,
-                                                 const C::CartesianCellNumbering *numbering)
+                                                 const C::CartesianCellNumbering *numbering, ImmersedFitGroups *groups)
     {
         const auto &tree = space.Mesh().Topology();
         const auto &context = tree.Context();
@@ -151,6 +151,13 @@ namespace DNDS::CFV
         std::vector<Geom::DyadicTree::LatticeBox<dim>> boxes;
         context->LocalStage([&]
                             {
+            if (groups)
+            {
+                const auto &ends = groups->ends;
+                DNDS_check_throw_info(!ends.empty() && std::is_sorted(ends.begin(), ends.end()) && ends.back() == sites.size(),
+                                      "invalid immersed fit range offsets");
+                groups->counters.assign(ends.size(), ImmersedFitCounters{});
+            }
             active.ValidateFor(space.Cells());
             DNDS_check_throw_info(active.GetDevice() == R::Device::Host(), "immersed extension requires host activity");
             boxes.resize(sites.size());
@@ -225,14 +232,36 @@ namespace DNDS::CFV
                 data->fits[size_t(q)] = FitSite(dim, sites[size_t(q)], donors, local);
                 fitRanges[size_t(q)] = {local.worstCondition, local.maximumAmplification};
             });
+            // A remote row used by two ranges appears once on the wire and
+            // once in each range's diagnostics, just as for separate plans.
+            std::vector<size_t> lastRange;
+            size_t range = 0;
+            if (groups)
+                lastRange.assign(requests.size(), groups->ends.size());
             selected.reserve(requests.size());
             for (size_t q = 0; q < sites.size(); ++q)
             {
                 auto &fit = data->fits[q];
                 data->stats.worstCondition = std::max(data->stats.worstCondition, fitRanges[q][0]);
                 data->stats.maximumAmplification = std::max(data->stats.maximumAmplification, fitRanges[q][1]);
+                if (groups)
+                {
+                    while (q >= groups->ends[range])
+                        ++range;
+                    auto &local = groups->counters[range];
+                    ++local.sites;
+                    local.worstCondition = std::max(local.worstCondition, fitRanges[q][0]);
+                    local.maximumAmplification = std::max(local.maximumAmplification, fitRanges[q][1]);
+                }
                 for (auto &w : fit.support)
                 {
+                    if (groups && lastRange[w.slot] != range)
+                    {
+                        lastRange[w.slot] = range;
+                        auto &local = groups->counters[range];
+                        ++local.uniqueDonors;
+                        local.remoteDonors += requests[w.slot].sourceRank != tree.Rank();
+                    }
                     auto &slot = slots[w.slot];
                     if (slot < 0)
                     {
@@ -366,6 +395,6 @@ namespace DNDS::CFV
         return output;
     }
 
-    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<2> &, const C::CellActivity &, const std::vector<ImmersedSite> &, const C::CartesianCellNumbering *);
-    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<3> &, const C::CellActivity &, const std::vector<ImmersedSite> &, const C::CartesianCellNumbering *);
+    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<2> &, const C::CellActivity &, const std::vector<ImmersedSite> &, const C::CartesianCellNumbering *, ImmersedFitGroups *);
+    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<3> &, const C::CellActivity &, const std::vector<ImmersedSite> &, const C::CartesianCellNumbering *, ImmersedFitGroups *);
 }

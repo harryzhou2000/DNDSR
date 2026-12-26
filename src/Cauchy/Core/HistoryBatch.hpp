@@ -14,6 +14,8 @@ namespace DNDS::Cauchy
     class SpatialBatch;
     class NumericalReductions;
     struct DomainSettings;
+    struct ImmersedLoads;
+    struct ImmersedSiteObservation;
 
     /// Compact reporting payload indexed by simulation domain, even for
     /// disjoint placements. Absent slots never allocate a mesh or FV field.
@@ -53,6 +55,11 @@ namespace DNDS::Cauchy
         /// Called after all requested local measurements. The shape round
         /// distinguishes an absent owner from an unavailable face product.
         static void Combine(std::vector<HistorySample> &, const NumericalReductions &, bool accepted);
+        /// One admitted IBM observation for all requested body IDs. The
+        /// endpoint cache contains reduced loads only, never site payloads.
+        static std::vector<ImmersedLoads> ObserveImmersed(Domain &, const std::vector<std::optional<index>> &bodies,
+                                                          std::vector<ImmersedSiteObservation> *rows = nullptr);
+        static PreparedImmersedWall CaptureImmersedWall(Domain &, bool internal, index sequence);
         static std::vector<HistorySample> Accepted(Simulation &, const std::vector<int> &forceZones,
                                                    const std::vector<std::vector<int>> &fluxZones,
                                                    bool record, bool bounds, AcceptedObservation *observation = nullptr);

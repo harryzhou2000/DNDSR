@@ -99,18 +99,18 @@ namespace DNDS::Cauchy
             const StatisticsInput &input;
             std::tuple<std::vector<Geom::Setup::PartitionColumn<real>>> payloads;
             std::vector<index> sendOffsets, send, receiveOffsets, receive;
-            Json metadata;
+            std::pair<Json, Runtime::Array<real>> archive;
             Runtime::Array<real> received;
             explicit StatisticsRows(const StatisticsInput &input)
-                : MeshMember(MPIInfo(input.route.Communicator())), input(input) {}
-            DNDS_LOCAL_OPERATOR std::string Describe() const { return "Cauchy/statistics/v1"; }
+                : MeshMember(MPIInfo(input.route.Communicator())), input(input), archive(input.source.Archive()) {}
+            /// Normalization clocks and policy must travel with the same
+            /// meaning on every member, even a rank gaining its first row.
+            DNDS_LOCAL_OPERATOR std::string Describe() const { return "Cauchy/statistics/v1/" + archive.first.dump(); }
             DNDS_LOCAL_OPERATOR void Prepare()
             {
                 const auto &route = input.route;
                 DNDS_check_throw_info(route.Valid() && !route.HasCollisions(), "invalid statistics migration route");
-                auto archive = input.source.Archive();
                 DNDS_check_throw_info(archive.second.RowCount() == route.SourceRows(), "statistics source rows changed");
-                metadata = std::move(archive.first);
                 const auto flatten = [](const auto &peers, auto &offsets, auto &rows, index count)
                 {
                     offsets.push_back(0);
@@ -125,7 +125,7 @@ namespace DNDS::Cauchy
                 flatten(route.ReceiveRows(), receiveOffsets, receive, route.DestinationRows());
                 std::get<0>(payloads).push_back({std::move(archive.second), &received, &sendOffsets, &send, &receiveOffsets, {}, &receive});
             }
-            DNDS_LOCAL_OPERATOR void Finish() { input.destination.RestoreLocal(metadata, received); }
+            DNDS_LOCAL_OPERATOR void Finish() { input.destination.RestoreLocal(archive.first, received); }
         };
     }
 

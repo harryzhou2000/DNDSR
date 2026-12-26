@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/IO/OutputCoordinator.hpp"
 #include "Cauchy/IO/RunControl.hpp"
 #include "Cauchy/IO/PreparedImmersedWall.hpp"
@@ -27,6 +28,15 @@ namespace
     using DNDS::Geom::tPoint;
     DNDS::MPIInfo mpi;
     std::atomic<int> traceBindings{0};
+    std::atomic<int> loadSums{0};
+
+    // Count the thirteen real integral components as a single packet,
+    // including Runtime's lazy-wait variant of the same blocking contract.
+    void CountLoadSums(int count, MPI_Datatype type, MPI_Op op)
+    {
+        if (type == MPI_DOUBLE && op == MPI_SUM && (count == 13 || count == 26))
+            ++loadSums;
+    }
 
     C::DomainSettings Settings()
     {
@@ -124,6 +134,18 @@ namespace
         if (mpi.size > 1)
             CHECK(loads.remoteDonors > 0);
     }
+}
+
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    CountLoadSums(count, type, op);
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    CountLoadSums(count, type, op);
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
 }
 
 // Runtime agrees the exact inherited channel when compiling a binding.
@@ -1005,6 +1027,65 @@ TEST_CASE("Moving passive P1 sizing follows an IBM body and preserves the admitt
     CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
 }
 
+TEST_CASE("IBM observation agrees body order and reduces two load rows together")
+{
+    for (bool reconstructed : {false, true})
+    {
+        CAPTURE(reconstructed);
+        auto s = DiskPairSettings();
+        s.implicit.collectiveChecks = true;
+        if (reconstructed)
+        {
+            s.immersedWall.followBand = 0;
+            for (auto &b : s.immersedWall.bodies)
+                b.motion = {};
+        }
+        REQUIRE(s.immersedWall.Reconstructed() == reconstructed);
+        C::Simulation simulation(Config(s), mpi.comm);
+        auto &domain = simulation.GetDomain(0);
+        {
+            auto write = domain.Dofs().CoupledField().Owned().Write();
+            auto state = write.View();
+            for (DNDS::index cell = 0; cell < state.RowCount(); ++cell)
+                state(cell, 3) = 1. + .001 * double(cell + 1);
+        }
+        const auto left = simulation.MeasureImmersedLoads(19);
+        const auto right = simulation.MeasureImmersedLoads(6);
+        std::vector<C::ImmersedSiteObservation> rows;
+        const int before = loadSums;
+        const auto results = C::HistoryBatch::ObserveImmersed(domain, {6, 19}, &rows);
+        REQUIRE(results.size() == 2);
+        CHECK(loadSums == before + 1);
+        size_t slot = 0;
+        for (const auto &ref : {right, left})
+        {
+            const auto &v = results[slot++];
+            CHECK(v.area == doctest::Approx(ref.area));
+            CHECK(v.sites == ref.sites);
+            CHECK(v.stateFallbacks == ref.stateFallbacks);
+            CHECK(v.remoteDonors == ref.remoteDonors);
+            CHECK(v.minimumPressure == ref.minimumPressure);
+            CHECK(v.maximumPressure == ref.maximumPressure);
+            CHECK(v.maximumSpeed == ref.maximumSpeed);
+            CHECK(v.maximumAmplification == ref.maximumAmplification);
+            CHECK(v.worstCondition == ref.worstCondition);
+            for (int d = 0; d < 3; ++d)
+            {
+                CHECK(v.pressureForce[d] == doctest::Approx(ref.pressureForce[d]).epsilon(1.e-12));
+                CHECK(v.viscousForce[d] == doctest::Approx(ref.viscousForce[d]).epsilon(1.e-12));
+                CHECK(v.moment[d] == doctest::Approx(ref.moment[d]).epsilon(1.e-12));
+            }
+        }
+        CHECK(std::is_partitioned(rows.begin(), rows.end(), [](const auto &row)
+                                  { return row.body == 6; }));
+        CHECK(simulation.MeasureImmersedLoads(19).pressureForce == results[1].pressureForce);
+        CHECK(loadSums == before + 1);
+        // Even a local cache hit must not skip agreement of the request.
+        if (mpi.size > 1 && domain.Discretization().Metrics().Communication()->ChecksCollectivePreflight())
+            CHECK_THROWS(simulation.MeasureImmersedLoads(mpi.rank ? 6 : 19));
+    }
+}
+
 TEST_CASE("independent disks carry their zones through adaptive motion and restart")
 {
     const auto s = DiskPairSettings();
@@ -1128,6 +1209,67 @@ TEST_CASE("each physical stage publishes its own center mask and only the requir
         }
         CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(errors, mpi.comm) == 0);
         CHECK(flow.Step() == 0);
+    }
+}
+
+TEST_CASE("IBM catalog and stage agreement preserve every body in order")
+{
+    using Surface = DNDS::Geom::Cartesian::ImmersedSurface;
+    const auto context = DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm);
+    const auto s = DiskPairSettings();
+    const auto &cart = s.mesh.cartesian;
+    const bool last = mpi.rank == mpi.size - 1;
+    if (mpi.size > 1)
+    {
+        auto changed = cart;
+        if (last)
+            changed.solids.back().region.radius *= .75;
+        CHECK_THROWS(Surface::PrepareCatalog(2, context, changed));
+        if (last)
+            changed.solids.pop_back();
+        CHECK_THROWS(Surface::PrepareCatalog(2, context, changed));
+    }
+    auto invalid = cart;
+    if (last)
+        invalid.solids.back().region.radius = -1;
+    CHECK_THROWS(Surface::PrepareCatalog(2, context, invalid));
+    const auto surfaces = Surface::PrepareCatalog(2, context, cart);
+    REQUIRE(surfaces.size() == 2);
+    C::ImmersedWall wall{};
+    for (size_t b = 0; b < surfaces.size(); ++b)
+    {
+        auto single = cart;
+        single.solids = {cart.solids[b]};
+        const auto standalone = Surface::Prepare(2, context, single);
+        CHECK(surfaces[b].Body() == standalone.Body());
+        CHECK(surfaces[b].Zone() == standalone.Zone());
+        CHECK(surfaces[b].Fingerprint() == standalone.Fingerprint());
+        const auto law = s.immersedWall.Motion(surfaces[b].Body());
+        wall.bodies.push_back({surfaces[b], C::RigidMotion(law, 2), 1., false});
+    }
+    const std::vector<DNDS::real> times{0, .025, .05};
+    if (mpi.size > 1)
+    {
+        auto divergent = wall;
+        if (last)
+        {
+            auto law = divergent.bodies.back().motion.Settings();
+            law.translationVelocity[0] = std::nextafter(law.translationVelocity[0], 1.);
+            divergent.bodies.back().motion = C::RigidMotion(law, 2);
+        }
+        CHECK_THROWS(divergent.Stages(times, context));
+    }
+    const auto stages = wall.Stages(times, context);
+    REQUIRE(stages.size() == times.size());
+    for (size_t j = 0; j < times.size(); ++j)
+    {
+        REQUIRE(stages[j].size() == surfaces.size());
+        for (size_t b = 0; b < surfaces.size(); ++b)
+        {
+            const auto direct = wall.bodies[b].At(times[j], context);
+            CHECK(stages[j][b].sample.center == direct.sample.center);
+            CHECK(stages[j][b].sample.velocity == direct.sample.velocity);
+        }
     }
 }
 

@@ -6,6 +6,8 @@
 #include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "DNDS/MPI/Failure.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
+#include <climits>
 #include "DNDS/IO/ContentHash.hpp"
 
 namespace DNDS::Cauchy::CheckpointMetadata
@@ -122,6 +124,21 @@ namespace DNDS::Cauchy::CheckpointMetadata
         if (equation.HasRANS())
             result["rans"] = equation.RANS().Settings();
         return result;
+    }
+    void AgreePath(const MPIInfo &mpi, const std::string &path)
+    {
+        std::string reference;
+        int length = 0;
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(!path.empty() && path.find('\0') == std::string::npos && path.size() <= size_t(INT_MAX), "invalid Cauchy archive path");
+            if (mpi.rank == 0) length = int(path.size()); });
+        MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
+        MPI::LocalStage(mpi, [&]
+                        { reference = mpi.rank == 0 ? path : std::string(size_t(length), '\0'); });
+        MPI_Bcast(reference.data(), length, MPI_CHAR, 0, mpi.comm);
+        MPI::LocalStage(mpi, [&]
+                        { DNDS_check_throw_info(path == reference, "Cauchy archive paths differ between control ranks"); });
     }
     void AgreeLoadMode(const MPIInfo &mpi, CheckpointLoadMode mode)
     {

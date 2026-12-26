@@ -1,4 +1,6 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/Discretization/ImmersedLoadBatch.hpp"
 #include "Simulation.hpp"
 #include "ImmersedExecution.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
@@ -186,7 +188,7 @@ namespace DNDS::Cauchy
             domain.RequireAcceptedClock(_time, _step);
             DNDS_check_throw_info(!domain._stepClaim && !_activeSessions, "immersed loads require a quiescent accepted state");
             domain._execution.Synchronize(); });
-        return domain.ObserveImmersed({body}).front();
+        return HistoryBatch::ObserveImmersed(domain, {body}).front();
     }
 
     // No numerical storage is retained. A new FV evaluation invalidates this
@@ -202,28 +204,27 @@ namespace DNDS::Cauchy
         LoadObservation(const std::vector<std::optional<index>> &requested, const R::Array<real> &state, real t, bool spatial)
             : bodies(requested), means(state), time(t), reconstructed(spatial)
         {
-            loads.reserve(bodies.size());
         }
     };
 
-    std::vector<ImmersedLoads> Domain::ObserveImmersed(const std::vector<std::optional<index>> &bodies,
-                                                       std::vector<ImmersedSiteObservation> *rows)
+    std::vector<ImmersedLoads> HistoryBatch::ObserveImmersed(Domain &domain, const std::vector<std::optional<index>> &bodies,
+                                                             std::vector<ImmersedSiteObservation> *rows)
     {
-        if (rows)
-            rows->clear();
-        const auto &fv = Discretization();
+        const auto &fv = domain.Discretization();
+        const ImmersedLoadBatch batch(fv.Metrics().Communication(), bodies, rows);
         const auto &geometry = fv.PreparedGeometry();
+        DNDS_check_throw_info(geometry.Immersed(), "physical observation requires an immersed domain");
         const bool projected = !fv.Settings().immersedWall.Reconstructed();
-        auto &work = *_execution.workspace;
-        const auto &mean = Dofs().CoupledField();
+        auto &work = *domain._execution.workspace;
+        const auto &mean = domain.Dofs().CoupledField();
         const auto &owned = mean.Owned();
-        auto &reconstruction = *_state.reconstruction;
+        auto &reconstruction = *domain._state.reconstruction;
         // The terminal implicit observation uses the trial rows subsequently
         // copied into the accepted state. Check both ends of that publication.
         // Explicit updates, a restart or external writes can invalidate it.
-        const bool prepared = !projected && !_stepClaim && work.boundaryMomentumCurrent &&
-                              _fluxMeanEpochs.front() == owned.MutationEpoch() && work.rhsState &&
-                              work.rhsState->Current(_state.trial, work.incoming, _state.time) &&
+        const bool prepared = !projected && !domain._stepClaim && work.boundaryMomentumCurrent &&
+                              domain._fluxMeanEpochs.front() == owned.MutationEpoch() && work.rhsState &&
+                              work.rhsState->Current(domain._state.trial, work.incoming, domain._state.time) &&
                               (!fv.PolynomialReconstruction() ||
                                (reconstruction.FinalizedCurrent() && work.rhsCoefficients &&
                                 work.rhsCoefficients->Current(reconstruction.FinalizedValues())));
@@ -233,14 +234,18 @@ namespace DNDS::Cauchy
                               (!fv.PolynomialReconstruction() ||
                                (reconstruction.WarmValues().PhysicalField(0).Owned().Storage().IsReadyForRead() &&
                                 reconstruction.FinalizedValues().PhysicalField(0).Owned().Storage().IsReadyForRead()));
-        const int spatial = fv.Reductions().Value<Runtime::Reduction::Min>(readable ? int(prepared) : -1);
-        DNDS_check_throw_info(spatial >= 0, "immersed loads require completed accepted state and reconstruction writes");
         auto &cache = work.physicalLoads;
-        const bool hit = !rows && cache && cache->time == _state.time &&
-                         cache->reconstructed == bool(spatial) && cache->means.Current(owned) &&
+        const bool hit = readable && !rows && cache && cache->time == domain._state.time &&
+                         cache->means.Current(owned) &&
                          std::all_of(bodies.begin(), bodies.end(), [&](auto id)
                                      { return std::find(cache->bodies.begin(), cache->bodies.end(), id) != cache->bodies.end(); });
-        if (fv.Reductions().Value<Runtime::Reduction::Min>(int(hit)))
+        // The all-rank readiness decision selects one of the two cache
+        // predicates, so a cold rank cannot take a different donor path.
+        int conditions[]{readable ? int(prepared) : -1, int(hit && !cache->reconstructed), int(hit && cache->reconstructed)};
+        fv.Reductions().Reduce<Runtime::Reduction::Min>(SpanView<int>{conditions, 3});
+        const int spatial = conditions[0];
+        DNDS_check_throw_info(spatial >= 0, "immersed loads require completed accepted state and reconstruction writes");
+        if (conditions[1 + spatial])
         {
             std::vector<ImmersedLoads> result;
             for (const auto id : bodies)
@@ -252,55 +257,53 @@ namespace DNDS::Cauchy
         CFV::DonorInputs inputs(mean);
         fv.Metrics().Communication()->LocalStage([&]
                                                  {
-            next = std::make_shared<FiniteVolume::Workspace::LoadObservation>(bodies, owned, _state.time, bool(spatial));
+            next = std::make_shared<FiniteVolume::Workspace::LoadObservation>(bodies, owned, domain._state.time, bool(spatial));
             if (spatial)
-                inputs = fv.PublishInterfaceDonor(_state.trial, reconstruction, work, true).SamplingInputs(0); });
+                inputs = fv.PublishInterfaceDonor(domain._state.trial, reconstruction, work, true).SamplingInputs(0); });
 
         // Without a spatial publication the only known solution is the mean.
         // Fu still needs station values at those means, on the same wall plan.
         if (!spatial && work.immersedColumns)
-            RefreshStations(_execution.Context(), work, owned);
-        for (auto body : bodies)
-        {
-            std::vector<ImmersedSiteObservation> part;
-            next->loads.push_back(projected
-                                      ? geometry.Immersed()->Measure(geometry, owned, _state.time, body, rows ? &part : nullptr)
-                                      : ImmersedObservations::Of(fv).Measure(fv, inputs, body, work.immersedColumns.get(),
-                                                                             _execution.ComputeStream().Context(), rows ? &part : nullptr));
-            if (rows)
-                rows->insert(rows->end(), part.begin(), part.end());
-        }
+            RefreshStations(domain._execution.Context(), work, owned);
+        next->loads = projected ? batch.Projected(*geometry.Immersed(), geometry, owned, domain._state.time)
+                                : batch.Reconstructed(ImmersedObservations::Of(fv), fv, inputs, work.immersedColumns.get(),
+                                                      domain._execution.ComputeStream().Context());
         cache = std::move(next);
         return cache->loads;
     }
 
     PreparedImmersedWall Domain::CaptureImmersedWall(bool internal, index sequence)
     {
-        const FiniteVolume *fv = &_problem.finiteVolume;
-        const EquationDofs *state = &_state.accepted;
-        real time = _state.time;
+        return HistoryBatch::CaptureImmersedWall(*this, internal, sequence);
+    }
+
+    PreparedImmersedWall HistoryBatch::CaptureImmersedWall(Domain &domain, bool internal, index sequence)
+    {
+        const FiniteVolume *fv = &domain._problem.finiteVolume;
+        const EquationDofs *state = &domain._state.accepted;
+        real time = domain._state.time;
         ImmersedObservationMetadata metadata;
         metadata.internal = internal;
         metadata.sequence = sequence;
-        metadata.acceptedStep = _state.epoch.acceptedStep;
-        metadata.trial = internal ? _state.trialEpoch.trial : _state.epoch.trial;
+        metadata.acceptedStep = domain._state.epoch.acceptedStep;
+        metadata.trial = internal ? domain._state.trialEpoch.trial : domain._state.epoch.trial;
         if (internal)
         {
-            DNDS_check_throw_info(_stepClaim && _state.timeStepper && _state.stageGroup,
+            DNDS_check_throw_info(domain._stepClaim && domain._state.timeStepper && domain._state.stageGroup,
                                   "internal physical wall output needs an active implicit stage");
-            const auto &group = *_state.stageGroup;
+            const auto &group = *domain._state.stageGroup;
             const int coupled = group.coupledStages == 2 ? 1 : 0;
             metadata.stage = group.stage;
             metadata.coupledStage = group.coupledStages == 2 ? coupled : -1;
-            const auto &solve = group.coupledStages == 2 ? *_state.coupledNonlinear : _execution.implicit->State();
+            const auto &solve = group.coupledStages == 2 ? *domain._state.coupledNonlinear : domain._execution.implicit->State();
             metadata.attempt = solve.attempt;
             // Match the completed correction in the internal snapshot key.
             metadata.iteration = group.coupledStages == 2 || solve.terminal ? solve.iteration : solve.iteration + 1;
-            state = &_state.timeStepper->GroupState(group, _state.trial, coupled);
+            state = &domain._state.timeStepper->GroupState(group, domain._state.trial, coupled);
             time = group.times[size_t(coupled)];
-            if (_immersed && _immersed->alternate && group.coupledStages != 2 &&
-                _immersed->alternate->stage == group.stage)
-                fv = &_immersed->alternate->volume;
+            if (domain._immersed && domain._immersed->alternate && group.coupledStages != 2 &&
+                domain._immersed->alternate->stage == group.stage)
+                fv = &domain._immersed->alternate->volume;
         }
         const auto &geometry = fv->PreparedGeometry();
         DNDS_check_throw_info(geometry.Immersed(), "physical wall capture requires an immersed domain");
@@ -309,12 +312,12 @@ namespace DNDS::Cauchy
         std::vector<ImmersedSiteObservation> rows;
         if (!internal)
         {
-            // Keep the reduction for each body for an accompanying force
+            // Keep each reduced body result for an accompanying force
             // history row. Only the detached output retains the site rows.
             std::vector<std::optional<index>> bodies;
             for (const auto &body : wall.bodies)
                 bodies.emplace_back(body.surface.Body());
-            ObserveImmersed(bodies, &rows);
+            ObserveImmersed(domain, bodies, &rows);
         }
         else
         {
@@ -322,12 +325,12 @@ namespace DNDS::Cauchy
                 wall.Measure(geometry, state->CoupledField().Owned(), time, {}, &rows);
             else
             {
-                auto *work = _execution.workspace.get();
-                auto *reconstruction = _state.reconstruction.get();
-                if (_immersed && _immersed->alternate && fv == &_immersed->alternate->volume)
+                auto *work = domain._execution.workspace.get();
+                auto *reconstruction = domain._state.reconstruction.get();
+                if (domain._immersed && domain._immersed->alternate && fv == &domain._immersed->alternate->volume)
                 {
-                    work = _immersed->alternate->workspace.get();
-                    reconstruction = _immersed->alternate->reconstruction.get();
+                    work = domain._immersed->alternate->workspace.get();
+                    reconstruction = domain._immersed->alternate->reconstruction.get();
                 }
                 const auto &mean = state->CoupledField();
                 const bool prepared = work->boundaryMomentumCurrent && work->rhsState &&
@@ -340,9 +343,9 @@ namespace DNDS::Cauchy
                 if (spatial)
                     inputs = fv->PublishInterfaceDonor(*state, *reconstruction, *work, true).SamplingInputs(0);
                 else if (work->immersedColumns)
-                    RefreshStations(_execution.Context(), *work, mean.Owned());
+                    RefreshStations(domain._execution.Context(), *work, mean.Owned());
                 ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, work->immersedColumns.get(),
-                                                      _execution.ComputeStream().Context(), &rows);
+                                                      domain._execution.ComputeStream().Context(), &rows);
             }
         }
         const auto stages = wall.At(time, context);

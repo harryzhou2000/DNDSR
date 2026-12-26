@@ -1133,6 +1133,45 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
         }
 }
 
+TEST_CASE("Fitted setup rejects asymmetric metadata beyond the first body and permits retry")
+{
+    if (mpi.size < 2)
+        return;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const bool last = mpi.rank == mpi.size - 1;
+    // Both concatenations spell abc. Record boundaries must still match.
+    G::Setup::ControlRecord lengths;
+    lengths.Append(std::string(last ? "a" : "ab"));
+    lengths.Append(std::string(last ? "bc" : "c"));
+    CHECK_THROWS(lengths.Agree(context));
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 3, D::SfcOrdering::Morton);
+    const auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
+    const O::AssemblyMargins margins{{1. / 128, 1. / 128}, 1. / 256, 1. / 64, 4096};
+    const std::vector<DNDS::real> pads{margins.SupportRadius(0), margins.SupportRadius(1)};
+    auto different = pads;
+    if (last)
+        different.back() = std::nextafter(pads.back(), 1.);
+    CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned({cell}, true), different, 1));
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned({cell}, true), pads, 1);
+    auto altered = margins;
+    if (last)
+        altered.displacement.back() /= 2;
+    CHECK_THROWS(O::Assembly<2>::Prepare(overlay, altered));
+    const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+    O::BodyMotion body;
+    body.path.dimension = 2;
+    body.path.center = {.5, .5, 0};
+    body.referenceRadius = .25;
+    auto second = body;
+    if (last)
+        second.revision = 1;
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {body, second}, 0, 1));
+    if (last)
+        second.path.dimension = 3;
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {body, second}, 0, 1));
+    CHECK_NOTHROW(O::MotionInterval<2>::Admit(assembly, {body, body}, 0, 1));
+}
+
 TEST_CASE("Motion admission falls back to exact vertices when a box protrudes beyond the ball")
 {
     const auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});

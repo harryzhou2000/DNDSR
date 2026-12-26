@@ -821,15 +821,19 @@ namespace DNDS::Geom::TreeOverset
                     context->LocalStage([&]
                                         { checkpoint(phase); });
             };
+            Setup::ControlRecord controls;
             context->LocalStage([&]
                                 {
                 margins.Validate();
                 DNDS_check_throw_info(margins.displacement.size() == overlay.Padding().size(), "body margin/support count mismatch");
+                controls.Append(RealBits(margins.overlap));
+                controls.Append(RealBits(margins.clearance));
                 for (size_t body = 0; body < margins.displacement.size(); ++body)
-                    DNDS_check_throw_info(overlay.Padding()[body] >= margins.SupportRadius(body), "overlay padding is smaller than motion/overlap/guard contract"); });
-            Setup::AgreeControl(context, std::array<uint64_t, 2>{RealBits(margins.overlap), RealBits(margins.clearance)});
-            for (real mu : margins.displacement)
-                Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(mu)});
+                {
+                    DNDS_check_throw_info(overlay.Padding()[body] >= margins.SupportRadius(body), "overlay padding is smaller than motion/overlap/guard contract");
+                    controls.Append(RealBits(margins.displacement[body]));
+                } });
+            controls.Agree(context);
             const auto lifetime = margins.backgroundMinActiveIntervals;
             std::optional<Runtime::Array<uint32_t>> priorAges;
             if (lifetime && previous)

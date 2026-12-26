@@ -103,6 +103,14 @@ TEST_CASE("Checkpoint staging excludes competing trial writers until commit or a
     REQUIRE(source.Advance(.001).accepted);
     source.WriteCheckpoint(a, config);
     target.WriteCheckpoint(b, config);
+    if (mpi.size > 1)
+    {
+        // Direct staging does not pass through the simulation manifest.
+        // Reject inconsistent file and dataset choices before opening HDF5.
+        CHECK_THROWS(target.PrepareCheckpoint(mpi.rank ? a : b, config));
+        CHECK_THROWS(target.PrepareCheckpoint(a, config, mpi.rank ? C::CheckpointLoadMode::Resume : C::CheckpointLoadMode::MeansOnly));
+        CHECK_THROWS(target.ReadCheckpoint(mpi.rank ? b : a, config));
+    }
     {
         auto abandoned = target.PrepareCheckpoint(b, config);
         CHECK_THROWS(target.PrepareCheckpoint(a, config));
@@ -532,6 +540,65 @@ TEST_CASE("Shared VTK mesh reuses topology after coordinate motion and points ac
         CHECK(ReadVTKField<long long>(a, "Connectivity", H5T_NATIVE_LLONG) == ReadVTKField<long long>(c, "Connectivity", H5T_NATIVE_LLONG));
         std::filesystem::remove_all(dir);
     }
+    MPI_Barrier(mpi.comm);
+}
+
+TEST_CASE("Accepted manifest reports separate boundary observations even on a nonmember writer")
+{
+    const auto directory = Path("cauchy-observation-");
+    const auto prefix = directory + "/run";
+    // Split the domains at np2. At np4 rank zero writes the manifest but
+    // owns neither domain, and rank one owns both.
+    const std::vector<int> first{mpi.size >= 3 ? 1 : 0};
+    std::vector<int> second{mpi.size >= 2 ? 1 : 0};
+    if (mpi.size >= 3)
+        second.insert(second.begin(), 2);
+    const C::Json input{
+        {"domains", C::Json::array({{{"name", "plain"}, {"ranks", first}},
+                                    {{"name", "integrated"}, {"ranks", second}, {"overrides", {{"boundaries", {{"7", {{"kind", "extrapolate"}, {"integrateFlux", true}}}}}}}}})},
+        {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}, {"initialPrimitive", {1., .2, .1, .05, 1.}}, {"numerics", {{"reconstruction", "gradient"}, {"flux", "rusanov"}}}}},
+        {"time", {{"method", "ssprk3"}, {"dt", .001}, {"steps", 1}}},
+        {"output", {{"prefix", prefix}, {"visualizationInterval", 1}, {"checkpointInterval", 0}, {"finalSnapshot", false}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const auto &group)
+                             { return CFVTest::CartesianHexes(group, 3); });
+    {
+        C::OutputCoordinator outputs(simulation, config, mpi, MPI_Wtime());
+        outputs.BeginAttempt(.001, 0, .001);
+        REQUIRE(simulation.Advance(.001).accepted);
+        outputs.FlushPending();
+        outputs.CompleteAcceptedStep(.001, 0, {}, false, false);
+        outputs.Finalize(C::RunStop::None, true);
+    }
+
+    const C::OutputPlan plan(config.Output(), 2);
+    C::Json manifest;
+    std::ifstream(plan.SnapshotManifestPath(C::OutputPlan::StepToken(1))) >> manifest;
+    std::array<bool, 2> seen{};
+    for (const auto &artifact : manifest.at("artifacts"))
+        if (artifact.at("kind") == "boundary")
+        {
+            const auto id = artifact.at("domain").get<size_t>();
+            REQUIRE(id < seen.size());
+            CHECK_FALSE(seen[id]);
+            seen[id] = true;
+            const auto &flux = artifact.at("facialFluxes");
+            CHECK(flux.at("available").get<bool>() == (id == 1));
+            if (id == 1)
+            {
+                const auto when = flux.at("observationTime").get<double>();
+                CHECK(when == simulation.Time());
+                const auto path = artifact.at("path").get<std::string>();
+                CHECK(ReadVTKField<double>(path, "FieldData/flux_evaluation_time", H5T_NATIVE_DOUBLE).at(0) == when);
+            }
+            else
+                CHECK_FALSE(flux.contains("observationTime"));
+        }
+    CHECK(seen[0]);
+    CHECK(seen[1]);
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+        std::filesystem::remove_all(directory);
     MPI_Barrier(mpi.comm);
 }
 

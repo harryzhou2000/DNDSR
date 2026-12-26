@@ -166,9 +166,12 @@ namespace DNDS::Cauchy
             if (geometry.IsCartesian())
             {
                 DNDS_check_throw_info(settings.mesh.dimension == geometry.Dimension(), "domain dimension differs from prepared geometry");
+                // Material motion is unsupported here. Reject the policy
+                // without invoking a user callback on any Cartesian member.
+                const auto &motion = operators.motion.Settings();
                 DNDS_check_throw_info((settings.numerics.reconstruction == "constant" || settings.numerics.reconstruction == "gradient" ||
                                        settings.numerics.reconstruction == "variational") &&
-                                          !operators.motion.At(0).moving,
+                                          !motion.trajectory && motion.angularVelocity == Vector3{} && motion.translationVelocity == Vector3{},
                                       "Cartesian Cauchy requires a supported stationary reconstruction policy");
                 for (const auto &[zone, condition] : settings.boundaries)
                     DNDS_check_throw_info(condition.kind != "interface" || geometry.Activity(), "Cartesian interfaces require a settled overset assembly");

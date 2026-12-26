@@ -1,10 +1,38 @@
 #pragma once
 
+#include "ImmersedWall.hpp"
 #include "Geom/Cartesian/ImmersedSurface.hpp"
 #include "DNDS/Core/OMP.hpp"
 
 namespace DNDS::Cauchy::ImmersedDetail
 {
+    struct WallQuadrature
+    {
+        std::vector<Geom::Cartesian::WallIntercept> rule;
+        std::vector<size_t> owners;
+    };
+
+    /// Preserve body and owner-row order, including when this rank owns
+    /// no sites for a selected body. The caller admits local preparation.
+    inline WallQuadrature Quadrature(const ImmersedWall &wall, const std::vector<ImmersedWall::Stage> &poses,
+                                     std::optional<index> body = {})
+    {
+        WallQuadrature result;
+        bool found = false;
+        for (size_t b = 0; b < wall.bodies.size(); ++b)
+        {
+            const auto &surface = wall.bodies[b].surface;
+            if (body && *body != surface.Body())
+                continue;
+            found = true;
+            auto rule = wall.stationary ? wall.stationary->Quadrature() : surface.Quadrature(poses.at(b).pose);
+            result.owners.insert(result.owners.end(), rule.size(), b);
+            std::move(rule.begin(), rule.end(), std::back_inserter(result.rule));
+        }
+        DNDS_check_throw_info(found, "unknown immersed load body ID");
+        return result;
+    }
+
     template <int dim>
     std::vector<real> LeafSizes(const Geom::Cartesian::CartesianCellSpace<dim> &space, const std::vector<Geom::Cartesian::WallIntercept> &rule)
     {

@@ -1,9 +1,7 @@
 #pragma once
-#include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Core/FieldTransferRound.hpp"
 #include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
-#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
-#include <exception>
 #include <type_traits>
 
 namespace DNDS::Cauchy
@@ -42,50 +40,6 @@ namespace DNDS::Cauchy
         Runtime::FixedBindingBatch::Requests _owned;
         std::vector<std::vector<SpatialPreparation::Halo>> _halos;
         std::vector<Record> _records;
-
-        void Exchange(const Runtime::FixedBindingBatch::Bindings &bindings) const
-        {
-            std::vector<const Runtime::TransferBinding *> members;
-            Runtime::StreamEvent producer;
-            std::exception_ptr failure;
-            try
-            {
-                for (const auto &slot : bindings)
-                    for (const auto &binding : slot)
-                        members.push_back(&binding);
-                producer = _rank.Compute().Record();
-            }
-            catch (...)
-            {
-                MPI::AbortIfSolverFailure("migration transfer preparation failed");
-                failure = std::current_exception();
-            }
-            auto posted = Runtime::TransferBatch::SubmitAfter(_control, _rank.Engine(), _rank.Communication(),
-                                                              std::move(producer), members, failure);
-            // All portable payloads here are Direct or HostPacked. Their sends
-            // have been posted together. Retire MPI before waiting on native
-            // events, and observe the entire round even on a completion error.
-            for (bool portable : {true, false})
-                for (auto &operation : posted)
-                {
-                    if (operation.RequiresHostProgress() != portable)
-                        continue;
-                    try
-                    {
-                        operation.Wait();
-                    }
-                    catch (...)
-                    {
-                        MPI::AbortIfSolverFailure("migration transfer completion failed");
-                        if (!failure)
-                            failure = std::current_exception();
-                    }
-                }
-            _control.LocalStage([&]
-                                {
-                if (failure)
-                    std::rethrow_exception(failure); }, "migration transfer failed on another rank");
-        }
 
     public:
         FieldMigrationBatch(const Runtime::CommunicationContext &control, RankExecution &rank, size_t slots)
@@ -143,8 +97,8 @@ namespace DNDS::Cauchy
             const MPIInfo control(_control.Communicator());
             auto owned = Runtime::FixedBindingBatch::Prepare(control, _owned);
             auto halos = SpatialPreparation::BindHalos(control, _halos);
-            Exchange(owned);
-            Exchange(halos);
+            ExchangeFieldRound(_control, _rank, owned);
+            ExchangeFieldRound(_control, _rank, halos);
             _control.LocalStage([&]
                                 {
                 for (auto &record : _records)

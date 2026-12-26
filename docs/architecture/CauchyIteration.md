@@ -76,7 +76,7 @@ flowchart TD
     S --> G["StageCoordinator::PrepareGroup<br/>collect local group descriptions and agree on stage times"]
     G --> If["For coupled domains: prepare predictor and refined interface packets per slot"]
     If --> T{"Time group"}
-    T -->|explicit| E["StageCoordinator::Explicit<br/>batch SSPRK residuals and blend statistics"]
+    T -->|explicit| E["StageCoordinator::Explicit<br/>batch SSPRK work or defer the DIRK rate to Complete"]
     T -->|one implicit stage| I["Domain::PrepareGroupSolve<br/>NonlinearSolver::PrepareSolve or PolynomialMultigrid::PrepareSolve"]
     T -->|two coupled stages| D["Domain::CreateCoupledNonlinearSession"]
     I & D --> Policy["SolveNonlinearGroup → UpdatePolicy::Solve"]
@@ -113,10 +113,21 @@ The controller prepares all required RHS inputs, evaluates them together,
 and checks the initial algebraic rates before publishing the guesses. An
 exact resume retains its saved rates. A mapped immersed rate has already
 been checked on the previous support. DIRK exposes its stage rate at group
-completion. Only an explicit DIRK stage needs a new RHS there. For SSPRK,
-each domain has separate count, minimum and endpoint safety slots. The
-candidate update uses the agreed blend for that domain. Other domains
-cannot change that blend.
+completion. Only an explicit DIRK stage needs a new RHS there. For an
+implicit DIRK stage, the terminal observation stores the rate and joins
+its producer. `StageCoordinator::Complete` checks that rate before any
+[moving-wall history extension](DITR.md#moving-wall-stage-rates) and
+finishes the group only after the extension returns.
+
+For SSPRK, `StageCoordinator` evaluates the residuals together, collects
+local counts, minima and endpoint safety flags, then agrees a separate
+blend for each domain. The [time-stage operators](../../src/Cauchy/Core/TimeStageOperators.hpp)
+borrow a [LocalCompute](../../src/DNDS/Runtime/Execution/LocalCompute.hpp)
+lane for owned-row arithmetic. This also applies to the local CFL minimum
+and physical-step positivity forecast. The controller orders incoming
+data and owns the distributed decisions. The operators can wait for their
+own compute prefix to read status or scalar results. On CUDA these
+observations return compact summaries to the host.
 
 On a recoverable rejection the solver discards the trial, and the CLI retries
 with half the physical step within the configured retry limit. Steady solves
@@ -200,7 +211,9 @@ the correction-boundary stop request and each session's iteration publication.
 ## Independent implicit matrices
 
 For multidomain solves, `perDomain` selects
-separate Jacobians and independent linear stopping decisions. The group
+separate Jacobians and independent linear stopping decisions.
+[Linear preparation](CauchyImplicit.md#independent-linear-preparation)
+binds solver inputs at initialization and redistribution. The group
 prepares all correcting rows, including the local positivity forecasts,
 then assembles each system from its own state. Each domain supplies its
 prepared bindings. Held domains still serve interface donors.
@@ -266,7 +279,7 @@ the intermediate rate from this iteration. With
 
 ```mermaid
 flowchart TD
-    A["FiniteVolume::EvaluateImpl<br/>bind workspace and reconstruction state"] --> H["Post mean halo; optionally start first coefficient halo"]
+    A["FiniteVolume::EvaluateImpl<br/>bind workspace and reconstruction state"] --> H["Post mean halo with any projected trace pull and eligible first coefficient halo"]
     H --> I["Run eligible interface-independent work<br/>import receiver packet before reading interface values"]
     I --> B["SubmitBoundary / SubmitMeanGradientBoundary<br/>prepare requested gradients and auxiliary quantities"]
     B --> F{"Face representation"}
@@ -292,6 +305,25 @@ work still waits for the receiver packet. Gradient-dependent auxiliary
 preparation is used for two-equation RANS and DES dissipation.
 [FV schedule](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp) · [Transfer dependencies](../../src/Cauchy/Core/OperatorSchedule.hpp).
 
+### Projected immersed traces
+
+The CPU [projected ACM path](CartesianImmersedWall.md#scope) keeps the
+face fit, donor table and transfer binding in the reconstruction state.
+Each stage checks its bound mean storage locally. It reuses the sampling
+plan at the same physical time. A stationary imported wall with prepared
+surface support also permits reuse across times. A new reconstruction
+or a time change outside that exception requires collective preparation.
+The first use can therefore include projection, donor search and binding.
+
+For spatial residuals the controller posts the donor pull with the
+mean halos. A replacement binding becomes current only after the
+round is admitted. After the transfers and a local compute fence,
+`ImmersedTrace::ApplyReady` fits fresh values into the current workspace
+before the dependent core work. Midpoint and endpoint can share that
+workspace while retaining separate bindings. The standalone trace
+evaluator still prepares, posts and waits synchronously. Stationary
+reconstruction uses its own shifted wall sites.
+
 ## Interface refresh inside a stage
 
 ```mermaid
@@ -310,5 +342,6 @@ flowchart TD
 
 The controller supplies one donor refresh per configured round. Nested calls
 on the finest level acquire the published dependency. DITR keeps separate
-intermediate and endpoint packets. Each domain still owns its local mean and
-coefficient halo exchanges. [Refresh and receiver binding](../../src/Cauchy/Core/Simulation_Advance.cpp) · [FV consumers](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp).
+intermediate and endpoint packets. The reconstruction state retains each
+domain's mean and coefficient bindings. The spatial controller orders
+their exchanges. [Refresh and receiver binding](../../src/Cauchy/Core/Simulation_Advance.cpp) · [FV consumers](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp).

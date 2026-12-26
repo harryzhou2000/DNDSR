@@ -61,6 +61,30 @@ static void CheckFits()
     if (mpi.rank == 0)
         sites = {site, point, intercept};
     const auto plan = F::ImmersedExtension::Prepare(space, mask, sites);
+    // A single payload route may serve several load slots. Repeated sites
+    // share donors on the wire but count those donors once in each slot.
+    F::ImmersedFitGroups groups;
+    groups.ends = {0, sites.size(), sites.size(), 2 * sites.size()};
+    auto twice = sites;
+    twice.insert(twice.end(), sites.begin(), sites.end());
+    const auto merged = F::ImmersedExtension::Prepare(space, mask, twice, nullptr, &groups);
+    REQUIRE(groups.counters.size() == 4);
+    CHECK(merged.Counters().uniqueDonors == plan.Counters().uniqueDonors);
+    CHECK(merged.Counters().remoteDonors == plan.Counters().remoteDonors);
+    for (int empty : {0, 2})
+    {
+        CHECK(groups.counters[empty].sites == 0);
+        CHECK(groups.counters[empty].uniqueDonors == 0);
+    }
+    for (int slot : {1, 3})
+    {
+        const auto &c = groups.counters[slot];
+        CHECK(c.sites == plan.Counters().sites);
+        CHECK(c.uniqueDonors == plan.Counters().uniqueDonors);
+        CHECK(c.remoteDonors == plan.Counters().remoteDonors);
+        CHECK(c.worstCondition == plan.Counters().worstCondition);
+        CHECK(c.maximumAmplification == plan.Counters().maximumAmplification);
+    }
     // Independent Cartesian derivative of the manufactured velocity at b.
     // The rate matches no-slip along the moving trajectory, not at fixed x.
     const auto derivative = [&](tPoint x, double side) -> tPoint

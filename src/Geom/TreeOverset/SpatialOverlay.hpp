@@ -2,6 +2,7 @@
 
 #include "MaterialGeometry.hpp"
 #include "RootGeometry.hpp"
+#include "Geom/Setup/ControlRecord.hpp"
 #include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <cstring>
@@ -79,16 +80,17 @@ namespace DNDS::Geom::TreeOverset
         {
             const auto context = tree.Context();
             const MPIInfo mpi(context->Communicator());
-            Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(dim), tree.Generation(), revision, padding.size()});
-            Setup::AgreeControl(context, std::array<uint64_t, 7>{RealBits(geometrySettings.maximumRelativeJacobianDeviation),
-                                                                 RealBits(geometrySettings.faces.maximumDeviation), geometrySettings.faces.maximumLevel,
-                                                                 geometrySettings.faces.maximumTriangles, geometrySettings.maximumBoundaryTriangles,
-                                                                 geometrySettings.exclusion.maximumBoxes, geometrySettings.exclusion.maximumDepth});
+            Setup::ControlRecord controls;
             std::shared_ptr<State> result;
             std::vector<DyadicTree::LatticeBox<dim>> boxes;
             Runtime::Array<real> geometry;
             context->LocalStage([&]
                                 {
+                controls.Append(std::array<uint64_t, 4>{uint64_t(dim), tree.Generation(), revision, padding.size()});
+                controls.Append(std::array<uint64_t, 7>{RealBits(geometrySettings.maximumRelativeJacobianDeviation),
+                                                                     RealBits(geometrySettings.faces.maximumDeviation), geometrySettings.faces.maximumLevel,
+                                                                     geometrySettings.faces.maximumTriangles, geometrySettings.maximumBoundaryTriangles,
+                                                                     geometrySettings.exclusion.maximumBoxes, geometrySettings.exclusion.maximumDepth});
                 result = std::make_shared<State>(tree, root, revision);
                 geometrySettings.Validate();result->geometrySettings=geometrySettings;
                 result->owned = std::make_shared<const std::vector<MaterialCell>>(std::move(owned));
@@ -138,23 +140,19 @@ namespace DNDS::Geom::TreeOverset
                         const auto values = MaterialPayload::Encode((*result->owned)[row]);
                         std::copy(values.begin(), values.end(), out.begin());
                     }, MaterialPayload::Width);
-                result->counters.ownedPrimitives = result->owned->size(); });
-            for (real radius : padding)
-                Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(radius)});
-            for (const auto &pose : result->poses)
-            {
-                std::string encoded;
-                context->LocalStage([&]
-                                    { encoded = pose.CanonicalEncoding(); });
-                Setup::AgreeControl(context, encoded);
-            }
-            Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.side)});
-            for (int axis = 0; axis < dim; ++axis)
-            {
-                Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.origin[axis])});
-                for (int row = 0; row < dim; ++row)
-                    Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.axes[row][axis])});
-            }
+                result->counters.ownedPrimitives = result->owned->size();
+                for (real radius : padding)
+                    controls.Append(RealBits(radius));
+                for (const auto &pose : result->poses)
+                    controls.Append(pose.CanonicalEncoding());
+                controls.Append(RealBits(root.side));
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    controls.Append(RealBits(root.origin[axis]));
+                    for (int row = 0; row < dim; ++row)
+                        controls.Append(RealBits(root.axes[row][axis]));
+                } });
+            controls.Agree(context);
             const auto touched = tree.IntersectBoxes(boxes);
             std::vector<std::array<uint64_t, 6>> headers;
             std::vector<std::vector<index>> peers;

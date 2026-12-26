@@ -13,8 +13,6 @@
 namespace DNDS::Cauchy
 {
     struct ImmersedExecution;
-    struct ImmersedLoads;
-    struct ImmersedSiteObservation;
     class PreparedImmersedWall;
     struct SpatialInput;
     struct HistorySample;
@@ -89,8 +87,6 @@ namespace DNDS::Cauchy
         bool AcceptsCappedRate() const;
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
-        std::vector<ImmersedLoads> ObserveImmersed(const std::vector<std::optional<index>> &bodies,
-                                                   std::vector<ImmersedSiteObservation> *rows = nullptr);
         NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
         PhysicalTimePositivitySettings _timePP;
@@ -198,6 +194,7 @@ namespace DNDS::Cauchy
             struct Data;
             std::unique_ptr<Data> _data;
             explicit CheckpointCandidate(std::unique_ptr<Data> data);
+            friend class CheckpointBatch;
             friend class ConnectedPressureGauge;
             Runtime::Array<index> &PressureComponents();
             friend class Domain;

@@ -69,6 +69,15 @@ namespace DNDS::Cauchy
         static ProjectionPreparation PrepareConstraints(const PreparedDomainGeometry &geometry, const DomainSettings &settings);
         static Array PrepareFaceSites(const FiniteVolume &volume, const CFV::ImmersedConstraints &constraints, bool centers = false);
         std::vector<Stage> At(real time, const Context &context) const;
+        std::vector<std::vector<Stage>> Stages(const std::vector<real> &times, const Context &context) const;
+
+        struct Projection
+        {
+            std::vector<Geom::tPoint> points;
+            std::vector<real> sizes, ranges;
+            std::vector<Geom::Cartesian::WallIntercept> hits;
+        };
+        void Project(const std::vector<Stage> &poses, std::vector<Projection> &queries, const Context &context) const;
         void CheckSupport(const std::vector<Stage> &poses, size_t body, const CFV::ImmersedSite &site) const;
         static Geom::Cartesian::SourceMotion PassiveMotion(const DomainSettings &settings, real begin, real end);
         static real MinimumPassiveCap(const DomainSettings &settings);

@@ -8,6 +8,7 @@
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "DNDS/Algebra/AmgXDiagnostics.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -26,19 +27,17 @@ namespace DNDS::Cauchy
             return {{"kind", "immersedWall"}, {"domain", domain}, {"path", prefix + "_ibm.vtkhdf"}, {"schema", "dndsr.cauchy.immersed-wall.v1"}, {"sequence", sequence}};
         }
 
-        Json BoundaryArtifact(const std::string &prefix, const Domain *domain, bool internal, MPI_Comm comm)
+        constexpr auto missingFluxTime = std::numeric_limits<real>::lowest();
+
+        real LocalFluxTime(const Domain &domain, bool internal)
         {
-            // The manifest writer may be outside this domain. Nonparticipants
-            // are neutral and any missing local observation vetoes the flux.
-            constexpr auto absent = std::numeric_limits<real>::lowest();
-            real observationTime = std::numeric_limits<real>::max();
-            if (domain)
-            {
-                const auto origin = domain->VisualizationFluxOrigin(internal);
-                observationTime = origin ? origin->evaluationTime : absent;
-            }
-            observationTime = MPI::AllreduceValue<MPI::Reduction::Min>(observationTime, comm);
-            const bool facialFluxes = observationTime != absent;
+            const auto origin = domain.VisualizationFluxOrigin(internal);
+            return origin ? origin->evaluationTime : missingFluxTime;
+        }
+
+        Json BoundaryArtifact(const std::string &prefix, real observationTime)
+        {
+            const bool facialFluxes = observationTime != missingFluxTime;
             Json artifact{{"kind", "boundary"}, {"path", prefix + "_bnd.vtkhdf"}, {"schema", "dndsr.cauchy.boundary.v1"}, {"facialFluxes", {{"available", facialFluxes}}}};
             if (facialFluxes)
                 artifact["facialFluxes"].update({{"observationTime", observationTime},
@@ -633,10 +632,17 @@ namespace DNDS::Cauchy
 
         Json CaptureState()
         {
-            std::vector<int64_t> positions(size_t(2 * domains), 0);
-            std::vector<int> roots(size_t(domains), 0);
-            Json localBndPositions = Json::array();
-            Visit([&](index iDomain, Domain &)
+            std::vector<int64_t> positions;
+            std::vector<int> roots;
+            Json localBndPositions;
+            // A writer can fail on flush. Agree that every local cursor
+            // is available before anyone enters the position reductions.
+            MPI::LocalStage(mpi, [&]
+                            {
+                positions.assign(size_t(2 * domains), 0);
+                roots.assign(size_t(domains), 0);
+                localBndPositions = Json::array();
+                Visit([&](index iDomain, Domain &)
                   {
                       progress[size_t(iDomain)]->Flush();
                       if (simulation.Placement().DomainRank(iDomain) == 0)
@@ -653,7 +659,7 @@ namespace DNDS::Cauchy
                                   obj[name] = {{"block", pos.block}, {"rows", pos.line}};
                               localBndPositions.push_back({{"domain", iDomain}, {"positions", std::move(obj)}});
                           }
-                      } });
+                      } }); });
             MPI::AllreduceInPlace<MPI::Reduction::Sum>(
                 MPI::ContiguousView<int64_t>{positions.data(), positions.size()},
                 mpi.comm);
@@ -802,7 +808,9 @@ namespace DNDS::Cauchy
                     {{"kind", "volume"},
                      {"path", prefix + ".vtkhdf"},
                      {"schema", "dndsr.cauchy.visualization.v1"}});
-                artifacts.push_back(BoundaryArtifact(prefix, &domain, true, domain.Communicator()));
+                // Internal output only involves this quiescent domain.
+                const auto observed = MPI::AllreduceValue<MPI::Reduction::Min>(LocalFluxTime(domain, true), domain.Communicator());
+                artifacts.push_back(BoundaryArtifact(prefix, observed));
             }
             if (wall)
                 artifacts.push_back(ImmersedArtifact(prefix, iDomain, sequence));
@@ -1000,32 +1008,66 @@ namespace DNDS::Cauchy
                 else
                     HistoryBatch::PrepareVisualization(simulation);
             }
-            const auto manifest = SnapshotManifest(token, checkpoint, visualization);
+            // Capture timestamps while the requested endpoint is current.
+            // A capture failure rejects the whole observation before any
+            // domain enters its file provider or reduces the time slots.
+            std::vector<real> observed;
+            std::vector<index> writers;
+            std::vector<std::string> prefixes;
+            if (visualization)
+                MPI::LocalStage(mpi, [&]
+                                {
+                    observed.assign(size_t(domains), std::numeric_limits<real>::max());
+                    writers = simulation.Placement().LocalDomains();
+                    if (!asynchronous)
+                        prefixes.resize(size_t(domains));
+                    for (auto id : writers)
+                    {
+                        observed[id] = LocalFluxTime(simulation.GetDomain(id), false);
+                        if (!asynchronous)
+                            prefixes[id] = plan.VisualizationPrefix(id, token);
+                    } });
+            if (!asynchronous)
+            {
+                if (checkpoint)
+                    simulation.WriteCheckpoint(plan.CheckpointPath(token),
+                                               output.checkpointReconstruction,
+                                               CaptureState());
+                if (visualization)
+                {
+                    OutputStaging staging;
+                    auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging);
+                    // A recoverable rejection by the first file group must
+                    // not strand peers in a later, overlapping membership.
+                    Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
+                                               {
+                        const auto &context = simulation.GetDomain(id).Discretization().Metrics().Communication();
+                        snapshots[id]->Write(prefixes[id], context);
+                        if (wall)
+                            wall->Write(prefixes[id], context, ImmersedOutputSettings(output)); }, "another domain could not write its visualization");
+                }
+            }
+            // A missing observation vetoes only its own slot. Nonmembers are
+            // neutral. For synchronous output this round also ensures that
+            // every file has closed before a nonmember root can publish.
+            if (visualization)
+                MPI::AllreduceInPlace<MPI::Reduction::Min>(
+                    MPI::ContiguousView<real>{observed.data(), observed.size()}, mpi.comm);
             if (asynchronous)
             {
+                // The worker owns the file-completion barrier in this mode.
+                Json manifest;
+                MPI::LocalStage(mpi, [&]
+                                { manifest = SnapshotManifest(token, checkpoint, observed); });
                 asynchronous->SubmitPrepared(simulation, config, plan, token, checkpoint, visualization,
-                                             checkpoint ? CaptureState() : Json(), manifest, std::move(wall));
+                                             checkpoint ? CaptureState() : Json(), std::move(manifest), std::move(wall));
                 return;
-            }
-            if (checkpoint)
-                simulation.WriteCheckpoint(plan.CheckpointPath(token),
-                                           output.checkpointReconstruction,
-                                           CaptureState());
-            if (visualization)
-            {
-                OutputStaging staging;
-                auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging);
-                Visit([&](index iDomain, Domain &domain)
-                      {
-                          const auto prefix = plan.VisualizationPrefix(iDomain, token);
-                          snapshots[iDomain]->Write(prefix,domain.Discretization().Metrics().Communication());
-                          if (wall)
-                              wall->Write(prefix, domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output)); });
             }
             MPI::LocalStage(mpi, [&]
                             {
                 if (mpi.rank != 0)
                     return;
+                const auto manifest = SnapshotManifest(token, checkpoint, observed);
                 std::ofstream file(plan.SnapshotManifestPath(token));
                 file << manifest.dump(2) << '\n';
                 file.close();
@@ -1033,7 +1075,7 @@ namespace DNDS::Cauchy
                                       "cannot write Cauchy snapshot manifest"); });
         }
 
-        Json SnapshotManifest(const std::string &token, bool checkpoint, bool visualization) const
+        Json SnapshotManifest(const std::string &token, bool checkpoint, const std::vector<real> &observed) const
         {
             Json artifacts = Json::array();
             if (checkpoint)
@@ -1041,7 +1083,8 @@ namespace DNDS::Cauchy
                     {{"kind", "checkpoint"},
                      {"path", plan.CheckpointPath(token)},
                      {"schema", "dndsr.cauchy.checkpoint.v6"}});
-            if (visualization)
+            if (!observed.empty())
+            {
                 for (index iDomain = 0; iDomain < domains; ++iDomain)
                 {
                     const auto prefix =
@@ -1051,13 +1094,13 @@ namespace DNDS::Cauchy
                          {"domain", iDomain},
                          {"path", prefix + ".vtkhdf"},
                          {"schema", "dndsr.cauchy.visualization.v1"}});
-                    auto boundary = BoundaryArtifact(prefix, simulation.Local(iDomain) ? &simulation.GetDomain(iDomain) : nullptr,
-                                                     false, mpi.comm);
+                    auto boundary = BoundaryArtifact(prefix, observed[iDomain]);
                     boundary["domain"] = iDomain;
                     artifacts.push_back(std::move(boundary));
                     if (output.immersedWall)
                         artifacts.push_back(ImmersedArtifact(prefix, iDomain, wallSequence));
                 }
+            }
             return Json{{"schema", "dndsr.cauchy.snapshot.v1"},
                         {"step", simulation.Step()},
                         {"time", simulation.Time()},
