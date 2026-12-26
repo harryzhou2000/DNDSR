@@ -338,6 +338,7 @@ namespace DNDS::Geom
                                  {
                                      moved.state = std::move(closed[k]);
                                      moved.transfers=std::move(retained[k]->transfers);
+                                     moved.incoming=std::move(retained[k]->incoming);
                                  }
                                  else
                                      moved = NativeMeshTransition::Build(*source.RequireNative(), mpi, input, requests[k]->ghostLayers);
@@ -350,6 +351,7 @@ namespace DNDS::Geom
                                  }
                                  auto &plan = plans[k];
                                  plan.transfers = std::move(moved.transfers);
+                                 result._incoming = std::move(moved.incoming);
                                  // Only selected families are active field operations. Local cell
                                  // permutations also return identity maps; general transitions may
                                  // omit untouched families. Neither replaces unchanged owned-only
@@ -396,7 +398,7 @@ namespace DNDS::Geom
                 {
                     schedule[0]=1;
                     columns[k].emplace(CompanionInput{results[k]->_source->mpi, plans[k],
-                        retained[k]->incoming, fields, active[k], staged[k]});
+                        results[k]->_incoming, fields, active[k], staged[k]});
                 }
                 else
                 {
@@ -476,31 +478,122 @@ namespace DNDS::Geom
         return _parentTransfers;
     }
 
+    Runtime::RowTransferPlan::KnownRows PreparedMeshTransition::DescribeParentRows(EntityKind kind) const
+    {
+        const auto &source = SourceMesh();
+        const auto &mpi = source->getMPI();
+        DNDS_check_throw_info(!Recreated(kind), "recreated mesh family has no parent-row correspondence");
+        const auto old = source->Entities(kind), next = _next->Entities(kind);
+        DNDS_check_throw_info(old.NumGlobal() == next.NumGlobal(), "parent family count changed during migration");
+        Runtime::RowTransferPlan::KnownRows rows;
+        rows.sourceRows = old.NumOwned();
+        rows.destinationRows = next.NumOwned();
+        rows.dependencies = {_sourceStamp, next.Stamp()};
+        rows.send.resize(size_t(mpi.size));
+        rows.receive.resize(size_t(mpi.size));
+        const auto found = _parentTransfers.find(kind);
+        if (found == _parentTransfers.end() || found->second.isLocalOnly)
+        {
+            DNDS_check_throw_info(rows.sourceRows == rows.destinationRows, "local parent family extent changed");
+            auto &send = rows.send[mpi.rank];
+            send.resize(size_t(rows.sourceRows));
+            std::iota(send.begin(), send.end(), index(0));
+            if (found == _parentTransfers.end())
+                rows.receive[mpi.rank] = send;
+            else
+            {
+                const auto &order = found->second.localOld2New;
+                DNDS::ValidatePermutation(order, rows.sourceRows, "invalid local parent permutation");
+                rows.receive[mpi.rank] = order;
+            }
+            return rows;
+        }
+
+        // The mesh payloads landed in sender-rank buckets, preserving each
+        // sender's pushIndex order. Reuse those exact offsets, including
+        // empty peers, without another count discovery or remote row lookup.
+        const auto &map = found->second;
+        const auto &offsets = _incoming.at(kind);
+        const auto prefix = [&](const std::vector<index> &values, index extent)
+        {
+            return values.size() == size_t(mpi.size) + 1 && values.front() == 0 && values.back() == extent &&
+                   std::is_sorted(values.begin(), values.end());
+        };
+        DNDS_check_throw_info(map.size() == rows.sourceRows && prefix(map.pushStart, rows.sourceRows) &&
+                                  prefix(offsets, rows.destinationRows) && prefix(map.newGlobalOffsets, next.NumGlobal()) &&
+                                  map.newGlobalOffsets[mpi.rank + 1] - map.newGlobalOffsets[mpi.rank] == rows.destinationRows,
+                              "parent placement offsets differ from mesh extents");
+        DNDS::ValidatePermutation(map.pushIndex, rows.sourceRows, "invalid parent push permutation");
+        for (int peer = 0; peer < mpi.size; ++peer)
+        {
+            auto &send = rows.send[peer], &receive = rows.receive[peer];
+            send.assign(map.pushIndex.begin() + map.pushStart[peer], map.pushIndex.begin() + map.pushStart[peer + 1]);
+            for (auto row : send)
+                DNDS_check_throw_info(map.targetRanks[row] == peer, "parent row assigned to the wrong peer");
+            receive.resize(size_t(offsets[peer + 1] - offsets[peer]));
+            std::iota(receive.begin(), receive.end(), offsets[peer]);
+        }
+        return rows;
+    }
+
+    void PreparedMeshTransition::Batch::PrepareParentRows(
+        const MPIInfo &control, const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains)
+    {
+        using Plan = Runtime::RowTransferPlan;
+        std::vector<Plan::KnownGroup> groups;
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(domains.size() == _slots.size(), "parent route slot count differs");
+            groups.resize(_slots.size());
+            for (size_t k = 0; k < _slots.size(); ++k)
+            {
+                const auto &mesh = _slots[k];
+                DNDS_check_throw_info(bool(mesh) == bool(domains[k]), "parent route membership differs");
+                if (!mesh)
+                    continue;
+                int order = MPI_UNEQUAL;
+                DNDS_check_throw_info(!mesh->_cellRows && !mesh->_boundaryRows &&
+                                          MPI_Comm_compare(domains[k]->Communicator(), mesh->SourceMesh()->getMPI().comm, &order) == MPI_SUCCESS &&
+                                          (order == MPI_IDENT || order == MPI_CONGRUENT),
+                                      "parent routes already prepared or communicator order differs");
+                auto &group = groups[k];
+                group.context = domains[k];
+                for (auto kind : {EntityKind::Cell, EntityKind::Bnd})
+                    group.rows.push_back(mesh->DescribeParentRows(kind));
+            } });
+        auto routes = Plan::KnownGroups(control, std::move(groups));
+        for (size_t k = 0; k < _slots.size(); ++k)
+            if (auto &mesh = _slots[k])
+            {
+                mesh->_cellRows.emplace(std::move(routes[k][0]));
+                mesh->_boundaryRows.emplace(std::move(routes[k][1]));
+            }
+    }
+
+    const Runtime::RowTransferPlan &PreparedMeshTransition::Batch::CellRows(size_t slot) const
+    {
+        const auto &mesh = At(slot);
+        (void)mesh.SourceMesh();
+        DNDS_check_throw_info(mesh._cellRows && mesh._cellRows->Valid(), "cell parent route unavailable");
+        return *mesh._cellRows;
+    }
+
     Runtime::RowTransferPlan PreparedMeshTransition::ParentRows(EntityKind kind) const
     {
         const auto &source = SourceMesh();
+        if (kind == EntityKind::Cell && _cellRows)
+            return *_cellRows;
+        if (kind == EntityKind::Bnd && _boundaryRows)
+            return *_boundaryRows;
         const auto &mpi = source->getMPI();
         auto context = source->PreparationCommunication();
         if (!context)
             context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
+        Runtime::RowTransferPlan::KnownRows rows;
         context->LocalStage([&]
-                            { DNDS_check_throw_info(!Recreated(kind), "recreated mesh family has no parent-row correspondence"); });
-        const auto found = _parentTransfers.find(kind);
-        if (found != _parentTransfers.end())
-            return NativeRowTransfer(found->second, mpi, context);
-        // Build() omitted this family only because owned placement and ordering
-        // were unchanged. Its destination entity space/ghost closure is new.
-        index count = 0;
-        std::vector<std::vector<index>> rows(size_t(mpi.size));
-        context->LocalStage([&]
-                            {
-            const auto old = source->Entities(kind), next = _next->Entities(kind);
-            DNDS_check_throw_info(old.NumOwned() == next.NumOwned() && old.NumGlobal() == next.NumGlobal(),
-                                  "unchanged mesh family has inconsistent parent extent");
-            count = old.NumOwned();
-            rows[mpi.rank].resize(size_t(count));
-            std::iota(rows[mpi.rank].begin(), rows[mpi.rank].end(), index(0)); });
-        return Runtime::RowTransferPlan::Known(context, count, count, rows, rows);
+                            { rows = DescribeParentRows(kind); });
+        return Runtime::RowTransferPlan::Known(context, rows.sourceRows, rows.destinationRows, std::move(rows.send),
+                                               std::move(rows.receive), std::move(rows.dependencies));
     }
 
     void PreparedMeshTransition::CheckPublication(const std::shared_ptr<MeshTransitionHandle::Slot> &destination) const

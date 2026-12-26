@@ -66,6 +66,82 @@ TEST_CASE("Parent range migration preserves empty children and independent physi
     CheckPayload<double>(route, R::RowLayout::Padded(std::vector<size_t>(prefix.back(), 2), 4), 2);
 }
 
+TEST_CASE("Parent range migration permits rank-local destination strides with collective checks")
+{
+    const int next = (mpi.rank + 1) % mpi.size, previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    auto context = std::make_shared<R::CommunicationContext>(mpi.comm, true);
+    std::vector<std::vector<I>> send(mpi.size), receive(mpi.size);
+    send[next] = {0};
+    receive[previous] = {0};
+    DNDS::CFV::ParentRangeTransfer route(R::RowTransferPlan::Known(context, 1, 1, send, receive), {0, 1});
+    R::Array<I> source(R::RowLayout::Dense(1, 2));
+    {
+        auto write = source.Write();
+        write.View()(0, 0) = mpi.rank;
+        write.View()(0, 1) = mpi.rank + 1;
+    }
+    const I stride = mpi.rank % 2 ? 3 : 2;
+    auto moved = route.Move(source, 2, R::TransferLayout::Table(2, stride));
+    CHECK(moved.Layout().Stride() == stride);
+    const auto read = moved.Read();
+    CHECK(read.View()(0, 0) == previous);
+    CHECK(read.View()(0, 1) == previous + 1);
+}
+
+TEST_CASE("Fixed cell migration adopts admitted parents and preserves padding and ghost suffixes")
+{
+    namespace G = DNDS::Geom;
+    using Transition = G::PreparedMeshTransition;
+    auto source = CFVTest::CartesianHexes(mpi, 2);
+    G::MeshTransitionHandle handle(source);
+    G::ReorderInput input;
+    input.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(source->NumCell()), mpi.size - 1)});
+    const std::vector<G::CompanionEntry> fields;
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto batch = Transition::PrepareBatch(context, {Transition::Request{handle, input, fields, 1}});
+    batch.PrepareParentRows(mpi, {context});
+    DNDS::CFV::DerivedDataTransfer transfer(batch, 0);
+    CHECK(&transfer.Cells().SendRows() == &batch.CellRows(0).SendRows());
+    const auto next = transfer.Mesh().DestinationMesh();
+    const I stride = mpi.rank % 2 ? 2 : 4;
+    R::Array<I> target(R::RowLayout::Dense(next->NumCell() + 1, 2, stride));
+    R::Array<I> malformed(R::RowLayout::Dense(source->NumCell() + 1, mpi.rank == 0 ? 3 : 2));
+    CHECK_THROWS(transfer.CopyCells(malformed, target, 2, "rejected"));
+    CHECK(transfer.Records().empty());
+    for (bool columns : {false, true})
+    {
+        R::Array<I> values(columns ? R::RowLayout::ColMajor(source->NumCell() + 1, 2)
+                                   : R::RowLayout::Dense(source->NumCell() + 1, 2, 5));
+        {
+            auto write = values.Write();
+            for (I i = 0; i < source->NumCell(); ++i)
+                for (I j = 0; j < 2; ++j)
+                    write.View()(i, j) = 10 * source->OriginalEntityId(G::EntityKind::Cell, i) + j + 100 * columns;
+            auto raw = target.Storage().Write();
+            auto flat = raw.View<I>();
+            for (size_t i = 0; i < flat.size; ++i)
+                flat[i] = -91;
+        }
+        transfer.CopyCells(values, target, 2, "test/cells");
+        const auto raw = target.Storage().Read();
+        const auto flat = raw.View<I>();
+        for (I i = 0; i < target.RowCount(); ++i)
+            for (I j = 0; j < stride; ++j)
+            {
+                const I expected = i < next->NumCell() && j < 2
+                                       ? 10 * next->OriginalEntityId(G::EntityKind::Cell, i) + j + 100 * columns
+                                       : -91;
+                CHECK(flat[i * stride + j] == expected);
+            }
+    }
+    REQUIRE(transfer.Records().size() == 2);
+    for (const auto &record : transfer.Records())
+    {
+        CHECK(record.migrated);
+        CHECK(record.ownedBytes == uint64_t(next->NumCell()) * 2 * sizeof(I));
+    }
+}
+
 TEST_CASE("Parent range migration rejects a malformed prefix collectively")
 {
     auto context = std::make_shared<R::CommunicationContext>(mpi.comm);

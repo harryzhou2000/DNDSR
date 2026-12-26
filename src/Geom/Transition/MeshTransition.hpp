@@ -2,6 +2,8 @@
 
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
+#include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include <map>
 #include <mutex>
 #include <optional>
 
@@ -69,8 +71,11 @@ namespace DNDS::Geom
         bool _published = false;
         std::shared_ptr<const NativeMeshOutput> _output;
         std::unordered_map<EntityKind, PermutationTransfer> _parentTransfers;
+        std::map<EntityKind, std::vector<index>> _incoming;
+        std::optional<Runtime::RowTransferPlan> _cellRows, _boundaryRows;
         std::unordered_set<EntityKind> _recreated;
 
+        Runtime::RowTransferPlan::KnownRows DescribeParentRows(EntityKind kind) const;
         void CheckPublication(const std::shared_ptr<MeshTransitionHandle::Slot> &) const;
         void CommitPublication(MeshTransitionHandle::Slot &) noexcept;
         explicit PreparedMeshTransition(MeshTransitionHandle &handle) : _destination(handle._slot) {}
@@ -136,8 +141,9 @@ namespace DNDS::Geom
         /// Internal topology and ghost assembly still handle every family.
         const std::unordered_map<EntityKind, PermutationTransfer> &ParentTransfers() const;
         /// Authoritative owned-row route, including identity correspondence for
-        /// an untouched family. Collective setup; recreated families have no
-        /// correspondence and are rejected. The new ghost suffix is separate.
+        /// an untouched family. Returns an admitted batch route locally, or
+        /// prepares the requested family collectively. Recreated families have
+        /// no correspondence and are rejected. Ghost suffixes remain separate.
         Runtime::RowTransferPlan ParentRows(EntityKind kind) const;
         /// Recreated topology has new identities; an absent transfer alone can
         /// also mean an unchanged family and must not imply reconstruction.
@@ -161,6 +167,14 @@ namespace DNDS::Geom
         /// Borrow a retained parent correspondence for downstream numerical
         /// preparation. A consumer cannot publish or remove a single slot.
         const PreparedMeshTransition &At(size_t slot) const { return _slots.at(slot).value(); }
+        /// Admit Cell and Bnd together using the sender buckets from placement.
+        /// Supply one domain context per local mesh and null for other slots.
+        /// Membership and peer order must match the source mesh communicator.
+        void PrepareParentRows(const MPIInfo &control,
+                               const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains);
+        /// Local-only access for the numerical setup phase. No fallback to
+        /// per-mesh communication if admission has not occurred.
+        const Runtime::RowTransferPlan &CellRows(size_t slot) const;
     };
 
     /// Collective primary-only checkpoint, including per-rank JSON. Preserves

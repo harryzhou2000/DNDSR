@@ -339,6 +339,7 @@ namespace DNDS::Geom
                                                 input.destroyKinds.count(EntityKind::Edge), starts);
         NativeMeshTransitionResult result;
         result.transfers = std::move(moved.transfers);
+        result.incoming = std::move(moved.incoming);
         result.sourceSpaces = std::move(moved.sourceSpaces);
         result.state = AssembleNativeMesh(mpi, std::move(moved.owned), ghostLayers);
         return result;
@@ -416,6 +417,7 @@ namespace DNDS::Geom
         auto moved = BuildOwnedImpl(NativeMeshAssembler::CaptureOwned(source, mpi), mpi, input, cellOld2New);
         NativeMeshTransitionResult result;
         result.transfers = std::move(moved.transfers);
+        result.incoming = std::move(moved.incoming);
         // Owned capture has deliberately detached ghost mappings. External
         // fields must still validate against the original published spaces.
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
@@ -763,7 +765,6 @@ namespace DNDS::Geom
         Counts counts;
         size_t slot = 0;
         std::vector<int> controlRanks;
-        std::map<EntityKind, std::vector<index>> incoming;
         std::map<EntityKind, PermutationTransfer> allTransfers;
         std::map<EntityKind, EntityRemap> remap;
         std::map<AdjacencyDescriptor, RArray> movedRelations;
@@ -1102,7 +1103,7 @@ namespace DNDS::Geom
                 else
                 {
                     std::vector<index> totals(size_t(mpi.size)), prefixes(size_t(mpi.size));
-                    auto &offsets = incoming[kind];
+                    auto &offsets = result.incoming[kind];
                     offsets.resize(size_t(mpi.size) + 1);
                     for (int r = 0; r < mpi.size; ++r)
                     {
@@ -1201,7 +1202,7 @@ namespace DNDS::Geom
                                                { return value; });
                 return;
             }
-            std::get<Columns<T>>(payloads).push_back({sourceRows, &destination, &partition.pushStart, &partition.pushIndex, &incoming.at(kind)});
+            std::get<Columns<T>>(payloads).push_back({sourceRows, &destination, &partition.pushStart, &partition.pushIndex, &result.incoming.at(kind)});
         }
 
         DNDS_LOCAL_OPERATOR void PrepareRelations()
@@ -1482,10 +1483,7 @@ namespace DNDS::Geom
         RunOwned(control, context, moves);
         for (size_t k = 0; k < moves.size(); ++k)
             if (moves[k])
-            {
-                moves[k]->result.incoming = std::move(moves[k]->incoming);
                 results[k].emplace(std::move(moves[k]->result));
-            }
         return results;
     }
 

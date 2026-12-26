@@ -745,6 +745,11 @@ namespace DNDS::CFV
         DNDS_check_throw_info(field.Space().Same(_data->dofs) && index(field.Width()) == width && field.Device() == Device(),
                               "FV field belongs to another plan/order or has the wrong width/placement");
     }
+    const R::RowTransferPlan &FiniteVolumePlan::HaloRoute() const
+    {
+        Validate();
+        return _data->halo.value();
+    }
     R::TransferBinding FiniteVolumePlan::BindHalo(FVField &field, R::TransferOptions options) const
     {
         _data->communication->LocalStage([&]

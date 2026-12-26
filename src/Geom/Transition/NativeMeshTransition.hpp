@@ -27,6 +27,9 @@ namespace DNDS::Geom
         /// Exact input associations for validating external fields before
         /// transfer. Numeric identity maps do not imply matching entity stamps.
         std::map<EntityKind, EntitySpace> sourceSpaces;
+        /// Build retains the sender offsets of each distributed placement,
+        /// including surviving families when faces or edges are recreated.
+        std::map<EntityKind, std::vector<index>> incoming;
     };
 
     /// Owned construction output, with no finalized compute ghosts.
@@ -35,7 +38,7 @@ namespace DNDS::Geom
         NativeOwnedMeshData owned;
         std::unordered_map<EntityKind, PermutationTransfer> transfers;
         std::map<EntityKind, EntitySpace> sourceSpaces;
-        /// MoveCaptured retains the per-sender offsets for distributed
+        /// Retain the per-sender offsets for distributed
         /// columns so attached fields need no second count discovery.
         std::map<EntityKind, std::vector<index>> incoming;
     };

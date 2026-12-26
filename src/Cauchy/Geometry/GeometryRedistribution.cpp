@@ -1,6 +1,7 @@
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
+#include <array>
 
 namespace DNDS::Cauchy
 {
@@ -34,10 +35,11 @@ namespace DNDS::Cauchy
         using Transition = Geom::PreparedMeshTransition;
         auto result = std::make_unique<Data>();
         std::vector<std::optional<Transition::Request>> meshRequests;
+        std::vector<std::shared_ptr<R::CommunicationContext>> meshDomains;
         std::vector<MPI::GroupDescription> descriptions;
         const std::vector<Geom::CompanionEntry> fields;
-        std::vector<size_t> local;
-        int any = 0;
+        std::vector<size_t> trees;
+        std::array<int, 2> needed{}; // unstructured, Cartesian
         control->LocalStage([&]
                             {
             DNDS_check_throw_info(index(count)==width && width>0,"geometry redistribution slot counts differ");
@@ -45,11 +47,11 @@ namespace DNDS::Cauchy
             result->handles.resize(count);
             result->transfers.resize(count);
             meshRequests.resize(count);
+            meshDomains.resize(count);
             descriptions.resize(count);
             for(size_t k=0;k<count;++k)
             {
                 if(!requests[k]) continue;
-                local.push_back(k);
                 const auto &[source,input,ghostLayers,domain]=*requests[k];
                 source.Validate();
                 int relation=MPI_UNEQUAL;
@@ -61,30 +63,40 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(source.IsCartesian()==bool(tree),"geometry redistribution request kind differs from source");
                 const auto label=tree?"tree/"+std::to_string(int(tree->mode))+"/"+std::to_string(int(tree->cutRule)):"unstructured";
                 descriptions[k]={group.size,group.rank==0,label+"/"+std::to_string(ghostLayers)};
-                if(tree) continue;
-                any=1;
+                if(tree)
+                {
+                    needed[1]=1;
+                    trees.push_back(k);
+                    continue;
+                }
+                needed[0]=1;
+                meshDomains[k]=domain;
                 auto &handle=result->handles[k];
                 handle=std::make_unique<Geom::MeshTransitionHandle>(source.UnstructuredOwner());
                 meshRequests[k].emplace(Transition::Request{*handle,std::get<Geom::ReorderInput>(input),fields,ghostLayers});
             } });
         MPI::AgreeGroupDescriptions(mpi, descriptions);
-        if (MPI::AllreduceValue<MPI::Reduction::Max>(any, mpi.comm))
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(needed, mpi.comm);
+        if (needed[0])
+        {
             result->unstructured.emplace(Transition::PrepareBatch(control, meshRequests));
+            result->unstructured->PrepareParentRows(mpi, meshDomains);
+            control->LocalStage([&]
+                                {
+                for (size_t k = 0; k < count; ++k)
+                    if (meshDomains[k])
+                        result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(*result->unstructured, k); });
+        }
 
-        // Cartesian tree construction and derived-data plans are still
-        // member-group providers. Retain every detached mesh until the solver
-        // has prepared its candidate fields, hierarchy and interface packets.
-        Geom::Setup::PrepareGroups(control, local, [&](size_t k)
-                                   {
+        // Cartesian tree construction and compact numbering remain
+        // member-group providers. Retain all detached meshes through publication.
+        if (needed[1])
+            Geom::Setup::PrepareGroups(control, trees, [&](size_t k)
+                                       {
             const auto &source=requests[k]->source;
             const auto &input=requests[k]->input;
             const auto ghostLayers=requests[k]->ghostLayers;
             auto &transfer=result->transfers[k];
-            if(!source.IsCartesian())
-            {
-                transfer=std::make_unique<CFV::DerivedDataTransfer>(result->unstructured->At(k));
-                return;
-            }
             source.VisitSource([&](const auto &geometry)
                                {
                 if constexpr (!std::is_same_v<std::decay_t<decltype(geometry)>, ssp<Geom::UnstructuredMesh>>)

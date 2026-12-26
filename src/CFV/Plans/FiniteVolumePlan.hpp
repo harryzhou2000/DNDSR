@@ -469,6 +469,9 @@ namespace DNDS::CFV
         FVField BuildField(Runtime::RowLayout prototype) const;
         /// Explicit placement override for setup/migration staging only.
         FVField BuildField(Runtime::RowLayout prototype, Runtime::Device device) const;
+        /// Borrow the immutable owned-to-ghost route for coordinated field
+        /// preparation. This accessor neither reserves a channel nor starts MPI.
+        const Runtime::RowTransferPlan &HaloRoute() const;
         /// Collective binding, retained by caller for persistent repeated pulls.
         Runtime::TransferBinding BindHalo(FVField &field, Runtime::TransferOptions options = {}) const;
         /// CPU direct transfer with completed-publication provenance. Callers
