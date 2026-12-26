@@ -94,6 +94,8 @@ Spatial/SurfacePointMap.cpp
 Connectivity/MeshConnectivity.cpp
 Access/RelationAccess_Operations.cpp
 Connectivity/AdjacencyRegistry_Operations.cpp
+Connectivity/AdjacencyTraversal.cpp
+Connectivity/AdjacencyPublication.cpp
 Connectivity/AdjacencyRegistry.cpp
 Connectivity/MeshConnectivity_Ghost.cpp
 Unstructured/UnstructuredMesh.cpp

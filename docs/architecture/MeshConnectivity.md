@@ -530,9 +530,15 @@ A physical periodic boundary follows its own side. This preserves
 persistent IDs and ordered topology across an ownership change. Explicit
 destruction and recreation allocates new identities.
 
-Missing inverse construction, final closure, explicit topology recreation
-and attached field adapters still contain blocking subgroup work. The
-typed schedule above covers the owned transition between those operations.
+Missing inverse supports use a shared sparse incidence exchange. During
+closure, each tree depth has one request phase and one reply phase across
+all participating meshes. Shorter trees return empty work. Publication
+uses the resolved ghost maps again for coordinates, IDs, element metadata
+and periodic data. Traversals have independent registry scratch per slot.
+The standalone ghost API also returns reusable per-family Runtime routes.
+
+Final state validation, explicit topology recreation and attached field
+adapters still contain blocking subgroup work.
 
 ## Closure and sentinels
 

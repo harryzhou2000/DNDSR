@@ -1,9 +1,10 @@
 #pragma once
 
-#include "DNDS/Legacy/PermutationTransfer.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/Runtime/Communication/TransferLayout.hpp"
+#include <tuple>
 
 namespace DNDS::Geom::Setup
 {
@@ -15,7 +16,8 @@ namespace DNDS::Geom::Setup
     {
         Runtime::Array<T> rows;
         Runtime::Array<T> *output;
-        const PermutationTransfer *partition;
+        const std::vector<index> *sendOffsets;
+        const std::vector<index> *sendRows;
         const std::vector<index> *incoming;
     };
 
@@ -42,28 +44,33 @@ namespace DNDS::Geom::Setup
         {
             for (const auto &column : columns)
             {
-                const auto &partition = *column.partition;
+                const auto &start = *column.sendOffsets;
+                const auto &order = *column.sendRows;
                 const auto &incoming = *column.incoming;
-                DNDS_check_throw_info(partition.size() == column.rows.RowCount() &&
-                                          partition.pushStart.size() == peers.size() + 1 &&
-                                          incoming.size() == peers.size() + 1,
+                DNDS_check_throw_info(start.size() == peers.size() + 1 && start.front() == 0 &&
+                                          start.back() == index(order.size()) && std::is_sorted(start.begin(), start.end()) &&
+                                          incoming.size() == peers.size() + 1 && incoming.front() == 0 &&
+                                          std::is_sorted(incoming.begin(), incoming.end()),
                                       "partition column extent mismatch");
                 _slices.push_back({&column, route.destinationRows});
                 const auto source = route.sourceRows, target = route.destinationRows;
-                route.sourceRows = CheckedSize::Add(source, partition.size());
+                route.sourceRows = CheckedSize::Add(source, index(order.size()));
                 route.destinationRows = CheckedSize::Add(target, incoming.back());
                 for (size_t r = 0; r < peers.size(); ++r)
                 {
                     auto &send = route.send.at(peers[r]);
                     auto &receive = route.receive.at(peers[r]);
-                    for (auto i = partition.pushStart[r]; i < partition.pushStart[r + 1]; ++i)
+                    for (auto i = start[r]; i < start[r + 1]; ++i)
                         send.push_back(source + i);
                     for (auto i = incoming[r]; i < incoming[r + 1]; ++i)
                         receive.push_back(target + i);
                 }
                 const auto shape = column.rows.Layout();
-                for (auto row : partition.pushIndex)
+                for (auto row : order)
+                {
+                    DNDS_check_throw_info(row >= 0 && row < shape.RowCount(), "invalid partition payload row");
                     _lengths.push_back(size_t(shape.RowSize(row)));
+                }
             }
         }
 
@@ -77,7 +84,7 @@ namespace DNDS::Geom::Setup
             for (const auto &slice : _slices)
             {
                 const auto &column = *slice.column;
-                const auto &order = column.partition->pushIndex;
+                const auto &order = *column.sendRows;
                 auto reader = column.rows.Read();
                 const auto in = reader.View();
                 Runtime::FillKnownRows(order.size(), true, [&](size_t i)
@@ -121,4 +128,77 @@ namespace DNDS::Geom::Setup
             }
         }
     };
+
+    /// One control route per active element type, shared by relations
+    /// and companions from every member. All binding setup precedes
+    /// the grouped Begin, so no per-domain admission can delay a peer.
+    template <class... T>
+    struct PayloadRound
+    {
+        const MPIInfo &control;
+        std::tuple<PartitionRows<T>...> rows;
+        std::vector<Runtime::TransferOperation> pending;
+
+        template <class Batch, size_t... I>
+        void Begin(Batch &batch, std::index_sequence<I...>)
+        {
+            std::array<int, sizeof...(I)> active{};
+            for (auto *mesh : batch.members)
+                ((active[I] |= !std::get<I>(mesh->payloads).empty()), ...);
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(active, control.comm);
+            if (std::none_of(active.begin(), active.end(), [](int value)
+                             { return value != 0; }))
+                return;
+
+            using Route = Runtime::RowTransferPlan;
+            std::vector<Route::KnownRows> plans;
+            std::vector<Runtime::TransferBinding> bindings;
+            MPI::LocalStage(control, [&]
+                            {
+                plans.reserve(active.size());
+                bindings.reserve(active.size());
+                auto prepare = [&](auto field)
+                {
+                    constexpr size_t i = decltype(field)::value;
+                    if (!active[i]) return;
+                    auto &plan = plans.emplace_back();
+                    plan.send.resize(control.size);
+                    plan.receive.resize(control.size);
+                    auto &array = std::get<i>(rows);
+                    for (auto *mesh : batch.members)
+                        array.Append(plan, mesh->controlRanks, std::get<i>(mesh->payloads));
+                    array.Pack();
+                };
+                (prepare(std::integral_constant<size_t, I>{}), ...); });
+            auto routes = Route::KnownBatch(batch.Context(), std::move(plans));
+            size_t next = 0;
+            auto bind = [&](auto field)
+            {
+                constexpr size_t i = decltype(field)::value;
+                if (active[i])
+                    bindings.push_back(std::get<i>(rows).Bind(routes.at(next++)));
+            };
+            (bind(std::integral_constant<size_t, I>{}), ...);
+            pending = Runtime::TransferGroup(batch.context, std::move(bindings)).Begin();
+        }
+
+        template <class Batch>
+        static PayloadRound Submit(Batch &batch)
+        {
+            PayloadRound round{batch.control, {}, {}};
+            round.Begin(batch, std::make_index_sequence<sizeof...(T)>{});
+            return round;
+        }
+
+        void Wait()
+        {
+            for (auto &operation : pending)
+                operation.Wait();
+            pending.clear();
+            MPI::LocalStage(control, [&]
+                            { std::apply([](auto &...columns)
+                                         { (columns.Unpack(), ...); }, rows); });
+        }
+    };
+
 }

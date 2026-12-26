@@ -316,8 +316,17 @@ namespace DNDS::Geom
         auto retained = NativeMeshTransition::MoveCaptured(control, context, moves);
         moves.clear();
         captures.clear();
-        // Closure and explicit topology recreation remain subgroup providers. A
-        // group failure may not skip a later, overlapping membership.
+        std::vector<std::optional<NativeMeshAssembler::Input>> assembly;
+        MPI::LocalStage(control, [&]
+                        {
+            assembly.resize(n);
+            for (auto k : local)
+                if (retained[k])
+                    assembly[k].emplace(NativeMeshAssembler::Input{results[k]->_source->mpi, std::move(retained[k]->owned),
+                                                                  requests[k]->ghostLayers, {}}); });
+        auto closed = NativeMeshAssembler::BuildBatch(control, context, std::move(assembly));
+        // Explicit recreation remains a subgroup provider. A failed member
+        // cannot skip a later overlapping membership.
         Setup::PrepareGroups(control, local, [&](size_t k)
                              {
                                  auto &result = *results[k];
@@ -327,7 +336,7 @@ namespace DNDS::Geom
                                  NativeMeshTransitionResult moved;
                                  if(retained[k])
                                  {
-                                     moved.state=AssembleNativeMesh(mpi,std::move(retained[k]->owned), requests[k]->ghostLayers);
+                                     moved.state = std::move(closed[k]);
                                      moved.transfers=std::move(retained[k]->transfers);
                                  }
                                  else

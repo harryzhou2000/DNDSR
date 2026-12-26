@@ -8,7 +8,7 @@
 #include "Geom/Setup/MeshPhases.hpp"
 #include "Geom/Setup/PartitionCounts.hpp"
 #include "Geom/Setup/PartitionRows.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Transition/NodeSupports.hpp"
 #include "Geom/Setup/GroupDescriptions.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
@@ -901,24 +901,22 @@ namespace DNDS::Geom
             return *found->second;
         }
 
-        /// Standalone inverse provider for incomplete primary inputs. A
-        /// retained compute publication normally has both inverses already.
-        void SupplyMissingInverses()
+        DNDS_LOCAL_OPERATOR bool NeedsSupport(MeshRelation target) const
         {
-            // Missing published inverse slots need not force a legacy recovery.
-            // Their sparse native inverses are setup scratch only.
-            for (auto slot : {MeshRelation::NodeCells, MeshRelation::NodeBoundaries})
-                if (!original.count(FacadeKey(size_t(slot))))
-                {
-                    const auto coneSlot = slot == MeshRelation::NodeCells ? MeshRelation::CellNodes : MeshRelation::BoundaryNodes;
-                    const auto &cone = original.at(FacadeKey(size_t(coneSlot)));
-                    const auto &key = Bindings()[size_t(coneSlot)];
-                    MeshAdjacencyRead read(key, oldSpaces.at(key.from), oldSpaces.at(key.to), cone.state,
-                                           cone.rows.owned, &cone.rows.ghost);
-                    auto inverse = AdjacencyRegistry::Inverse(read, mpi);
-                    original.emplace(FacadeKey(size_t(slot)), NativeNamedRelation{
-                                                                  {inverse.Owned(), BuildIndexRows({})}, Adj_PointToGlobal});
-                }
+            return !original.count(FacadeKey(size_t(target)));
+        }
+
+        MeshAdjacencyRead ReadCone(MeshRelation sourceSlot) const
+        {
+            const auto &cone = original.at(FacadeKey(size_t(sourceSlot)));
+            const auto &key = Bindings()[size_t(sourceSlot)];
+            return MeshAdjacencyRead(key, oldSpaces.at(key.from), oldSpaces.at(key.to), cone.state,
+                                     cone.rows.owned, &cone.rows.ghost);
+        }
+
+        DNDS_LOCAL_OPERATOR void InstallSupport(MeshRelation target, const RArray &rows)
+        {
+            original.emplace(FacadeKey(size_t(target)), NativeNamedRelation{{rows, noGhostRows}, Adj_PointToGlobal});
         }
 
         DNDS_LOCAL_OPERATOR void PrepareFollows()
@@ -1214,7 +1212,7 @@ namespace DNDS::Geom
                                                { return value; });
                 return;
             }
-            std::get<Columns<T>>(payloads).push_back({sourceRows, &destination, &partition, &incoming.at(kind)});
+            std::get<Columns<T>>(payloads).push_back({sourceRows, &destination, &partition.pushStart, &partition.pushIndex, &incoming.at(kind)});
         }
 
         DNDS_LOCAL_OPERATOR void PrepareRelations()
@@ -1413,78 +1411,7 @@ namespace DNDS::Geom
             }
         };
 
-        /// One control route per active element type, shared by relations
-        /// and companions from every member. All binding setup precedes
-        /// the grouped Begin, so no per-domain admission can delay a peer.
-        struct PayloadRound
-        {
-            const MPIInfo &control;
-            std::tuple<Setup::PartitionRows<index>, Setup::PartitionRows<real>,
-                       Setup::PartitionRows<ElemInfo>, Setup::PartitionRows<NodePeriodicBits>>
-                rows;
-            std::vector<Runtime::TransferOperation> pending;
-
-            template <size_t... I>
-            void Begin(Batch &batch, std::index_sequence<I...>)
-            {
-                std::array<int, sizeof...(I)> active{};
-                for (auto *mesh : batch.members)
-                    ((active[I] |= !std::get<I>(mesh->payloads).empty()), ...);
-                MPI::AllreduceInPlace<MPI::Reduction::Max>(active, control.comm);
-                if (std::none_of(active.begin(), active.end(), [](int value)
-                                 { return value != 0; }))
-                    return;
-
-                using Route = Runtime::RowTransferPlan;
-                std::vector<Route::KnownRows> plans;
-                std::vector<Runtime::TransferBinding> bindings;
-                MPI::LocalStage(control, [&]
-                                {
-                    plans.reserve(active.size());
-                    bindings.reserve(active.size());
-                    auto prepare = [&](auto field)
-                    {
-                        constexpr size_t i = decltype(field)::value;
-                        if (!active[i]) return;
-                        auto &plan = plans.emplace_back();
-                        plan.send.resize(control.size);
-                        plan.receive.resize(control.size);
-                        auto &array = std::get<i>(rows);
-                        for (auto *mesh : batch.members)
-                            array.Append(plan, mesh->controlRanks, std::get<i>(mesh->payloads));
-                        array.Pack();
-                    };
-                    (prepare(std::integral_constant<size_t, I>{}), ...); });
-                auto routes = Route::KnownBatch(batch.Context(), std::move(plans));
-                size_t next = 0;
-                auto bind = [&](auto field)
-                {
-                    constexpr size_t i = decltype(field)::value;
-                    if (active[i])
-                        bindings.push_back(std::get<i>(rows).Bind(routes.at(next++)));
-                };
-                (bind(std::integral_constant<size_t, I>{}), ...);
-                pending = Runtime::TransferGroup(batch.context, std::move(bindings)).Begin();
-            }
-
-            static PayloadRound Submit(Batch &batch)
-            {
-                PayloadRound round{batch.control, {}, {}};
-                round.Begin(batch, std::make_index_sequence<std::tuple_size_v<Payloads>>{});
-                return round;
-            }
-
-            void Wait()
-            {
-                for (auto &operation : pending)
-                    operation.Wait();
-                pending.clear();
-                MPI::LocalStage(control, [&]
-                                { std::apply([](auto &...columns)
-                                             { (columns.Unpack(), ...); }, rows); });
-            }
-        };
-
+        using PayloadRound = Setup::PayloadRound<index, real, ElemInfo, NodePeriodicBits>;
         using Leaders = Setup::MeshPhase<&OwnedMove::DiscoverLeaders, Lookup, &OwnedMove::AssignFollowers>;
         using NumberingPhase = Setup::MeshPhase<&OwnedMove::PrepareCounts, Numbering, &OwnedMove::FinishNumbering>;
         using References = Setup::MeshPhase<&OwnedMove::DiscoverReferences, Lookup>;
@@ -1513,8 +1440,7 @@ namespace DNDS::Geom
                     descriptions[k]={m.mpi.size,m.mpi.rank==0,std::move(m.schedule)};
                 } });
         Setup::AgreeGroupDescriptions(control, descriptions);
-        Setup::PrepareGroups(control, local, [&](size_t k)
-                             { moves[k]->SupplyMissingInverses(); }, "inverse placement support failed");
+        MeshTransitionDetail::CompleteNodeSupports(batch, moves.size());
         std::array<int, 2> limits{};
         MPI::LocalStage(control, [&]
                         {

@@ -425,8 +425,10 @@ namespace DNDS::Geom
                                     { return MeshAdjacency(Adj::Cell2Node, input.cells, nodes, input.cellNodes); });
         auto boundaryNodes = LocalStage(input.cells, "boundary cone", [&]
                                         { return MeshAdjacency(Adj::Bnd2Node, input.boundaries, nodes, input.boundaryNodes); });
-        auto nodeCells = AdjacencyRegistry::Inverse(cellNodes.Read(), mpi);
-        auto nodeBoundaries = AdjacencyRegistry::Inverse(boundaryNodes.Read(), mpi);
+        auto inverse = AdjacencyRegistry::InverseBatch(mpi, input.cells.Communication(),
+                                                       {AdjacencyRegistry::InverseInput{cellNodes.Read(), mpi}, AdjacencyRegistry::InverseInput{boundaryNodes.Read(), mpi}});
+        auto nodeCells = std::move(*inverse[0]);
+        auto nodeBoundaries = std::move(*inverse[1]);
         int anyNodeGhost = nodes.NumGhost() > 0;
         MPI_Allreduce(MPI_IN_PLACE, &anyNodeGhost, 1, MPI_INT, MPI_MAX, mpi.comm);
         if (anyNodeGhost)
