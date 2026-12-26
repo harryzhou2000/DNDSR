@@ -3,6 +3,7 @@
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/Implicit/LinearBatch.hpp"
 #include "Cauchy/Implicit/CorrectionBatch.hpp"
+#include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
 #include "Cauchy/Implicit/IterationChecks.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
@@ -741,43 +742,56 @@ namespace DNDS::Cauchy
         CorrectionBatch corrections;
         std::vector<index> local;
         std::shared_ptr<R::CommunicationContext> control;
-        LinearRounds plan;
+        PolynomialBatch cycles;
+        std::vector<LinearRounds> levels;
         std::unique_ptr<PackedSums> scales;
         Data(const SimulationConfig &config, const DomainPlacement &placement, std::shared_ptr<RankExecution> rank, std::vector<index> components)
             : corrections(config, placement, rank), local(placement.LocalDomains()),
-              control(placement.ControlContext()->WithPreflight(config.CheckLocalBatches()))
+              control(placement.ControlContext()->WithPreflight(config.CheckLocalBatches())), cycles(config), levels(cycles.Depth() + 1)
         {
-            plan.rank = std::move(rank);
-            NumericalParticipants participants(control, local.empty() ? std::nullopt : std::optional(plan.rank->Device()),
+            NumericalParticipants participants(control, local.empty() ? std::nullopt : std::optional(rank->Device()),
                                                config.Domains().front().settings.execution.nonlinearReduction == "nccl");
             corrections.Bind(participants);
-            std::vector<PackedSums::Slot> slots;
-            bool measure = false;
-            for (index i = 0; i < placement.DomainNumber(); ++i)
+            for (index l = 0; l <= cycles.Depth(); ++l)
             {
-                const auto &settings = config.Domains()[i].settings.implicit;
-                const auto &q = plan.settings.emplace_back(NonlinearDetail::ResolveLinear(
-                    config.Time().method == "ditr" ? config.Time().ditr.ResolveControls(settings) : settings));
-                measure |= q.method == "gmres" || q.stopping != "fixedCount";
-                slots.push_back({q.method == "gmres" ? q.subspace + 1 : 1, index(placement.Group(i).ranks.size())});
+                auto &plan = levels[l];
+                plan.rank = rank;
+                std::vector<PackedSums::Slot> slots;
+                bool measure = false;
+                for (index i = 0; i < placement.DomainNumber(); ++i)
+                {
+                    const auto &settings = config.Domains()[i].settings.implicit;
+                    auto &q = plan.settings.emplace_back();
+                    if (l == 0)
+                        q = NonlinearDetail::ResolveLinear(config.Time().method == "ditr" ? config.Time().ditr.ResolveControls(settings) : settings);
+                    else if (l <= settings.multigrid.levels)
+                        q = NonlinearDetail::ResolveLinear(settings.ResolveCoarseLevel(l));
+                    else
+                    {
+                        q.maxIterations = 0;
+                        q.stopping = "fixedCount";
+                    }
+                    measure |= q.method == "gmres" || q.stopping != "fixedCount";
+                    slots.push_back({q.method == "gmres" ? q.subspace + 1 : 1, index(placement.Group(i).ranks.size())});
+                }
+                const bool scaled = !l && std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &d)
+                                                      {const auto &q=d.settings.implicit.linear; return q.method=="gmres" && q.componentScaling!="none"; });
+                if (scaled)
+                    MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{components.data(), components.size()}, control->Communicator());
+                if (!participants.Participates())
+                    return;
+                if (scaled)
+                {
+                    auto shape = slots;
+                    for (size_t i = 0; i < shape.size(); ++i)
+                        shape[i].width = components.at(i) + 1;
+                    scales = std::make_unique<PackedSums>(participants, plan.rank->Device(), std::move(shape));
+                }
+                plan.control = participants.Context()->WithPreflight(config.CheckLocalBatches());
+                plan.transfers = participants.Context()->WithPreflight(config.CheckTransferBatches());
+                if (measure)
+                    plan.products = std::make_unique<PackedSums>(participants, plan.rank->Device(), std::move(slots));
             }
-            const bool scaled = std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &d)
-                                            {const auto &q=d.settings.implicit.linear; return q.method=="gmres" && q.componentScaling!="none"; });
-            if (scaled)
-                MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{components.data(), components.size()}, control->Communicator());
-            if (!participants.Participates())
-                return;
-            if (scaled)
-            {
-                auto shape = slots;
-                for (size_t i = 0; i < shape.size(); ++i)
-                    shape[i].width = components.at(i) + 1;
-                scales = std::make_unique<PackedSums>(participants, plan.rank->Device(), std::move(shape));
-            }
-            plan.control = participants.Context()->WithPreflight(config.CheckLocalBatches());
-            plan.transfers = participants.Context()->WithPreflight(config.CheckTransferBatches());
-            if (measure)
-                plan.products = std::make_unique<PackedSums>(participants, plan.rank->Device(), std::move(slots));
         }
     };
     IndependentLinearSystems::IndependentLinearSystems(const SimulationConfig &config, const DomainPlacement &placement, std::shared_ptr<RankExecution> rank, std::vector<index> components)
@@ -785,22 +799,32 @@ namespace DNDS::Cauchy
     IndependentLinearSystems::~IndependentLinearSystems() = default;
     void IndependentLinearSystems::SetLimit(index slot, index iterations)
     {
-        _data->plan.settings.at(slot).maxIterations = iterations;
+        _data->levels.front().settings.at(slot).maxIterations = iterations;
     }
-    void IndependentLinearSystems::Correct(const std::vector<DomainLinearRows> &rows)
+    void IndependentLinearSystems::Correct(const std::vector<DomainLinearRows> &rows, SpatialBatch &spatial)
     {
         auto &d = *_data;
+        if (!d.cycles.Depth())
+            return CorrectLevel(rows, 0);
+        d.cycles.Execute(rows, d.local, spatial, d.corrections,
+                         [this](const auto &ready, index level)
+                         { CorrectLevel(ready, level); });
+    }
+    void IndependentLinearSystems::CorrectLevel(const std::vector<DomainLinearRows> &rows, index level)
+    {
+        auto &d = *_data;
+        auto &plan = d.levels.at(level);
         std::vector<std::vector<real>> scales(rows.size());
-        if (d.scales)
+        if (!level && d.scales)
         {
             std::vector<PackedSums::Contribution> parts;
             for (size_t k = 0; k < rows.size(); ++k)
                 if (const auto &lane = rows[k].independent; lane && lane->scaling)
                     parts.push_back({size_t(d.local[k]), lane->scaling->Local()});
-            d.scales->Combine(*d.plan.rank, parts);
+            d.scales->Combine(*plan.rank, parts);
         }
         d.corrections.Forecast(rows);
-        LinearBatch<DofLinearSolver::Data> batch(d.plan);
+        LinearBatch<DofLinearSolver::Data> batch(plan);
         std::vector<const EquationDofs *> increments(rows.size());
         d.control->LocalStage([&]
                               {
@@ -811,7 +835,7 @@ namespace DNDS::Cauchy
                 if(!r.correction) continue;
                 const auto &system=r.independent.value();
                 auto &solver=*system.solver._data;
-                DNDS_check_throw_info(&system.matrix==solver.problem.get() && solver.settings.maxIterations==d.plan.settings.at(d.local[k]).maxIterations,
+                DNDS_check_throw_info(&system.matrix==solver.problem.get() && solver.settings.maxIterations==plan.settings.at(d.local[k]).maxIterations,
                                       "stale independent linear controls or matrix");
                 if(system.scaling)
                 {
@@ -823,7 +847,7 @@ namespace DNDS::Cauchy
                 increments[k]=&solver.Solution();
             } }, "independent Jacobian preparation failed");
         std::exception_ptr error;
-        if (d.plan.control)
+        if (plan.control)
         {
             try
             {

@@ -10,6 +10,22 @@ namespace DNDS::Multigrid
 namespace DNDS::Cauchy
 {
     struct NonlinearSolveSetup;
+    class SpatialBatch;
+    class CorrectionBatch;
+    /// Maximum pass counts are derived from the common configuration. A rank
+    /// without a particular level has no level storage or work for that slot.
+    class PolynomialBatch final
+    {
+        std::vector<index> down, up;
+        bool _checked;
+
+    public:
+        explicit PolynomialBatch(const SimulationConfig &);
+        index Depth() const { return index(down.size()) - 1; }
+        using Smoother = std::function<void(const std::vector<DomainLinearRows> &, index)>;
+        void Execute(const std::vector<DomainLinearRows> &, const std::vector<index> &, SpatialBatch &, CorrectionBatch &,
+                     const Smoother &) const;
+    };
     class DomainExecutionContext;
     /// Same-cell FAS hierarchy: high-order VR -> direct-gradient O2 -> first
     /// order convection. All levels retain viscous gradients/physical BCs.
@@ -79,6 +95,9 @@ namespace DNDS::Cauchy
         /// CorrectOnce. Caller guarantees current owned means/time/stage and
         /// reconstruction provenance. It is consumed only by the first finest
         /// smoother; further corrections evaluate their updated states normally.
+        DomainLinearRows PrepareVisit(const EquationDofs &source, real mass, real scale, real time, int stage,
+                                      const EquationDofs &rate, OptionalRef<const Runtime::Array<real>> derivative,
+                                      NonlinearIterationReport &total, bool correcting);
         NonlinearIterationReport ApplyCycle(const EquationDofs &source, real mass, real rhsScale, real time,
                                             int stage = 0, real pseudoCFL = 0,
                                             OptionalRef<const EquationDofs> rate = {}, OptionalRef<const Runtime::Array<real>> derivative = {});

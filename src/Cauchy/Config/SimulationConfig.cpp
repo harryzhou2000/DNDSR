@@ -716,9 +716,7 @@ namespace DNDS::Cauchy
         // Explicit perDomain and auto resolved to perDomain must enter the
         // same driver, including after loading an already resolved config.
         const bool coordinated = data->domains.size() > 1 && !data->domains.front().settings.rankLocalLinear &&
-                                 (data->time.steady || data->time.method != "ssprk3") &&
-                                 std::none_of(data->domains.begin(), data->domains.end(), [](const auto &domain)
-                                              { return domain.settings.implicit.multigrid.levels != 0; });
+                                 (data->time.steady || data->time.method != "ssprk3");
         for (auto &domain : data->domains)
             domain.settings.coordinatedLinear = coordinated;
         if (data->root.contains("treeOverset"))

@@ -2,6 +2,7 @@
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/CorrectionBatch.hpp"
+#include "Cauchy/Core/LocalStage.hpp"
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/Implicit/ResidualConvergence.hpp"
@@ -599,14 +600,24 @@ namespace DNDS::Cauchy
                     session.AdvanceStage(0);
             return;
         }
+        ApplyLinear({});
+    }
+
+    void NonlinearSolveGroup::ApplyLinear(std::optional<int> coupledStage)
+    {
+        DNDS_check_throw_info(communication && (bool(rankLinear) != bool(independentLinear)) &&
+                                  (!independentLinear || spatial),
+                              "invalid group correction providers");
         std::vector<DomainLinearRows> rows;
-        rows.reserve(domains.size());
-        for (NonlinearSession &session : domains)
-            rows.push_back(session.PrepareLinearRows());
+        RunLocalStage(MPIInfo(communication->Communicator()), collectiveChecks, [&]
+                      {
+            rows.reserve(domains.size());
+            for(NonlinearSession &session:domains)
+                rows.push_back(coupledStage? session.PrepareCoupledRows(*coupledStage) : session.PrepareLinearRows()); }, "local correction preparation failed");
         if (rankLinear)
-            rankLinear->Correct(rows);
+            rankLinear->Correct(rows, coupledStage.value_or(0));
         else
-            independentLinear->Correct(rows);
+            independentLinear->Correct(rows, *spatial);
     }
 
     bool NonlinearSolveGroup::AgreeTerminal() const
@@ -626,16 +637,8 @@ namespace DNDS::Cauchy
         RefreshInterfaces(coupledStage, _iteration);
         if ((rankLinear || independentLinear) && _iteration > 0)
         {
-            // Gather even held domains. Their donors are still live and their
-            // identity rows prevent a correction from moving the frozen means.
-            std::vector<DomainLinearRows> rows;
-            rows.reserve(domains.size());
-            for (NonlinearSession &session : domains)
-                rows.push_back(session.PrepareCoupledRows(coupledStage));
-            if (rankLinear)
-                rankLinear->Correct(rows, coupledStage);
-            else
-                independentLinear->Correct(rows);
+            // Held domains still supply live interface donors.
+            ApplyLinear(coupledStage);
         } // Release workspace tickets before the new spatial rates are queued.
         for (NonlinearSession &session : domains)
             session.AdvanceStage(coupledStage);

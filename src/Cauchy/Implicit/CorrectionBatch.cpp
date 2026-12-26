@@ -11,11 +11,12 @@ namespace DNDS::Cauchy
         : _rank(std::move(rank)), _placement(placement), _local(placement.LocalDomains()),
           _control(placement.ControlContext()->WithPreflight(config.CheckLocalBatches()))
     {
-        _ditr = !config.Time().steady && config.Time().method == "ditr";
+        _refreshAuxiliary = !config.Time().steady && config.Time().method == "ditr";
         _transfers = placement.ControlContext()->WithPreflight(config.CheckTransferBatches());
         for (const auto &domain : config.Domains())
         {
             const auto &s = domain.settings;
+            _refreshAuxiliary |= s.implicit.multigrid.levels > 0;
             _freeGauge |= !s.connectedPressure && s.equation.system == "incompressibleACM";
             if (s.numerics.positivity && s.equation.system != "incompressibleACM")
             {
@@ -155,7 +156,7 @@ namespace DNDS::Cauchy
     void CorrectionBatch::Forecast(const std::vector<DomainLinearRows> &rows)
     {
         CheckControls(rows);
-        if (_ditr)
+        if (_refreshAuxiliary)
         {
             // A rank with no receiver faces may see the old packet as
             // current. Every member must still serve a peer that needs it.

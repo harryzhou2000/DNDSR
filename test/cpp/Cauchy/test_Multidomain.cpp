@@ -1176,7 +1176,7 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
         return;
     for (bool split : {false, true})
         for (const std::string timeMethod : {"bdf1", "ditr"})
-            for (const std::string linearMethod : {"jacobi", "sgs", "ilu", "gmres"})
+            for (const std::string linearMethod : {"jacobi", "sgs", "ilu", "gmres", "multigrid", "nested"})
             {
                 CAPTURE(split);
                 CAPTURE(timeMethod);
@@ -1191,6 +1191,10 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                         domains[0]["ranks"] = {0};
                         domains[1]["ranks"] = {2, 1};
                     }
+                    if (linearMethod == "multigrid")
+                        domains[1]["overrides"]["implicit"]["multigrid"]["levels"] = 0;
+                    if (linearMethod == "nested")
+                        domains[1]["overrides"]["implicit"]["multigrid"]["levels"] = 1;
                     const auto pair = domains;
                     for (int i = 2; i < width; ++i)
                     {
@@ -1200,6 +1204,23 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                     }
                     C::Json input{
                         {"domains", domains}, {"time", {{"method", timeMethod}}}, {"linearCoupling", "perDomain"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", false}}}, {"implicit", {{"collectiveChecks", false}, {"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", linearMethod}, {"iterations", 2}, {"stopping", "fixedCount"}}}}}}}};
+                    if (linearMethod == "multigrid" || linearMethod == "nested")
+                    {
+                        auto &numerics = input["defaults"]["numerics"];
+                        numerics["reconstruction"] = "variational";
+                        numerics["reconstructionIterations"] = 1;
+                        numerics["reconstructionTolerance"] = 0;
+                        numerics["cfv"] = {{"maxOrder", 2}, {"intOrder", 3}};
+                        auto &implicit = input["defaults"]["implicit"];
+                        implicit["linear"]["method"] = "jacobi";
+                        implicit["requireConvergedReconstruction"] = false;
+                        implicit["multigrid"] = {{"levels", 1}, {"coarseSmooth", 1}};
+                        if (linearMethod == "nested")
+                        {
+                            numerics["cfv"] = {{"maxOrder", 3}, {"intOrder", 5}};
+                            implicit["multigrid"] = {{"levels", 2}, {"reuseCoarseRate", false}, {"coarseSmooth", 2}, {"postSmooth", 1}, {"scratchPool", true}, {"updateComponents", {1, 2}}};
+                        }
+                    }
                     if (linearMethod == "gmres")
                     {
                         input["defaults"]["implicit"]["linear"]["stopping"] = "residual";

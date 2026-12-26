@@ -5,6 +5,7 @@
 
 namespace DNDS::Cauchy
 {
+    class SpatialBatch;
     /// One table per linear graph. Index by the common domain ordinal even
     /// for disjoint groups. Held rows and absent members contribute identities.
     /// The numerical provider handles payload ranks only. Candidate admission
@@ -16,7 +17,7 @@ namespace DNDS::Cauchy
         std::vector<index> _local;
         std::shared_ptr<Runtime::CommunicationContext> _control;
         std::unique_ptr<PackedSums> _pressure;
-        bool _forecast = false, _increment = false, _freeGauge = false, _ditr = false;
+        bool _forecast = false, _increment = false, _freeGauge = false, _refreshAuxiliary = false;
         std::shared_ptr<Runtime::CommunicationContext> _transfers;
         Runtime::Array<index> _zero, _counts, _limited;
         Runtime::Array<real> _one, _minima, _alpha;
@@ -44,6 +45,9 @@ namespace DNDS::Cauchy
         IndependentLinearSystems(const SimulationConfig &, const DomainPlacement &, std::shared_ptr<RankExecution>, std::vector<index> components);
         ~IndependentLinearSystems();
         void SetLimit(index domain, index iterations);
-        void Correct(const std::vector<DomainLinearRows> &);
+        void Correct(const std::vector<DomainLinearRows> &, SpatialBatch &);
+
+    private:
+        void CorrectLevel(const std::vector<DomainLinearRows> &, index level);
     };
 }

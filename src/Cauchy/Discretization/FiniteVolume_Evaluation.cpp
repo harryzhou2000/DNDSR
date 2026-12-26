@@ -920,7 +920,7 @@ namespace DNDS::Cauchy
 
     void SpatialBatch::Run(const R::CommunicationContext &control, R::EagerEngine &engine,
                            const R::ExecutionStream &compute, const R::ExecutionStream &communication,
-                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, SpatialBatch *batch, bool asynchronous, const std::vector<index> *seedSlots)
+                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, SpatialBatch *batch, bool asynchronous, const std::vector<index> *explicitSlots)
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         using Frame = FiniteVolume::SpatialFrame;
@@ -1141,7 +1141,7 @@ namespace DNDS::Cauchy
         // A converged domain stays available to later phases but stops
         // issuing sweeps. Nonmembers still enter checked batch agreements.
         const auto slot = [&](size_t i)
-        { return size_t(seedSlots ? seedSlots->at(i) : batch->_domains.at(i)); };
+        { return size_t(explicitSlots ? explicitSlots->at(i) : batch->_domains.at(i)); };
         for (int iteration = 0; iteration < sweepCount; ++iteration)
         {
             for (auto &f : frames)
@@ -1163,7 +1163,7 @@ namespace DNDS::Cauchy
                     f->FinishSweep(iteration);
                     observe |= f->measure;
                 }
-            if (batch && batch->_sweepSums && (seedSlots || batch->_measureSweeps[iteration]))
+            if (batch && batch->_sweepSums && ((explicitSlots && !asynchronous) || batch->_measureSweeps[iteration]))
             {
                 std::vector<PackedSums::Contribution> parts;
                 for (size_t i = 0; i < frames.size(); ++i)
@@ -1459,6 +1459,11 @@ namespace DNDS::Cauchy
     void SpatialBatch::EvaluateResiduals(const std::vector<SpatialResidual> &inputs)
     {
         DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete residual batch");
+        EvaluateLevel(inputs, _domains, 0);
+    }
+    void SpatialBatch::EvaluateLevel(const std::vector<SpatialResidual> &inputs, const std::vector<index> &slots, index level)
+    {
+        DNDS_check_throw_info(inputs.size() == slots.size(), "missing level slots");
         std::vector<std::optional<QueuedEvaluationDependency>> dependencies;
         std::vector<Request> requests;
         requests.reserve(inputs.size());
@@ -1468,7 +1473,7 @@ namespace DNDS::Cauchy
             auto &dependency = dependencies.emplace_back(r.context.AcquireEvaluationDependency());
             requests.push_back({r.input, std::ref(r.residual), std::ref(r.auxiliary), dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency) : OptionalRef<const QueuedEvaluationDependency>{}, r.sourceDerivative, {}, std::ref(r.publication)});
         }
-        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, this, true);
+        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, level ? 0 : _sweeps, level ? 0 : _orders, false, this, true, &slots);
     }
 
     void FiniteVolume::EvaluateImpl(EquationDofs &state,

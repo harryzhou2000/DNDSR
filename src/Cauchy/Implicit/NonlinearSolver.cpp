@@ -306,10 +306,12 @@ namespace DNDS::Cauchy
         }
 
         std::shared_ptr<LocalCorrection> BindCorrection(EquationDofs &state, NonlinearIterationReport &report,
-                                                        const std::shared_ptr<NonlinearProfile> &profile, real time, real mass, real rhsScale)
+                                                        const std::shared_ptr<NonlinearProfile> &profile, real time, real mass, real rhsScale,
+                                                        std::vector<index> components = {}, std::optional<real> damping = {})
         {
-
-            auto pressure = pressureGauge ? Partial(4, 2) : nullptr;
+            auto pressure = pressureGauge && (components.empty() || std::find(components.begin(), components.end(), 3) != components.end())
+                                ? Partial(4, 2)
+                                : nullptr;
             auto read = std::make_shared<std::function<std::vector<real>()>>();
             return std::make_shared<LocalCorrection>(LocalCorrection{
                 operators, {mass, rhsScale, time, report.pseudoCFL}, positivity && settings.positivity.rhsFPPMode != "none", positivity, [this, &state, &report, profile]
@@ -323,10 +325,10 @@ namespace DNDS::Cauchy
                     report.rhsLimited += statistics.limited;
                     report.minimumRHSAlpha = std::min(report.minimumRHSAlpha, statistics.minimum);
                 },
-                [this, &state, time, profile, pressure, read](const EquationDofs &increment)
+                [this, &state, time, profile, pressure, read, components = std::move(components), damping](const EquationDofs &increment)
                 {
                     const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
-                    const auto result = BuildCandidate(state, increment, settings.relaxation, {}, time, false);
+                    const auto result = BuildCandidate(state, increment, damping.value_or(settings.relaxation), components, time, false);
                     DNDS_check_throw_info(result.frozen, "equation scalar repair would change a frozen component");
                     if (pressure)
                     {
@@ -960,18 +962,49 @@ namespace DNDS::Cauchy
         return report;
     }
 
-    DomainLinearRows NonlinearSolver::PrepareRankCorrection(
+    DomainLinearRows NonlinearSolver::HeldRows(EquationDofs &state, real rhsScale)
+    {
+        return {_data->discrete, state, _data->defect, _data->auxiliary, _data->settings, rhsScale, {}, {}, _data->workers, _data->stream};
+    }
+    DomainLinearRows NonlinearSolver::ProlongationRows(EquationDofs &state, real damping, const std::vector<index> &components,
+                                                       real time, NonlinearIterationReport &work)
+    {
+        auto rows = HeldRows(state, 1);
+        rows.correction = _data->BindCorrection(state, work, {}, time, 0, 1, components, damping);
+        return rows;
+    }
+    SpatialResidual NonlinearSolver::LevelRows(SpatialLease &lease, EquationDofs &state, real time, bool smoother,
+                                               OptionalRef<R::Array<real>> derivative)
+    {
+        return SpatialRows(lease, state, time, smoother ? _data->CorrectionDerivative() : derivative);
+    }
+    void NonlinearSolver::FinishLevel(SpatialLease &lease, EquationDofs &state, real time, OptionalRef<EquationDofs> value,
+                                      OptionalRef<EquationDofs> rate, real mass, real scale)
+    {
+        auto &data = *_data;
+        DNDS_check_throw_info(lease.session, "level operator was not submitted");
+        lease.publication.Observe();
+        data.PublishAuxiliary(state, time);
+        if (value)
+        {
+            auto engine = data.stream.LockEngine();
+            data.operators.SubmitEquation(engine, data.stream, state, data.spatial, *value, rate, mass, scale);
+            engine.Synchronize();
+        }
+        lease.session.reset();
+    }
+    DomainLinearRows NonlinearSolver::PrepareGroupCorrection(
         EquationDofs &state, const EquationDofs &source, real mass, real rhsScale, real time, int stage,
-        NonlinearSolveControl control, const EquationDofs &rate, OptionalRef<const R::Array<real>> derivative,
+        NonlinearSolveControl control, OptionalRef<const EquationDofs> rate, OptionalRef<const R::Array<real>> derivative,
         NonlinearIterationReport &total, bool correcting)
     {
-        DNDS_check_throw_info(_data && _data->groupedControls && control.updateComponents.empty(),
-                              "rank correction requires a simulation-owned full system");
+        DNDS_check_throw_info(_data && _data->groupedControls && (_data->linear || control.updateComponents.empty()),
+                              "coupled matrices require a full system");
         if (!correcting)
-            return {_data->discrete, state, _data->defect, _data->auxiliary, _data->settings, rhsScale, {}, {}, _data->workers, _data->stream};
+            return HeldRows(state, rhsScale);
         auto work = std::make_shared<NonlinearIterationReport>();
         auto rows = PrepareCorrectionRows(state, source, mass, rhsScale, time, stage, std::move(control),
-                                          std::cref(rate), derivative, *work, true);
+                                          rate, derivative, *work, true);
         rows.apply = [apply = std::move(rows.apply), work, &total](const auto &increment, const auto &linear)
         {
             apply(increment, linear);
@@ -1034,6 +1067,11 @@ namespace DNDS::Cauchy
         {
             if (!cachedRate)
             {
+                if (grouped)
+                {
+                    DNDS_check_throw_info(data.AuxiliaryCurrent(state, time), "smoother lacks a current spatial evaluation");
+                    return;
+                }
                 SpatialPublication publication;
                 data.EvaluateSpatial(state, time, engine, data.CorrectionDerivative(), publication);
                 publication.Observe();
@@ -1171,7 +1209,7 @@ namespace DNDS::Cauchy
         if (grouped)
         {
             data.BindIndependent(rows);
-            rows.correction = data.BindCorrection(state, report, profile, time, mass, rhsScale);
+            rows.correction = data.BindCorrection(state, report, profile, time, mass, rhsScale, selection.Indices());
             rows.correction->auxiliary = std::move(auxiliary);
         }
         return rows;

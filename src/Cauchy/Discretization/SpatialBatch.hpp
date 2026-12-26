@@ -126,7 +126,7 @@ namespace DNDS::Cauchy
         static void Run(const Runtime::CommunicationContext &control, Runtime::EagerEngine &engine,
                         const Runtime::ExecutionStream &compute, const Runtime::ExecutionStream &communication,
                         const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly,
-                        SpatialBatch *batch = nullptr, bool asynchronous = false, const std::vector<index> *seedSlots = nullptr);
+                        SpatialBatch *batch = nullptr, bool asynchronous = false, const std::vector<index> *explicitSlots = nullptr);
 
     public:
         /// Sampling refreshes the means and finalized coefficients without
@@ -167,6 +167,9 @@ namespace DNDS::Cauchy
         /// Synchronous SSPRK publication across all participating domains.
         void EvaluateExplicit(const std::vector<ExplicitResidual> &);
         void EvaluateResiduals(const std::vector<SpatialResidual> &);
+        /// A polynomial level may have no rows on this rank. Explicit
+        /// simulation slots keep sparse sweep observations in the right order.
+        void EvaluateLevel(const std::vector<SpatialResidual> &, const std::vector<index> &slots, index level);
         /// Optional slots for startup, explicit DIRK and capped stage checks.
         void CombineRateChecks(const std::vector<LocalNormSlots> &);
         void CombineResiduals(const std::vector<LocalNormSlots> &);

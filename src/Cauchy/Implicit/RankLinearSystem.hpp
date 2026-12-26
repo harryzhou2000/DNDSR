@@ -8,6 +8,7 @@ namespace DNDS::Cauchy
 {
     struct RankLinearGeometry;
     struct CorrectionInput;
+    class PolynomialVisit;
     class LocalNorm;
     class NonlinearOperators;
 
@@ -55,6 +56,13 @@ namespace DNDS::Cauchy
         Runtime::ExecutionStream stream{};
         std::shared_ptr<LocalCorrection> correction = {};
         std::optional<IndependentRows> independent = {};
+        std::shared_ptr<PolynomialVisit> cycle = {};
+        /// Preserve the simulation slot while this domain has no pending
+        /// work at the current level. No solver, ticket or callback is copied.
+        DomainLinearRows Held() const
+        {
+            return {fv, state, defect, auxiliary, settings, residualScale, {}, {}, workers, stream};
+        }
     };
 
     /// Static row permutation, interface incidence and persistent increment halo.

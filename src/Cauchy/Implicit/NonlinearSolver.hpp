@@ -241,13 +241,23 @@ namespace DNDS::Cauchy
                                              int stage = 0, NonlinearSolveControl control = {},
                                              OptionalRef<const EquationDofs> cachedRate = {},
                                              OptionalRef<const Runtime::Array<real>> sourceDerivative = {});
-        /// Borrow one method-owned stage through a rank-wide correction. Held
-        /// rows still supply interface means but receive a zero increment.
-        DomainLinearRows PrepareRankCorrection(EquationDofs &state, const EquationDofs &source,
-                                               real mass, real rhsScale, real time, int stage,
-                                               NonlinearSolveControl control, const EquationDofs &rate,
-                                               OptionalRef<const Runtime::Array<real>> sourceDerivative,
-                                               NonlinearIterationReport &total, bool correcting);
+        /// The group controller supplies a method rate or has already
+        /// evaluated this smoother's raw spatial residual on the current state.
+        /// Held rows still provide physical means for interface donors.
+        DomainLinearRows PrepareGroupCorrection(EquationDofs &state, const EquationDofs &source,
+                                                real mass, real rhsScale, real time, int stage,
+                                                NonlinearSolveControl control, OptionalRef<const EquationDofs> rate,
+                                                OptionalRef<const Runtime::Array<real>> sourceDerivative,
+                                                NonlinearIterationReport &total, bool correcting);
+        DomainLinearRows HeldRows(EquationDofs &, real rhsScale);
+        DomainLinearRows ProlongationRows(EquationDofs &, real damping, const std::vector<index> &components,
+                                          real time, NonlinearIterationReport &);
+        /// Raw level operators share the ordinary spatial batch. Preserve the
+        /// unscaled residual for a smoother that has no cached physical rate.
+        SpatialResidual LevelRows(SpatialLease &, EquationDofs &, real time, bool smoother,
+                                  OptionalRef<Runtime::Array<real>> derivative);
+        void FinishLevel(SpatialLease &, EquationDofs &, real time, OptionalRef<EquationDofs> value,
+                         OptionalRef<EquationDofs> rate, real mass, real rhsScale);
         /// Evaluate dU/dt with aux preparation before reconstruction/RHS and
         /// retain that publication for a subsequent cached CorrectOnce.
         /// Pointwise volume normalization writes owned values only. State/rate

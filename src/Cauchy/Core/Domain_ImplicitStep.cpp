@@ -129,7 +129,7 @@ namespace DNDS::Cauchy
                 reconstruction,
                 [solver](const ImplicitSettings &updated)
                 { solver->UpdateImplicitSettings(updated); },
-                solver};
+                solver, multigrid};
         };
         MPI::LocalStage(mpi, [&]
                         {
@@ -434,9 +434,13 @@ namespace DNDS::Cauchy
                  const auto rate = _state.timeStepper->CachedRate(*_state.stageGroup);
                  DNDS_check_throw_info(rate, "DITR rank correction requires its method rate");
                  auto &solver = coupledStage == 0 ? *_coupledMiddle->solver : *_execution.implicit;
-                 return solver.PrepareRankCorrection(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time,
-                                                     coupledStage, control(iteration), *rate, _execution.StageDerivative(coupledStage),
-                                                     iteration, correcting);
+                 auto *hierarchy = coupledStage == 0 ? _coupledMiddle->multigrid.get() : _execution.multigrid.get();
+                 if (hierarchy)
+                     return hierarchy->PrepareVisit(equation.resOther, c.inverseDt, c.rhsScale, c.time, coupledStage,
+                                                    *rate, _execution.StageDerivative(coupledStage), iteration, correcting);
+                 return solver.PrepareGroupCorrection(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time,
+                                                      coupledStage, control(iteration), std::cref(*rate), _execution.StageDerivative(coupledStage),
+                                                      iteration, correcting);
              },
              finish,
              {},

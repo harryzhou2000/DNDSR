@@ -386,12 +386,11 @@ the already validated time method/configuration.
 
 The registry is a setup-time extension point. A focused test registers another
 compatible one-stage policy without modifying `NonlinearSolver` or `Domain` and
-rejects the same policy under a two-stage DITR requirement. p-FAS smoothers do
-not resolve or nest the finest policy: they continue to call bounded
-`CorrectOnce` operations inside a cycle. The finest p-FAS `ApplyCycle` is a
-correction provider invoked by the same prepared update policy as a
-non-multigrid correction. Standalone pMG uses a one-domain solve group for its
-operator/Python facade.
+rejects the same policy under a two-stage DITR requirement. The finest policy
+requests a correction. A p-FAS cycle supplies bounded smoother requests without
+recursively entering that policy. In a multidomain simulation the controller
+groups the ready smoothers at each level. The standalone operator and Python
+facade use `ApplyCycle` with `CorrectOnce` in a one-domain solve group.
 
 Production one-domain and multi-domain stepping share `Simulation::Advance`.
 `StateTimeStepper::BeginStep` initializes the selected method; `PrepareGroup`
@@ -487,10 +486,12 @@ orders four operations around the common linear solve.
    The same protocol handles both stage slots and ordinary implicit updates.
 
 The independent `perDomain` providers have separate solver workspaces,
-matrices, stopping criteria and reports. For multiple domains without
-polynomial multigrid, [the independent controller](CauchyIteration.md#independent-implicit-matrices)
+matrices, stopping criteria and reports. For multiple domains,
+[the independent controller](CauchyIteration.md#independent-implicit-matrices)
 also uses the common forecast, trial and publication protocol. It batches
-ready actions from the separate systems. Only `rankLocal` inserts the
+ready actions from the separate systems, including smoothers on
+[mixed polynomial hierarchies](CauchyIteration.md#mixed-polynomial-hierarchies).
+Only `rankLocal` inserts the
 interface blocks into a combined matrix.
 
 The block width includes the turbulence variables and independent species.

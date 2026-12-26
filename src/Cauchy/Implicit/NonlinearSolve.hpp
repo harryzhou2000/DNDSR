@@ -138,6 +138,7 @@ namespace DNDS::Cauchy
         bool _measureHistory = false;
         bool HasLocalHistory() const;
         void CombineHistory();
+        void ApplyLinear(std::optional<int> coupledStage);
         friend void SolveNonlinearGroup(NonlinearSolveGroup &group);
     };
 
