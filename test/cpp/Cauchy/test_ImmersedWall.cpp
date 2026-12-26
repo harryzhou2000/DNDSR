@@ -298,6 +298,38 @@ TEST_CASE("Shifted wall traces use physical normals and preserve pressure with h
     CHECK(energy[2] == 0);
 }
 
+TEST_CASE("Shifted wall mean states are P0 at both sites even for oblique slip")
+{
+    using S = C::ShiftedWall;
+    std::array<double, S::Width> site{};
+    site[S::Gamma] = 1.4;
+    site[S::Normal] = .6;
+    site[S::Normal + 1] = .8;
+    site[S::RT] = 2;
+    const S::State inside{1, .5, 0, 0, 2.625};
+    site[S::Law] = S::Isothermal;
+    auto outside = inside;
+    REQUIRE(S::ApplyMean(site, outside, true));
+    CHECK(outside[0] == doctest::Approx(.5));
+    CHECK(outside[1] / outside[0] == doctest::Approx(-.5));
+    CHECK(S::Pressure(outside, 1.4) == doctest::Approx(1));
+    auto shifted = inside;
+    REQUIRE(S::Apply(site, S::State{1, .25, 0, 0, 2.53125}, shifted, true));
+    CHECK(shifted[1] == doctest::Approx(0));
+    site[S::Law] = S::Slip;
+    outside = inside;
+    REQUIRE(S::ApplyMean(site, outside, true));
+    CHECK(outside[1] == doctest::Approx(.14));
+    CHECK(outside[2] == doctest::Approx(-.48));
+    CHECK(outside[4] == doctest::Approx(inside[4]));
+    site[S::Law] = S::NoSlip;
+    outside = inside;
+    REQUIRE(S::ApplyMean(site, outside, false));
+    CHECK(outside[0] == 1);
+    CHECK(outside[1] == 0);
+    CHECK(outside[4] == doctest::Approx(2.5));
+}
+
 TEST_CASE("Stationary reconstructed curvature recovers rotated quadratic gradients and reports rank loss")
 {
     using DNDS::Geom::tGPoint;
@@ -719,6 +751,53 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
         if (mpi.size >= 4)
             CHECK(driven.remoteStations > 0);
     }
+}
+
+TEST_CASE("Immersed mixed columns pull current P1 gradients and discard them on a mean-only refresh")
+{
+    auto s = Settings();
+    s.immersedWall.motion = {};
+    s.execution.overlap = false;
+    s.equation = C::EquationSettings{};
+    s.equation.transport = "NewtonianFourier";
+    s.equation.viscosity = .001;
+    s.initialState = nullptr;
+    s.initialPrimitive = {1, .02, 0, 0, 1};
+    for (auto zone : {"3", "4"})
+    {
+        s.boundaries[zone] = C::BoundarySettings{};
+        s.boundaries[zone].kind = "farfield";
+        s.boundaries[zone].primitive = s.initialPrimitive;
+    }
+    s.boundaries["2"].thermal = "isothermal";
+    s.boundaries["2"].temperature = .98;
+    auto &model = s.numerics.wallModel;
+    model.lambda = 0;
+    model.referenceLength = 40;
+    model.search.enabled = true;
+    model.search.minHeight = .12 / model.referenceLength;
+    model.search.maxHeight = .55 / model.referenceLength;
+    model.search.maxCenterOffset = .2 / model.referenceLength;
+    model.search.stations = 5;
+    model.search.zones = {2};
+    CHECK_FALSE(model.eta.has_value());
+    s.implicit.rejectUnconvergedStages = false;
+    C::Simulation simulation(Config(s), mpi.comm);
+    auto &domain = simulation.GetDomain(0);
+    REQUIRE(simulation.Advance(.0001).accepted);
+    const auto loads = simulation.MeasureImmersedLoads();
+    CHECK(loads.mixedSites > 0);
+    CHECK(loads.equilibriumSites + loads.molecularSites + loads.mixedSites + loads.resolvedSites == loads.sites);
+    CHECK(std::isfinite(loads.heatIntoWall));
+    if (mpi.rank == 0)
+    {
+        auto write = domain.Dofs().CoupledField().Owned().Write();
+    }
+    const auto stale = simulation.MeasureImmersedLoads();
+    CHECK(stale.stateFallbacks == stale.sites);
+    CHECK(stale.mixedSites == 0);
+    model.lambda = .5;
+    CHECK_THROWS(Config(s));
 }
 
 TEST_CASE("immersed BDF1 coflow crosses centers both ways and resumes full-tree history")

@@ -47,6 +47,7 @@ namespace DNDS::Cauchy
         ImmersedFluxProjection projection;
         Runtime::RowTransferPlan route;
         index samples = 0, remote = 0;
+        WallModel::MixedControls controls{1, 1e-5, 0, 0};
         static ImmersedColumnPlan Prepare(const FiniteVolume &volume);
         ImmersedColumnPlan Placed(Runtime::ExecutionContext context) const;
     };
@@ -54,13 +55,13 @@ namespace DNDS::Cauchy
     class ImmersedColumnWorkspace
     {
         std::shared_ptr<const ImmersedColumnPlan> _plan;
-        Runtime::Array<real> _means, _traces;
-        std::optional<Runtime::TransferBinding> _binding, _fluxBinding;
+        Runtime::Array<real> _means, _gradients, _traces;
+        std::optional<Runtime::TransferBinding> _binding, _gradientBinding, _fluxBinding;
         PerfectGas _gas;
-        void MatchReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
+        void MatchReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &, bool mixed);
         void ProjectReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
         const Runtime::Array<real> &Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                                             const Runtime::TransferBinding &);
+                                             const Runtime::TransferBinding &, bool mixed);
 
     public:
         /// Packed physical traction, heating, selection kind and height per site.
@@ -71,10 +72,11 @@ namespace DNDS::Cauchy
         }
         ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan>, const PerfectGas &,
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
-                                Runtime::TransferOptions options = {});
+                                Runtime::TransferOptions options = {}, const Runtime::Array<real> *gradient = nullptr);
         const Runtime::Array<real> &Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
         /// Refresh the same station buffers from accepted means only when
-        /// no corresponding spatial evaluation is available.
+        /// no corresponding spatial evaluation is available. This fallback
+        /// has no current gradients, so it uses equilibrium stations only.
         void Refresh(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const Runtime::Array<real> &,
                      Runtime::TransferOptions);
         const Runtime::Array<real> &Traces() const { return _traces; }

@@ -1,28 +1,67 @@
 #pragma once
 
 #include "ImmersedColumns.hpp"
+#include "Cauchy/Boundary/WallModelEvaluation.hpp"
 
 namespace DNDS::Cauchy
 {
-    /// Equilibrium, molecular or resolved (0) is selected from current means
-    /// independently of the Cartesian subface distance.
-    template <int SharedThreads = 0, class Stations, class Means, class Output>
+    /// The physical owner evaluates a station once, before projection.
+    /// The fixed Fu path has neither a gradient pull nor forced-column scratch.
+    template <bool Mixed, int SharedThreads = 0, class Stations, class Means, class Gradients, class Output>
     DNDS_DEVICE_CALLABLE void SelectImmersedStation(const PerfectGas &gas, ImmersedColumn column,
-                                                    Stations stations, Means means, Output output)
+                                                    Stations stations, Means means, Output output,
+                                                    WallModel::MixedControls controls, Gradients gradients)
     {
         const auto model = WallModel::ColumnGas(gas);
-        const auto best = WallModel::EvaluateEquilibriumSegment<SharedThreads>(int(column.end - column.first), model, column.wall, [&](int j)
-                                                                               { return stations(column.first + j, 0); }, [&](index slot)
-                                                                               { return WallModel::ReadState(means, slot); }, [&](const auto &state)
-                                                                               { return WallModel::CellPressure(gas, state); });
-        auto flux = best.equilibrium;
-        int choice = flux.height > 0 ? 1 : 0;
+        WallModel::StationFlux flux;
+        int choice = 0;
+        if constexpr (!Mixed)
+        {
+            flux = WallModel::EvaluateEquilibriumSegment<SharedThreads>(int(column.end - column.first), model, column.wall, [&](int j)
+                                                                        { return stations(column.first + j, 0); }, [&](index slot)
+                                                                        { return WallModel::ReadState(means, slot); }, [&](const auto &state)
+                                                                        { return WallModel::CellPressure(gas, state); })
+                       .equilibrium;
+            choice = flux.height > 0 ? 1 : 0;
+        }
         if (!choice && column.molecular >= 0 && column.height > 0)
         {
             const auto state = WallModel::ReadState(means, column.molecular);
             flux = WallModel::MatchStation<false, SharedThreads>(model, column.wall, state, WallModel::CellPressure(gas, state),
                                                                  column.height, {WallModel::Damping::Molecular});
             choice = flux.height > 0 ? 2 : 0;
+            if constexpr (Mixed)
+            {
+                if (choice)
+                {
+                    // The common short-column closure expects five 3-vectors.
+                    // A two-dimensional solver packs only x,y in each row.
+                    const auto gradient = [&](index slot, int k)
+                    {
+                        if (gradients.Width() == 15)
+                            return real(gradients(slot, k));
+                        return k % 3 == 2 ? real(0) : real(gradients(slot, 2 * (k / 3) + k % 3));
+                    };
+                    const auto selected = WallModel::ReduceMixed<SharedThreads>(
+                        controls, gas, column.wall, column.first, column.end, stations, means, gradient);
+                    WallModel::ShortColumn first;
+                    if (!(selected.closest.height > 0))
+                        first = WallModel::EvaluateShort<SharedThreads>(
+                            model, controls, column.wall, state, WallModel::CellPressure(gas, state), column.height,
+                            gas.gamma, [&](int k)
+                            { return gradient(column.molecular, k); });
+                    WallModel::ColumnWeights weights;
+                    flux = WallModel::BlendWall(selected, flux, first, {}, controls, &weights);
+                    if (weights.equilibrium > 0)
+                        flux.height = selected.band.equilibrium.height;
+                    else if (weights.forced > 0)
+                        flux.height = selected.closest.height > 0 ? selected.closest.height : first.height;
+                    if (weights.equilibrium == 1)
+                        choice = 1;
+                    else if (weights.equilibrium > 0 || weights.forced > 0)
+                        choice = 3;
+                }
+            }
         }
         for (int d = 0; d < 3; ++d)
             output(column.site, d) = choice ? flux.direction[d] * flux.shear : 0;

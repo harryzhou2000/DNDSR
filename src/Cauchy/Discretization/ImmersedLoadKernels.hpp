@@ -82,6 +82,7 @@ namespace DNDS::Cauchy::WallLoad
             loads.resolvedSites += v.resolvedSites;
             loads.equilibriumSites += v.equilibriumSites;
             loads.molecularSites += v.molecularSites;
+            loads.mixedSites += v.mixedSites;
         }
     };
     /// One physical site contributes once. Donor coefficients include the
@@ -127,8 +128,10 @@ namespace DNDS::Cauchy::WallLoad
             ++loads.resolvedSites;
         else if (selected == 1)
             ++loads.equilibriumSites;
-        else
+        else if (selected == 2)
             ++loads.molecularSites;
+        else
+            ++loads.mixedSites;
         FlowState state{};
         FlowGradient g{};
         for (int c = 0; c < (params.acm ? 4 : 5); ++c)

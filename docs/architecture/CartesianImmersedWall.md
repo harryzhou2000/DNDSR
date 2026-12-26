@@ -220,7 +220,13 @@ preserves the one-sided pressure at $F$. At adiabatic walls the temperature
 gradient loses its component along the physical normal. All fluxes use
 Cartesian subface measure. The physical quadrature rule serves loads.
 
-### Equilibrium wall columns
+The mean pair for Riemann wave speeds and low-order backup fluxes uses
+the constant reconstruction at **both** points. In particular a stationary
+isothermal no-slip wall gives $u_R=-u_0$ and $p_R/\rho_R=RT_w$ for that
+pair. Slip reflects the mean velocity about the physical normal at $B$.
+Only the reconstructed pair uses nonconstant $P(B)$.
+
+### Equilibrium and mixed wall columns
 
 For stationary isothermal perfect gas, enable
 `numerics.wallModel.search.enabled` and set `wallModel.eta` and
@@ -244,6 +250,27 @@ Each residual uses current cell means, including remote rows transferred
 through the prepared route. Equilibrium selection prefers the lowest
 eligible height in the wall-unit band. The first visible fluid station
 can provide the molecular fallback outside the requested matching band.
+
+To enable instantaneous adaptive $\eta$, keep `wallModel.lambda` at zero
+and omit `wallModel.eta`. A numeric value in $(0,1]$ fixes the requested
+forced weight. Both choices require direct P1 or active LVR. Each
+residual also gathers conservative gradients through the prepared
+donor route. Direct P1 follows the viscous gradient selection. LVR
+uses the limited P1 target. Both use the same short-column
+and adjacent-station tests as fitted walls. A fixed zero $\eta$ keeps
+the single-station equilibrium selection and skips the gradient pull.
+
+For a credible adjacent pair, adaptive $\eta$ rises smoothly from zero
+to one as the larger of directional turning and estimated departure
+rises from 0.10 to 0.45. Without a pair it is one. The forced contribution
+has weight $\eta C$ where $C$ accounts for short-column height and the
+agreement of two forcing profiles. The first visible molecular station
+supplies any remaining weight after equilibrium and forced contributions.
+The forcing uses spatial pressure, acceleration and enthalpy gradients.
+It omits temporal storage, so unsteady compression can still bias heating.
+A diagnostic requested without a current spatial publication uses a
+mean-only equilibrium refresh and reports state fallbacks. It never
+uses gradients from an earlier solver state.
 
 ### Projecting wall loads to Cartesian quadrature
 
@@ -301,11 +328,13 @@ It is independent of the normal stress reported at the physical wall.
   cosine. Curved surfaces need not satisfy both area constraints.
 - A failed equilibrium match tries a molecular station. If both fail,
   retain the resolved contribution on that fraction of the row. Physical
-  diagnostics count equilibrium, molecular and resolved sites separately.
+  diagnostics count pure equilibrium, pure molecular and resolved sites
+  separately. MixedSites counts a nonzero forced contribution or a blend
+  of equilibrium and molecular contributions.
   Unselected wall zones keep the ordinary resolved path.
 - After matching, pull one six-scalar result per required remote site
   and requesting rank. This includes remote observation dependencies.
-  Skip the second transfer when the entire plan is local. The same
+  Skip this result transfer when the entire plan is local. The same
   owner and ghost slots serve accepted-state refresh and observation.
   No overlap search, communication per overlap edge or stress-tensor
   exchange occurs in the face kernels. Rebuilding the stationary

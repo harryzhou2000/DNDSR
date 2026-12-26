@@ -18,12 +18,13 @@ namespace DNDS::Cauchy
     ImmersedColumnPlan ImmersedColumnPlan::Placed(R::ExecutionContext context) const
     {
         return {columns.To(context.device, context), stations.To(context.device, context),
-                projection.Placed(context), route, samples, remote};
+                projection.Placed(context), route, samples, remote, controls};
     }
 
     ImmersedColumnWorkspace::ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan> plan,
                                                      const PerfectGas &gas, const R::Array<real> &state,
-                                                     const R::Array<real> &traces, R::TransferOptions options)
+                                                     const R::Array<real> &traces, R::TransferOptions options,
+                                                     const R::Array<real> *gradient)
         : _plan(std::move(plan)), _traces(traces.Clone()), _gas(gas),
           values(R::RowLayout::Dense(_plan->samples, 6), state.GetDevice()),
           ghostValues(R::RowLayout::Dense(_plan->projection.ghosts, 6), state.GetDevice())
@@ -36,6 +37,17 @@ namespace DNDS::Cauchy
         ghostValues.SetName("Cauchy/WallModel/IBM/ghostFluxSamples", DNDS_ALLOCATION_SITE());
         const auto transport = state.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked;
         _binding.emplace(transfer.Bind(state, _means, transport, options));
+        if (_plan->controls.NeedsShortColumn())
+        {
+            DNDS_check_throw_info(gradient && (gradient->Layout().Width() == 10 || gradient->Layout().Width() == 15),
+                                  "mixed immersed columns require five conservative P1 gradients");
+            R::PayloadPlan gradients(_plan->route, gradient->Layout(), R::ElementSchema::Arithmetic<real>());
+            _gradients = R::Array<real>(gradients.DestinationLayout(), state.GetDevice());
+            _gradients.SetName("Cauchy/WallModel/IBM/donorGradients", DNDS_ALLOCATION_SITE());
+            auto gradientOptions = options;
+            gradientOptions.channel += "-gradients";
+            _gradientBinding.emplace(gradients.Bind(*gradient, _gradients, transport, std::move(gradientOptions)));
+        }
         if (_plan->projection.route)
         {
             options.channel += "-wall-results";
@@ -46,7 +58,7 @@ namespace DNDS::Cauchy
 
     const R::Array<real> &ImmersedColumnWorkspace::Submit(R::EagerEngine &engine, const R::ExecutionStream &stream)
     {
-        return Evaluate(engine, stream, *_binding);
+        return Evaluate(engine, stream, *_binding, bool(_gradientBinding));
     }
 
     void ImmersedColumnWorkspace::Refresh(R::EagerEngine &engine, const R::ExecutionStream &stream,
@@ -55,11 +67,11 @@ namespace DNDS::Cauchy
         R::PayloadPlan transfer(_plan->route, accepted.Layout(), R::ElementSchema::Arithmetic<real>());
         const auto transport = accepted.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked;
         const auto binding = transfer.Bind(accepted, _means, transport, std::move(options));
-        Evaluate(engine, stream, binding);
+        Evaluate(engine, stream, binding, false);
     }
 
     const R::Array<real> &ImmersedColumnWorkspace::Evaluate(R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                                            const R::TransferBinding &binding)
+                                                            const R::TransferBinding &binding, bool mixed)
     {
         const auto pull = [&](const R::TransferBinding &route)
         {
@@ -67,28 +79,36 @@ namespace DNDS::Cauchy
             transfer.EnqueueWait(stream);
         };
         pull(binding);
-        MatchReady(engine, stream);
+        if (mixed)
+            pull(*_gradientBinding);
+        MatchReady(engine, stream, mixed);
         if (_fluxBinding)
             pull(*_fluxBinding);
         ProjectReady(engine, stream);
         return _traces;
     }
 
-    void ImmersedColumnWorkspace::MatchReady(R::EagerEngine &engine, const R::ExecutionStream &stream)
+    void ImmersedColumnWorkspace::MatchReady(R::EagerEngine &engine, const R::ExecutionStream &stream, bool mixed)
     {
-        R::SubmitArrays(engine, stream, [gas = _gas](R::ExecutionContext context, auto columns, auto points, auto means, auto matches)
+        auto controls = _plan->controls;
+        if (!mixed)
+            controls.etaOverride = 0;
+        R::SubmitArrays(engine, stream, [gas = _gas, controls](R::ExecutionContext context, auto columns, auto points, auto means, auto gradients, auto matches)
                         {
 #ifdef DNDS_USE_CUDA
                 if (context.device.space==R::MemorySpace::CUDA)
-                    return CUDA::EvaluateImmersedColumns(context,gas,columns,points,means,matches);
+                    return CUDA::EvaluateImmersedColumns(context,gas,columns,points,means,matches,controls,gradients);
 #endif
                 DNDS_check_throw_info(context.device==R::Device::Host(),"immersed column backend unavailable");
                 OMP::ForRows(0,matches.RowCount(),[&](index i){
                     for (int j=0;j<6;++j) matches(i,j)=0;
                 });
                 OMP::ForRows(0,columns.RowCount(),[&](index i){
-                    SelectImmersedStation(gas,columns(i,0),points,means,matches);
-                }); }, R::ReadAs<R::FixedRows<1, 1>>(_plan->columns), R::ReadAs<R::FixedRows<1, 1>>(_plan->stations), R::ReadAs<R::UniformTableRows>(_means), R::WriteAs<R::UniformTableRows>(values));
+                    if (controls.NeedsShortColumn())
+                        SelectImmersedStation<true>(gas,columns(i,0),points,means,matches,controls,gradients);
+                    else
+                        SelectImmersedStation<false>(gas,columns(i,0),points,means,matches,controls,gradients);
+                }); }, R::ReadAs<R::FixedRows<1, 1>>(_plan->columns), R::ReadAs<R::FixedRows<1, 1>>(_plan->stations), R::ReadAs<R::UniformTableRows>(_means), R::ReadAs<R::UniformTableRows>(mixed ? _gradients : _means), R::WriteAs<R::UniformTableRows>(values));
     }
 
     void ImmersedColumnWorkspace::ProjectReady(R::EagerEngine &engine, const R::ExecutionStream &stream)

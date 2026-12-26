@@ -261,9 +261,15 @@ namespace DNDS::Cauchy::WallModel
         VectorFlux forcedMolecular{};
     };
 
+    /// Optional diagnostics for a stationary column with lambda fixed to zero.
+    struct ColumnWeights
+    {
+        double equilibrium = 0, forced = 0;
+    };
+
     DNDS_WM_MIXED_CALLABLE inline StationFlux BlendWall(const MixedSegment &selected, StationFlux molecular,
                                                         const ShortColumn &first, const MixedWallState &state,
-                                                        MixedControls controls = {})
+                                                        MixedControls controls = {}, ColumnWeights *weights = nullptr)
     {
         if (!(molecular.height > 0))
             return {};
@@ -282,6 +288,8 @@ namespace DNDS::Cauchy::WallModel
         const double wt = (1 - laminar) * eta * n.confidence;
         const double wm = laminar * eta * state.forcedMolecularConfidence;
         const double wl = 1 - we - wt - wm;
+        if (weights)
+            *weights = {we, wt};
         const auto low = AsVector(molecular), near = AsVector(selected.nearest.equilibrium), band = AsVector(selected.band.equilibrium);
         const double wb = hasEquilibrium ? 1 - Smooth(selected.band.equilibrium.height / selected.nearest.equilibrium.height, 1.5, 4.) : 0.;
         VectorFlux flux;

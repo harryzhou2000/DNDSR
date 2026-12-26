@@ -161,9 +161,21 @@ namespace DNDS::Cauchy
         if (state.Device() == R::Device::Host() && !meanOnly && _data->wallTables)
             result->PrepareHostWallColumns();
         if (!meanOnly && _data->immersedColumns)
+        {
+            const bool mixed = _data->immersedColumns->controls.NeedsShortColumn();
+            // Match fitted columns. Direct P1 follows its viscous gradient
+            // selection, while LVR supplies the limited target before VR
+            // extracts modal derivatives into the same workspace.
+            const auto &gradient = result->nativeDirectGradient && !result->directViscousGradients.empty()
+                                       ? result->directViscousGradients
+                                       : result->directGradients;
+            DNDS_check_throw_info(!mixed || (result->prepareP1 && gradient.size() == 1),
+                                  "mixed immersed columns require direct P1 or the LVR target gradient");
             result->immersedColumns = std::make_shared<ImmersedColumnWorkspace>(
                 _data->immersedColumns, _data->equation.Gas(), state.PhysicalField(0).Owned(),
-                *_data->shiftedWallSites, _data->HaloTransferOptions("immersed-stations"));
+                *_data->shiftedWallSites, _data->HaloTransferOptions("immersed-stations"),
+                mixed ? &gradient.front().Owned() : nullptr);
+        }
         result->observeSpatialResidual = options.observeSpatialResidual;
         if (!meanOnly && _data->reconstruction && n.reconstructionTolerance > 0)
             result->PrepareReconstructionNorm();

@@ -163,7 +163,7 @@ namespace DNDS::Cauchy
                     const bool prescribedZero = !equation.Viscous() || bc.kind == "slipWall";
                     row.shearAvailable = prescribedZero || (!constant && !row.loads.stateFallbacks);
                     row.heatAvailable = !equation.IsACM() && (row.shearAvailable || bc.thermal != "isothermal" ||
-                                                             row.loads.equilibriumSites || row.loads.molecularSites);
+                                                             row.loads.equilibriumSites || row.loads.molecularSites || row.loads.mixedSites);
                     row.leakageAvailable = true;
                     row.powerAvailable = true; // stationary wall
                     rows->push_back(row);
@@ -180,7 +180,7 @@ namespace DNDS::Cauchy
         for (auto *v : {&loads.area, &loads.leakage, &loads.heatIntoWall, &loads.pressureGradientDefect})
             *v = MPI::AllreduceValue<MPI::Reduction::Sum>(*v, comm);
         for (auto *v : {&loads.sites, &loads.unresolvedCurvature, &loads.stateFallbacks, &loads.remoteDonors,
-                        &loads.equilibriumSites, &loads.molecularSites, &loads.resolvedSites, &loads.remoteStations})
+                        &loads.equilibriumSites, &loads.molecularSites, &loads.mixedSites, &loads.resolvedSites, &loads.remoteStations})
             *v = MPI::AllreduceValue<MPI::Reduction::Sum>(*v, comm);
         loads.maximumSpeed = MPI::AllreduceValue<MPI::Reduction::Max>(loads.maximumSpeed, comm);
         loads.maximumStationHeight = MPI::AllreduceValue<MPI::Reduction::Max>(loads.maximumStationHeight, comm);

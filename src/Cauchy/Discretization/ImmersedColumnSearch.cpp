@@ -447,7 +447,7 @@ namespace DNDS::Cauchy
                 columnRows.SetName("Cauchy/WallModel/IBM/columns", DNDS_ALLOCATION_SITE());
                 stationRows.SetName("Cauchy/WallModel/IBM/stations", DNDS_ALLOCATION_SITE()); });
             R::RowTransferPlan route(context, source.numbering->Cells().NumOwned(), index(requests.size()), requests);
-            return {std::move(columnRows), std::move(stationRows), PrepareFluxProjection(fv, sites), std::move(route), index(sites.size()), remote};
+            return {std::move(columnRows), std::move(stationRows), PrepareFluxProjection(fv, sites), std::move(route), index(sites.size()), remote, {model.referenceLength, model.heatFluxFloor, model.eta.value_or(-1), 0}};
         }
     }
 

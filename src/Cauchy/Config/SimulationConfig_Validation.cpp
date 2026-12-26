@@ -90,9 +90,9 @@ namespace DNDS::Cauchy
             const bool fu = wallModel.eta == 0 && wallModel.lambda == 0;
             const bool immersed = settings.immersedWall.Reconstructed();
             if (immersed)
-                DNDS_check_throw_info(fu && wallModel.search.enabled && wallModel.archive.empty() &&
+                DNDS_check_throw_info(wallModel.lambda == 0 && wallModel.search.enabled && wallModel.archive.empty() &&
                                           settings.mesh.kind == "cartesian",
-                                      "stationary Cartesian wall modeling requires native normal search and equilibrium eta=lambda=0");
+                                      "stationary Cartesian wall modeling requires native normal search and lambda=0");
             const bool supportedReconstruction = numerics.reconstruction == "gradient" ||
                                                  (numerics.reconstruction == "variational" &&
                                                   (fu || (numerics.limiter == "LVR" && numerics.limitedVR.Active())));
