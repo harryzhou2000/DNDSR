@@ -40,3 +40,6 @@ DNDS_LOCAL_OPERATOR void transfer_submit(TransferBinding &b) { b.SubmitReady(); 
 DNDS_LOCAL_OPERATOR void mpi_wrappers() { DNDS::MPI::Allgather(); DNDS::MPI::Barrier(); }
 DNDS_LOCAL_OPERATOR void rank_queries() { int rank, size; MPI_Comm_rank(0, &rank); MPI_Comm_size(0, &size); }
 DNDS_LOCAL_OPERATOR void transfer_wait(Fake::TransferOperation &op) { op.WaitDestinationReady(); }
+extern "C" double MPI_Wtime() { return 1; }
+extern "C" double MPI_Wtick() { return 0.01; }
+DNDS_LOCAL_OPERATOR double local_clock() { return MPI_Wtime() + MPI_Wtick(); }

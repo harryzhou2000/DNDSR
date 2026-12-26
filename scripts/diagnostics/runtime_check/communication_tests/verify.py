@@ -78,3 +78,5 @@ r = types_run('--fail-on-findings', '--root-filter=engine_lock')
 assert 'LockEngine' in r.stdout and 'RegisterProgress' in r.stdout, r.stdout
 r = types_run('--fail-on-findings', '--root-filter=rank_queries')
 assert r.returncode == 0 and 'EFFECT ' not in r.stdout, (r.stdout, r.stderr)
+r = types_run('--fail-on-findings', '--root-filter=local_clock')
+assert r.returncode == 0 and 'EFFECT ' not in r.stdout, (r.stdout, r.stderr)

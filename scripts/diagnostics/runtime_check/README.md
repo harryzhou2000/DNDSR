@@ -132,7 +132,7 @@ record fields, and root method fields are checked for known distributed
 capabilities and callback types. Canonical types and typedef spelling chains
 are inspected: an MPI handle represented as `int` is identified by its typedef,
 not by treating every `int` as a handle. The known type-name list is not a
-complete type system, and may produce false positives. Direct rank and size
+complete type system, and may produce false positives. Direct rank, size and clock
 queries are not reported as communication effects. Lambda execution and
 virtual dispatch are unknown until reviewed. Local-object and bound temporary
 destructors are linked where Clang exposes them. It does not yet infer callback
