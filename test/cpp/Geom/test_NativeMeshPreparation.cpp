@@ -7,6 +7,8 @@
 #include "Geom/IO/NativeMeshCGNS.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "Geom/Transition/NativeMeshPartitionGraph.hpp"
+#include "Geom/IO/SerialMeshBatch.hpp"
+#include "Geom/Unstructured/PrimaryMeshes.hpp"
 #include "NativePeriodicFixtures.hpp"
 #include "NativeReorderChecks.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
@@ -30,6 +32,42 @@ TEST_CASE("Owned graph rejects mismatched weight branches before coordinate exch
     CHECK_THROWS(G::detail::BuildOwnedPartitionGraph(owned, mpi, 0));
 }
 
+TEST_CASE("Primary construction rejects one broken image before publishing any sibling mesh")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<std::optional<G::PrimaryMeshInput>> inputs(3);
+    inputs[0].emplace(G::PrimaryMeshInput{NativePeriodicFixtures::TwoCells(mpi), {}});
+    inputs[2].emplace(G::PrimaryMeshInput{NativePeriodicFixtures::QuadraticTorus(mpi), {}});
+    // Only the boundary owner changes a midpoint's image. Keep the
+    // canonical node numbers intact so containment succeeds and the
+    // physical occurrence check must detect the incompatible frame.
+    auto &frames = inputs[2]->mesh.boundaryNodesPbi.value();
+    if (frames.RowCount())
+        frames.Write().View()(0, 2) = G::NodePeriodicBits{1};
+    CHECK_THROWS(G::BuildPrimaryMeshes(mpi, context, inputs));
+    if (frames.RowCount())
+        frames.Write().View()(0, 2) = G::NodePeriodicBits{0};
+    auto meshes = G::BuildPrimaryMeshes(mpi, context, std::move(inputs));
+    REQUIRE(meshes[0]);
+    CHECK_FALSE(meshes[1]);
+    REQUIRE(meshes[2]);
+    for (size_t k : {0, 2})
+    {
+        const auto &mesh = *meshes[k];
+        auto coupled = mesh.namedRelations.at(G::Adj::Bnd2CellCoupled).Read();
+        if (k == 2)
+            for (size_t row = 0; row < coupled.View().RowCount(); ++row)
+            {
+                CHECK(coupled.View()(row, 0) == 0);
+                CHECK(coupled.View()(row, 1) == 0);
+            }
+        for (const auto &[kind, space] : mesh.spaces)
+            CHECK(space.NumGhost() == 0);
+    }
+    CHECK(meshes[0]->identity.meshNamespace != meshes[2]->identity.meshNamespace);
+}
+
 TEST_CASE("Joint cuts separate distributed weight normalization from a reader-owned recursive partition")
 {
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
@@ -40,12 +78,33 @@ TEST_CASE("Joint cuts separate distributed weight normalization from a reader-ow
     {
         const DNDS::MPIInfo group(part);
         const auto path = (NativeReorderChecks::Root() / "data/mesh/UniformSquare_10.cgns").string();
-        auto distributed = G::ReadNativeCGNSOwned(mpi, path, 2, G::FBC_Name_2_ID_Default, 0, {1, true}, {}, G::NativeSerialDistribution::Even);
-        auto reader = G::ReadNativeCGNSOwned(group, path, 2, G::FBC_Name_2_ID_Default, group.size - 1, {1, true}, {}, G::NativeSerialDistribution::ReaderOwned);
+        const size_t k = size_t(color + 1);
+        G::CGNSFileInput file{path, G::FBC_Name_2_ID_Default};
+        std::vector<std::optional<G::SerialMeshInput>> files(4);
+        files[0].emplace(G::SerialMeshInput{mpi, 2, 0, {1, true}, {}, G::NativeSerialDistribution::Even, file});
+        files[k].emplace(G::SerialMeshInput{group, 2, group.size - 1, {1, true}, {}, G::NativeSerialDistribution::ReaderOwned, file});
+        if (mpi.rank == 0)
+            files[0]->readerRank = mpi.size;
+        CHECK_THROWS(G::ReadSerialMeshesOwned(mpi, context, files));
+        files[0]->readerRank = 0;
+        auto sources = G::ReadSerialMeshesOwned(mpi, context, std::move(files));
+        REQUIRE(sources[0]);
+        REQUIRE(sources[k]);
+        CHECK_FALSE(sources[3 - k]);
+        CHECK_FALSE(sources[3]);
+        auto &distributed = *sources[0], &reader = *sources[k];
+        for (auto kind : {G::EntityKind::Cell, G::EntityKind::Node, G::EntityKind::Bnd})
+        {
+            const auto &a = distributed.spaces.at(kind), &b = reader.spaces.at(kind);
+            CHECK(a.NumGlobal() == b.NumGlobal());
+            CHECK(a.NumOwned() == a.NumGlobal() / mpi.size + (mpi.rank < a.NumGlobal() % mpi.size));
+            CHECK(b.NumOwned() == (group.rank == group.size - 1 ? b.NumGlobal() : 0));
+            CHECK(a.NumGhost() == 0);
+            CHECK(b.NumGhost() == 0);
+        }
         G::NativePartitionOptions weighted, serial;
         weighted.edgeWeightMethod = 1;
         serial.metisType = "RB";
-        const auto k = size_t(color + 1);
         std::vector<std::optional<G::OwnedPartitionInput>> inputs(4);
         inputs[0].emplace(G::OwnedPartitionInput{distributed, mpi, weighted});
         inputs[k].emplace(G::OwnedPartitionInput{reader, group, serial});

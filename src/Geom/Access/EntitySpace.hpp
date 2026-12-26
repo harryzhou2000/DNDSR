@@ -31,6 +31,7 @@ namespace DNDS::Geom
         friend class UnstructuredMeshState;
         friend class NativeMeshTransition;
         friend class NativeMeshAssembler;
+        friend struct SerialMeshIngress;
         friend struct NativeMeshOutput;
         friend struct NativeMeshSerialOutput;
         friend class AdjacencyRegistry;

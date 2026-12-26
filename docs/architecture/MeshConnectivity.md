@@ -128,6 +128,24 @@ global-index cell/boundary node cones, coordinates and typed companions. It
 returns `NativeOwnedMeshData`, not a finalized mesh state. Primary denotes the
 node/cell topology; owned versus ghost is a separate distinction applying to
 all families, including generated faces and edges.
+
+`ReadSerialMeshesOwned` accepts CGNS paths or raw serial rows per slot.
+Each reader validates and canonicalizes its own records. The controller
+publishes counts, layouts and persistent identity metadata together.
+Reader-owned placement preserves the local arrays and empty prototypes.
+Even placement distributes consecutive rows by entity family in shared
+typed transfers. The offsets from these counts also define the sibling
+spaces. Only an explicit reader holds a global input mesh.
+
+`BuildPrimaryMeshes` inverts the cell and boundary cones together.
+In 1D a separate endpoint incidence keeps the midpoint of a quadratic
+line out of the neighbor test. The builder fetches temporary node stars,
+composes the containment candidates and requests their cones, types and
+periodic images together. Ordered replies retain both physical occurrences
+of a periodic pair even when they share one cell. This temporary closure
+is discarded before the result is returned. The one-mesh builder and
+serial file frontends use a single slot in the same schedule.
+
 `NativeMeshAssembler::CaptureOwned` exports native owned rows in global
 numbering; `Build` executes the supplied GhostSpec, routes payloads and creates
 local-index compute data. Neither needs a legacy mesh candidate.
