@@ -1,11 +1,36 @@
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Unstructured/OwnedPartition.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 
 namespace DNDS::Geom
 {
     namespace
     {
+        struct Derivation : Setup::MeshMember
+        {
+            MeshDerivationInput &input;
+            explicit Derivation(MeshDerivationInput &in) : MeshMember(in.mpi), input(in) {}
+            DNDS_LOCAL_OPERATOR std::string Describe() const
+            {
+                DNDS_check_throw_info((input.elevation == 0 || input.elevation == 1) && input.bisect >= 0 && input.bisect <= 4,
+                                      "native mesh setup requires elevation 0/1 and bisection count 0..4");
+                return std::to_string(input.elevation) + "/" + std::to_string(input.bisect);
+            }
+            DNDS_LOCAL_OPERATOR bool NeedsElevation(int round) const
+            {
+                if (input.bisect <= round && !(input.elevation && !round))
+                    return false;
+                DNDS_check_throw_info(input.owned.cellInfo, "elevation requires cell types");
+                auto info = input.owned.cellInfo->Read();
+                for (size_t row = 0; row < input.owned.cellInfo->RowCount(); ++row)
+                    if (Elem::Element{info.View()(row, 0).getElemType()}.GetOrder() != 2)
+                        return true;
+                return false;
+            }
+        };
+
         struct Preparation : Setup::MeshMember
         {
             SolverMeshInput &input;
@@ -35,6 +60,68 @@ namespace DNDS::Geom
                 return {mpi, std::move(owned), 0, std::move(recipe)};
             }
         };
+    }
+
+    std::vector<std::optional<NativeOwnedMeshData>> DeriveAndPartitionNativeMeshesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<MeshDerivationInput>> inputs)
+    {
+        Setup::MeshGroup<Derivation> batch(control, context, inputs);
+        if (inputs.empty())
+            return {};
+        int rounds = 0;
+        {
+            std::vector<std::optional<OwnedPartitionInput>> requests;
+            MPI::LocalStage(control, [&]
+                            {
+                requests.resize(inputs.size());
+                for(auto *m:batch.members)
+                {
+                    auto &in=m->input;
+                    const auto &o=in.partition;
+                    NativePartitionOptions policy{o.metisType,o.metisUfactor,o.metisSeed,
+                        o.edgeWeightMethod,std::max(o.metisNcuts,1),1};
+                    requests[m->slot].emplace(OwnedPartitionInput{in.owned,in.mpi,policy});
+                    rounds=std::max({rounds,in.bisect,in.elevation});
+                } });
+            auto results = PartitionNativeMeshesOwned(control, batch.Context(), requests);
+            MPI::LocalStage(control, [&]
+                            {
+                for(auto *m:batch.members)
+                    m->input.owned=std::move(results[m->slot]->owned); });
+        }
+        rounds = MPI::AllreduceValue<MPI::Reduction::Max>(rounds, control.comm);
+        const NativeMeshBuildOptions build{1, true};
+        for (int i = 0; i < rounds; ++i)
+        {
+            auto elevate = batch.Maxima([&](const auto &m)
+                                        { return int(m.NeedsElevation(i)); });
+            Setup::PrepareGroups(control, batch.members, [&](auto *m)
+                                 {
+                auto &in=m->input;
+                if(elevate[m->slot])
+                    in.owned=NativeMeshRefinement::ElevateOwned(in.owned,in.mpi,build,true).owned; }, "order elevation rejected in another mesh");
+            Setup::PrepareGroups(control, batch.members, [&](auto *m)
+                                 {
+                auto &in=m->input;
+                if(i<in.bisect) in.owned=NativeMeshRefinement::BisectOwned(in.owned,in.mpi,build).owned; }, "bisection rejected in another mesh");
+        }
+        std::vector<std::optional<NativeOwnedMeshData>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for(auto *m:batch.members) results[m->slot].emplace(std::move(m->input.owned)); });
+        return results;
+    }
+
+    NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
+        NativeOwnedMeshData owned, const MPIInfo &mpi, const PartitionOptions &options, int elevation, int bisect)
+    {
+        const auto context = owned.communication;
+        std::vector<std::optional<MeshDerivationInput>> inputs(1);
+        inputs[0].emplace(MeshDerivationInput{mpi, std::move(owned), options, elevation, bisect});
+        auto results = DeriveAndPartitionNativeMeshesOwned(mpi, context, std::move(inputs));
+        return std::move(results.front().value());
     }
 
     std::vector<std::shared_ptr<const UnstructuredMeshState>> PrepareNativeMeshesForSolverOwned(

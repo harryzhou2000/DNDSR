@@ -92,9 +92,9 @@ namespace DNDS::Cauchy
             else
             {
                 DNDS_check_throw_info(!settings.repartition, "mesh.repartition requires a distributed .dnds.h5 input");
-                owned = Geom::ReadAndDeriveNativeMeshFromCGNSOwned(
-                    mpi, settings.dimension, settings.file, partition, mapper, periodic,
-                    settings.elevation, settings.bisect, 0, Geom::MeshAuditOptions{}, communication, progress);
+                auto stage = progress.Stage("mesh/read");
+                owned = Geom::ReadNativeCGNSOwned(mpi, settings.file, settings.dimension, mapper, 0,
+                                                  {1, true, Geom::MeshAuditOptions{}, communication}, periodic, Geom::NativeSerialDistribution::ReaderOwned);
             }
             timings.meshIngress = MPI_Wtime() - ingressStarted;
             // Native topology, reorder, CFV setup and solver work now belong to
@@ -168,13 +168,44 @@ namespace DNDS::Cauchy
                         { owned.resize(inputs.size()); });
         if (!MPI::AllreduceValue<MPI::Reduction::Max>(int(!batch.members.empty()), control.comm))
             return std::vector<ssp<Geom::UnstructuredMesh>>(inputs.size());
-        // CGNS, archive readers and partitioners still own their subgroup
+        // CGNS and archive file readers still own their subgroup
         // protocols. Do not enter any control collective inside that loop.
         Geom::Setup::PrepareGroups(control, batch.members, [&](auto *mesh)
                                    {
             const auto &in=mesh->input;
             owned[mesh->slot].emplace(ReadOwnedPartition(in.domain,mesh->mpi,in.context,in.timings,in.progress)); }, "unstructured mesh ingress failed on another group");
         OMP::set_full_parallel_OMP();
+        {
+            std::vector<std::optional<Geom::MeshDerivationInput>> readers;
+            std::vector<Diagnostics::SetupProgress::Scope> stages;
+            int active = 0;
+            MPI::LocalStage(control, [&]
+                            {
+                readers.resize(inputs.size());
+                for(auto *mesh:batch.members)
+                {
+                    const auto &s=mesh->input.domain.settings.mesh;
+                    if(IsArchive(s.file)) continue;
+                    active=1;
+                    stages.emplace_back(mesh->input.progress.Stage("mesh/partition"));
+                    readers[mesh->slot].emplace(Geom::MeshDerivationInput{
+                        mesh->mpi,std::move(owned[mesh->slot]->owned),s.partition,s.elevation,s.bisect});
+                } });
+            if (MPI::AllreduceValue<MPI::Reduction::Max>(active, control.comm))
+            {
+                const auto started = MPI_Wtime();
+                auto partitions = Geom::DeriveAndPartitionNativeMeshesOwned(control, context, std::move(readers));
+                const auto elapsed = MPI_Wtime() - started;
+                MPI::LocalStage(control, [&]
+                                {
+                    for(auto *mesh:batch.members)
+                        if(auto &part=partitions[mesh->slot])
+                        {
+                            owned[mesh->slot]->owned=std::move(*part);
+                            mesh->input.timings.meshIngress+=elapsed;
+                        } });
+            }
+        }
         const auto start = MPI_Wtime();
         auto states = Geom::PrepareNativeMeshesForSolverOwned(control, context, std::move(owned));
         const auto preparation = MPI_Wtime() - start;

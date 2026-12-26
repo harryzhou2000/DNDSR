@@ -1,5 +1,8 @@
 #include "DNDS/Core/IndexBounds.hpp"
 #include "Geom/Unstructured/NativeMeshPreparation.hpp"
+#include "Geom/Unstructured/OwnedPartition.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
@@ -263,6 +266,25 @@ namespace DNDS::Geom
             return graph;
         }
 
+        void ApplyPartitionWeights(const std::vector<real> &diameters, index directedEdges, real maximum, NativePartitionGraph &graph)
+        {
+            DNDS_check_throw_info(directedEdges < std::numeric_limits<idx_t>::max(), "weighted partition edge count exceeds backend integer capacity");
+            const index capacity = directedEdges ? (index(std::numeric_limits<idx_t>::max()) - 1) / directedEdges : 1;
+            // INT_MAX also keeps the floating-to-integer conversion
+            // exactly representable on both 32- and 64-bit backends.
+            const idx_t cap = idx_t(std::min<index>(INT_MAX, capacity));
+            graph.weights.reserve(diameters.size());
+            for (auto diameter : diameters)
+            {
+                DNDS_check_throw_info(std::isfinite(maximum) && maximum > 0, "partition face diameter maximum is invalid");
+                // Bound the sum of every directed edge weight. The old
+                // INT_MAX scale overflowed 32-bit METIS degree/cut sums.
+                const auto weight = real(cap - 1) * (diameter / maximum) + real(1);
+                DNDS_check_throw_info(std::isfinite(weight) && weight >= 1, "partition edge weight is invalid");
+                graph.weights.push_back(idx_t(std::min(weight, real(cap))));
+            }
+        }
+
         void ScaleNativePartitionWeights(const MPIInfo &mpi, const std::vector<real> &diameters, NativePartitionGraph &graph,
                                          std::shared_ptr<Runtime::CommunicationContext> communication)
         {
@@ -281,21 +303,7 @@ namespace DNDS::Geom
                                             {
                 directedEdges = 0;
                 for (auto count : edgeCounts) directedEdges = CheckedSize::Add(directedEdges, count);
-                DNDS_check_throw_info(directedEdges < std::numeric_limits<idx_t>::max(), "weighted partition edge count exceeds backend integer capacity");
-                const index capacity = directedEdges ? (index(std::numeric_limits<idx_t>::max()) - 1) / directedEdges : 1;
-                // INT_MAX also keeps the floating-to-integer conversion
-                // exactly representable on both 32- and 64-bit backends.
-                const idx_t cap = idx_t(std::min<index>(INT_MAX, capacity));
-                graph.weights.reserve(diameters.size());
-                for (auto diameter : diameters)
-                {
-                    DNDS_check_throw_info(std::isfinite(maximum) && maximum > 0, "partition face diameter maximum is invalid");
-                    // Bound the sum of every directed edge weight. The old
-                    // INT_MAX scale overflowed 32-bit METIS degree/cut sums.
-                    const auto weight = real(cap - 1) * (diameter / maximum) + real(1);
-                    DNDS_check_throw_info(std::isfinite(weight) && weight >= 1, "partition edge weight is invalid");
-                    graph.weights.push_back(idx_t(std::min(weight, real(cap))));
-                } });
+                ApplyPartitionWeights(diameters,directedEdges,maximum,graph); });
         }
 
         NativePartitionGraph BuildNativePartitionGraph(const UnstructuredMeshState &source, const MPIInfo &mpi, int method)
@@ -368,95 +376,125 @@ namespace DNDS::Geom
 
     namespace detail
     {
-        std::vector<MPI_int> PartitionNativeGraph(const EntitySpace &cells, const MPIInfo &mpi,
-                                                  NativePartitionGraph graph, const NativePartitionOptions &options)
+        /// Storage, input checks and output translation are local. Only
+        /// the external ParMETIS provider needs a participating communicator.
+        struct PartitionCut
         {
-            std::vector<idx_t> xadj, adjacency, adjacencyWeights, part;
-            std::vector<index> counts(size_t(mpi.size));
-            const index owned = cells.NumOwned();
-            MPI_Allgather(&owned, 1, DNDS_MPI_INDEX, counts.data(), 1, DNDS_MPI_INDEX, mpi.comm);
+            MPIInfo mpi;
+            NativePartitionOptions options;
+            std::vector<idx_t> xadj, adjacency, adjacencyWeights, part, candidate, offsets;
+            std::vector<real_t> weights;
+            index owned = 0;
             idx_t global = 0, nParts = 0;
-            std::vector<idx_t> offsets;
-            cells.LocalStage([&]
-                             {
+            int status = METIS_OK;
+
+            DNDS_LOCAL_OPERATOR void Prepare(const EntitySpace &cells, const MPIInfo &group,
+                                             NativePartitionGraph graph, const NativePartitionOptions &policy, const std::vector<index> &counts)
+            {
+                mpi = group;
+                options = policy;
+                owned = cells.NumOwned();
+                DNDS_check_throw_info(counts.size() == size_t(mpi.size) && counts[mpi.rank] == owned,
+                                      "partition provider received mismatched ownership");
                 global = METIS::indexToIdx(cells.NumGlobal());
                 nParts = METIS::indexToIdx(std::min<index>(mpi.size, global));
                 offsets.push_back(0);
                 for (auto count : counts)
-                    if (count) offsets.push_back(IndexBounds::Add<idx_t>(offsets.back(), count, "Geom ParMETIS partition offsets", mpi.rank));
+                    if (count)
+                        offsets.push_back(IndexBounds::Add<idx_t>(offsets.back(), count, "Geom ParMETIS partition offsets", mpi.rank));
                 DNDS_check_throw_info(offsets.back() == global, "native partition cell ownership is inconsistent");
-                part.resize(std::max<size_t>(size_t(owned), 1)); });
-            xadj = std::move(graph.offsets);
-            adjacency = std::move(graph.adjacency);
-            adjacencyWeights = std::move(graph.weights);
-            cells.LocalStage([&]
-                             {
-                if (adjacency.empty()) adjacency.push_back(0);
-                if (options.edgeWeightMethod && adjacencyWeights.empty()) adjacencyWeights.push_back(1); });
-            std::vector<real_t> weights;
-            std::vector<idx_t> candidate;
-            cells.LocalStage([&]
-                             {
+                part.resize(std::max<size_t>(size_t(owned), 1));
+                xadj = std::move(graph.offsets);
+                adjacency = std::move(graph.adjacency);
+                adjacencyWeights = std::move(graph.weights);
+
+                if (adjacency.empty())
+                    adjacency.push_back(0);
+                if (options.edgeWeightMethod && adjacencyWeights.empty())
+                    adjacencyWeights.push_back(1);
+
                 weights.assign(size_t(nParts), nParts ? real_t(1) / real_t(nParts) : real_t(0));
-                candidate.resize(part.size()); });
-            ActiveCommunicator active;
-            MPI_Comm_split(mpi.comm, owned ? 1 : MPI_UNDEFINED, mpi.rank, &active.value);
-            int status = METIS_OK;
-            if (owned && nParts > 1)
+                candidate.resize(part.size());
+            }
+
+            bool Distributed() const { return offsets.size() > 2; }
+
+            /// Serial METIS requires no communicator. Idle readers can
+            /// work on a different graph before the common outcome check.
+            DNDS_LOCAL_OPERATOR void ExecuteLocal()
             {
-                int activeSize = 0, activeRank = 0;
-                MPI_Comm_size(active.value, &activeSize);
-                MPI_Comm_rank(active.value, &activeRank);
-                idx_t nCon = 1, zero = 0, edgeCut = 0;
-                if (activeSize == 1)
+                DNDS_check_throw_info(!Distributed(), "serial METIS requires a single graph owner");
+                if (!owned || nParts <= 1)
+                    return;
+                idx_t nCon = 1, edgeCut = 0;
+                std::array<idx_t, METIS_NOPTIONS> settings{};
+                METIS_SetDefaultOptions(settings.data());
+                // Preserve MeshPartitionCell2Cell's source-reader policy. The
+                // defaults differ between KWAY and RB (notably refinement and
+                // contiguity); seed/cut/imbalance alone do not define the same
+                // legacy partition.
+                settings[METIS_OPTION_OBJTYPE] = METIS_OBJTYPE_CUT;
+                settings[METIS_OPTION_CTYPE] = METIS_CTYPE_SHEM;
+                settings[METIS_OPTION_IPTYPE] = METIS_IPTYPE_GROW;
+                settings[METIS_OPTION_RTYPE] = METIS_RTYPE_FM;
+                settings[METIS_OPTION_NCUTS] = options.metisNcuts;
+                settings[METIS_OPTION_NITER] = 10;
+                settings[METIS_OPTION_UFACTOR] = options.metisUfactor;
+                settings[METIS_OPTION_MINCONN] = 1;
+                settings[METIS_OPTION_CONTIG] = !options.checkContiguity || Connected(xadj, adjacency);
+                settings[METIS_OPTION_SEED] = options.metisSeed;
+                settings[METIS_OPTION_NUMBERING] = 0;
+                settings[METIS_OPTION_DBGLVL] = METIS_DBG_INFO | METIS_DBG_TIME;
+                idx_t vertices = global;
+                auto partition = options.metisType == "RB" ? METIS_PartGraphRecursive : METIS_PartGraphKway;
+                status = partition(&vertices, &nCon, xadj.data(), adjacency.data(), nullptr, nullptr,
+                                   options.edgeWeightMethod ? adjacencyWeights.data() : nullptr,
+                                   &nParts, nullptr, nullptr, settings.data(), &edgeCut, part.data());
+                Report(1, 0, edgeCut);
+            }
+
+            void ExecuteDistributed()
+            {
+                DNDS_check_throw_info(Distributed(), "ParMETIS requires a distributed graph");
+                const int activeSize = int(offsets.size() - 1);
+                ActiveCommunicator subset;
+                MPI_Comm active = mpi.comm;
+                int activeRank = 0;
+                if (activeSize < mpi.size)
                 {
-                    std::array<idx_t, METIS_NOPTIONS> settings{};
-                    METIS_SetDefaultOptions(settings.data());
-                    // Preserve MeshPartitionCell2Cell's source-reader policy. The
-                    // defaults differ between KWAY and RB (notably refinement and
-                    // contiguity); seed/cut/imbalance alone do not define the same
-                    // legacy partition.
-                    settings[METIS_OPTION_OBJTYPE] = METIS_OBJTYPE_CUT;
-                    settings[METIS_OPTION_CTYPE] = METIS_CTYPE_SHEM;
-                    settings[METIS_OPTION_IPTYPE] = METIS_IPTYPE_GROW;
-                    settings[METIS_OPTION_RTYPE] = METIS_RTYPE_FM;
-                    settings[METIS_OPTION_NCUTS] = options.metisNcuts;
-                    settings[METIS_OPTION_NITER] = 10;
-                    settings[METIS_OPTION_UFACTOR] = options.metisUfactor;
-                    settings[METIS_OPTION_MINCONN] = 1;
-                    settings[METIS_OPTION_CONTIG] = !options.checkContiguity || Connected(xadj, adjacency);
-                    settings[METIS_OPTION_SEED] = options.metisSeed;
-                    settings[METIS_OPTION_NUMBERING] = 0;
-                    settings[METIS_OPTION_DBGLVL] = METIS_DBG_INFO | METIS_DBG_TIME;
-                    idx_t vertices = global;
-                    auto partition = options.metisType == "RB" ? METIS_PartGraphRecursive : METIS_PartGraphKway;
-                    status = partition(&vertices, &nCon, xadj.data(), adjacency.data(), nullptr, nullptr,
-                                       options.edgeWeightMethod ? adjacencyWeights.data() : nullptr,
-                                       &nParts, nullptr, nullptr, settings.data(), &edgeCut, part.data());
+                    DNDS_check_throw_info(MPI_Comm_split(mpi.comm, owned ? 1 : MPI_UNDEFINED, mpi.rank, &subset.value) == MPI_SUCCESS,
+                                          "failed to establish ParMETIS membership");
+                    active = subset.value;
                 }
-                else
+                if (!owned)
+                    return;
+                MPI_Comm_rank(active, &activeRank);
+                idx_t nCon = 1, zero = 0, edgeCut = 0;
+                std::array<real_t, 1> tolerance{real_t(1) + real_t(options.metisUfactor) / real_t(1000)};
+                idx_t weighted = options.edgeWeightMethod ? 1 : 0;
+                std::array<idx_t, 3> settings{1, PARMETIS_DBGLVL_INFO | PARMETIS_DBGLVL_TIME, idx_t(options.metisSeed)};
+                bool best = false;
+                for (int cut = 0; cut < options.metisNcuts; ++cut)
                 {
-                    std::array<real_t, 1> tolerance{real_t(1) + real_t(options.metisUfactor) / real_t(1000)};
-                    idx_t weighted = options.edgeWeightMethod ? 1 : 0;
-                    std::array<idx_t, 3> settings{1, PARMETIS_DBGLVL_INFO | PARMETIS_DBGLVL_TIME, idx_t(options.metisSeed)};
-                    bool best = false;
-                    for (int cut = 0; cut < options.metisNcuts; ++cut)
+                    settings[2] = idx_t(options.metisSeed + cut);
+                    idx_t objective = 0;
+                    status = ParMETIS_V3_PartKway(offsets.data(), xadj.data(), adjacency.data(), nullptr,
+                                                  options.edgeWeightMethod ? adjacencyWeights.data() : nullptr, &weighted, &zero, &nCon, &nParts, weights.data(), tolerance.data(), settings.data(),
+                                                  &objective, candidate.data(), &active);
+                    if (status != METIS_OK)
+                        break;
+                    if (!best || objective < edgeCut)
                     {
-                        settings[2] = idx_t(options.metisSeed + cut);
-                        idx_t objective = 0;
-                        status = ParMETIS_V3_PartKway(offsets.data(), xadj.data(), adjacency.data(), nullptr,
-                                                      options.edgeWeightMethod ? adjacencyWeights.data() : nullptr, &weighted, &zero, &nCon, &nParts, weights.data(), tolerance.data(), settings.data(),
-                                                      &objective, candidate.data(), &active.value);
-                        if (status != METIS_OK)
-                            break;
-                        if (!best || objective < edgeCut)
-                        {
-                            best = true;
-                            edgeCut = objective;
-                            part = candidate;
-                        }
+                        best = true;
+                        edgeCut = objective;
+                        part = candidate;
                     }
                 }
+                Report(activeSize, activeRank, edgeCut);
+            }
+
+            void Report(int activeSize, int activeRank, idx_t edgeCut) const
+            {
                 // The first nonempty input rank reports the accepted cut, including
                 // when the serial mesh reader is not domain rank zero.
                 if (status == METIS_OK && activeRank == 0)
@@ -467,71 +505,130 @@ namespace DNDS::Geom
                     std::fflush(stdout);
                 }
             }
-            std::vector<MPI_int> targets;
-            cells.LocalStage([&]
-                             {
+
+            DNDS_LOCAL_OPERATOR std::vector<MPI_int> Targets() const
+            {
+                std::vector<MPI_int> targets;
+                targets.reserve(size_t(owned));
                 DNDS_check_throw_info(status == METIS_OK, "native METIS/ParMETIS partition failed");
                 for (index row = 0; row < owned; ++row)
                 {
                     const auto target = nParts > 1 ? part[size_t(row)] : 0;
                     DNDS_check_throw_info(target >= 0 && target < mpi.size, "partition returned invalid rank");
                     targets.push_back(MPI_int(target));
-                } });
+                }
+                return targets;
+            }
+        };
+
+        std::vector<MPI_int> PartitionNativeGraph(const EntitySpace &cells, const MPIInfo &mpi,
+                                                  NativePartitionGraph graph, const NativePartitionOptions &options)
+        {
+            const index owned = cells.NumOwned();
+            std::vector<index> counts(size_t(mpi.size));
+            MPI::Allgather(&owned, 1, DNDS_MPI_INDEX, counts.data(), 1, DNDS_MPI_INDEX, mpi.comm);
+            PartitionCut cut;
+            cells.LocalStage([&]
+                             { cut.Prepare(cells, mpi, std::move(graph), options, counts); });
+            if (cut.Distributed())
+                cut.ExecuteDistributed();
+            else
+                cut.ExecuteLocal();
+            std::vector<MPI_int> targets;
+            cells.LocalStage([&]
+                             { targets = cut.Targets(); });
             return targets;
         }
+    }
+
+    namespace
+    {
+        struct Placement
+        {
+            NativeOwnedMeshData carried;
+            detail::PartitionCut cut;
+            ReorderInput input;
+
+            DNDS_LOCAL_OPERATOR void Prepare(const OwnedPartitionInput &in, detail::PartitionSupport support)
+            {
+                carried = in.source;
+                auto &graph = support.graph;
+                std::vector<size_t> sizes(size_t(graph.offsets.empty() ? 0 : graph.offsets.size() - 1));
+                for (size_t row = 0; row < sizes.size(); ++row)
+                    sizes[row] = size_t(graph.offsets[row + 1] - graph.offsets[row]);
+                carried.namedRelations.insert_or_assign(
+                    NativeSetupFacialCellNeighborsKey(),
+                    Runtime::BuildArrayRows<index>(sizes.size(), [&](size_t row)
+                                                   { return sizes[row]; }, [&](size_t row, auto output)
+                                                   {
+                                                   for (size_t slot = 0; slot < output.size(); ++slot)
+                                                       output[slot] = index(graph.adjacency[size_t(graph.offsets[row]) + slot]); }));
+                auto policy = in.options;
+                policy.checkContiguity |= in.source.dimension == 1;
+                cut.Prepare(in.source.spaces.at(EntityKind::Cell), in.mpi, std::move(graph), policy, support.counts);
+            }
+
+            DNDS_LOCAL_OPERATOR void Bind()
+            {
+                const auto &source = carried;
+                auto targets = cut.Targets();
+                input.explicitMaps.push_back({EntityKind::Cell, std::move(targets)});
+                if (!source.spaces.count(EntityKind::Face))
+                {
+                    const auto side = source.periodic
+                                          ? AdjacencyDescriptor::Composition(Adj::Bnd2Node, Adj::Cell2Node.Inverted(), RelationSelection::Exact, false,
+                                                                             "geom.boundary.physical-frame-face", 1, RelationPeriodicPolicy::FrameMatched)
+                                          : Adj::Bnd2Cell;
+                    input.follows = {{EntityKind::Node, EntityKind::Cell, Adj::Node2Cell},
+                                     {EntityKind::Bnd, EntityKind::Cell, side}};
+                }
+                cut = {};
+            }
+        };
+    }
+
+    std::vector<std::optional<NativeOwnedMeshTransitionResult>> PartitionNativeMeshesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<OwnedPartitionInput>> &inputs)
+    {
+        auto supports = detail::BuildPartitionSupports(control, context, inputs, true);
+        if (inputs.empty())
+            return {};
+        std::vector<std::optional<Placement>> placements;
+        std::vector<size_t> external;
+        MPI::LocalStage(control, [&]
+                        {
+            placements.resize(inputs.size());
+            for(size_t k=0;k<inputs.size();++k)
+                if(inputs[k])
+                {
+                    auto &p=placements[k].emplace();
+                    p.Prepare(*inputs[k],std::move(supports[k].value()));
+                    if(p.cut.Distributed()) external.push_back(k);
+                    else p.cut.ExecuteLocal();
+                } });
+        // The library owns blocking collectives on its active ranks.
+        // No independent mesh transfer or admission check runs in this loop.
+        Setup::PrepareGroups(control, external, [&](size_t k)
+                             { placements[k]->cut.ExecuteDistributed(); }, "another mesh rejected the ParMETIS provider");
+        std::vector<std::optional<NativeMeshTransition::CapturedInput>> requests;
+        MPI::LocalStage(control, [&]
+                        {
+            requests.resize(inputs.size());
+            for(size_t k=0;k<inputs.size();++k)
+                if(auto &p=placements[k])
+                {
+                    p->Bind();
+                    requests[k].emplace(NativeMeshTransition::CapturedInput{p->carried,inputs[k]->mpi,p->input});
+                } });
+        return NativeMeshTransition::MoveCaptured(control, context, requests);
     }
 
     NativeOwnedMeshTransitionResult NativeMeshPreparation::PartitionOwned(
         const NativeOwnedMeshData &source, const MPIInfo &mpi, const NativePartitionOptions &options)
     {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.communication || source.communication->ChecksCollectivePreflight());
-        Agree(mpi, options, source.communication);
-        int active = 0;
-        source.LocalStage(mpi, [&]
-                          {
-            for (const auto &[kind, space] : source.spaces)
-                DNDS_check_throw_info(space.Valid() && space.NumGhost() == 0, "owned partition requires owned-only input spaces");
-            active = source.spaces.at(EntityKind::Cell).NumOwned() ? 1 : 0; });
-        MPI_Allreduce(MPI_IN_PLACE, &active, 1, MPI_INT, MPI_SUM, mpi.comm);
-        source.LocalStage(mpi, [&]
-                          { DNDS_check_throw_info(options.metisType != "RB" || active <= 1, "owned RB partition requires one reader cell rank"); });
-        // Primary vertex matching can inspect only locally owned neighbor cells.
-        // Distributed ingress needs facial closure across the old rank boundaries.
-        const bool primaryCellGraph = source.dimension != 1 && !options.checkContiguity && active <= 1 && options.edgeWeightMethod == 0 && source.relations[size_t(MeshRelation::CellCells)];
-        auto graph = primaryCellGraph
-                         ? detail::BuildOwnedPrimaryCellGraph(source, mpi)
-                         : detail::BuildOwnedPartitionGraph(source, mpi, options.edgeWeightMethod);
-        auto carried = source;
-        source.LocalStage(mpi, [&]
-                          {
-            std::vector<size_t> sizes(size_t(graph.offsets.empty() ? 0 : graph.offsets.size() - 1));
-            for (size_t row = 0; row < sizes.size(); ++row)
-                sizes[row] = size_t(graph.offsets[row + 1] - graph.offsets[row]);
-            carried.namedRelations.insert_or_assign(
-                NativeSetupFacialCellNeighborsKey(),
-                Runtime::BuildArrayRows<index>(sizes.size(), [&](size_t row) { return sizes[row]; },
-                                               [&](size_t row, auto output)
-                                               {
-                                                   for (size_t slot = 0; slot < output.size(); ++slot)
-                                                       output[slot] = index(graph.adjacency[size_t(graph.offsets[row]) + slot]);
-                                               })); });
-        auto policy = options;
-        policy.checkContiguity |= source.dimension == 1;
-        auto targets = detail::PartitionNativeGraph(source.spaces.at(EntityKind::Cell), mpi, std::move(graph), policy);
-        ReorderInput input;
-        source.LocalStage(mpi, [&]
-                          {
-            input.explicitMaps.push_back({EntityKind::Cell, std::move(targets)});
-            if (!source.spaces.count(EntityKind::Face))
-            {
-                const auto side = source.periodic
-                    ? AdjacencyDescriptor::Composition(Adj::Bnd2Node, Adj::Cell2Node.Inverted(), RelationSelection::Exact, false,
-                                           "geom.boundary.physical-frame-face", 1, RelationPeriodicPolicy::FrameMatched)
-                    : Adj::Bnd2Cell;
-                input.follows = {{EntityKind::Node, EntityKind::Cell, Adj::Node2Cell},
-                                 {EntityKind::Bnd, EntityKind::Cell, side}};
-            } });
-        return NativeMeshTransition::BuildOwned(carried, mpi, input);
+        auto result = PartitionNativeMeshesOwned(mpi, source.communication, {OwnedPartitionInput{source, mpi, options}});
+        return std::move(result.front().value());
     }
 
     NativeMeshTransitionResult NativeMeshPreparation::Partition(

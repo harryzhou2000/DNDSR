@@ -11,9 +11,12 @@ namespace DNDS::Geom::Setup
     /// row numbers refer to the supplied source space. A request can be
     /// repeated and can be in any order. Column outputs must remain stable
     /// until the payload round completes.
-    struct MeshPulls : MeshMember
+    template <class T>
+    struct TypedMeshPulls : MeshMember
     {
-        using Array = Runtime::Array<index>;
+        using PullBase = TypedMeshPulls<T>;
+        using Payload = T;
+        using Array = Runtime::Array<T>;
         struct Field
         {
             Array values;
@@ -21,7 +24,7 @@ namespace DNDS::Geom::Setup
         };
         using MeshMember::MeshMember;
         std::vector<MeshRecord> outgoing, received;
-        std::tuple<std::vector<PartitionColumn<index>>> payloads;
+        std::tuple<std::vector<PartitionColumn<T>>> payloads;
 
         DNDS_LOCAL_OPERATOR void Pull(const EntitySpace &space, const std::vector<index> &globals,
                                       std::vector<Field> fields)
@@ -82,11 +85,17 @@ namespace DNDS::Geom::Setup
         std::vector<std::vector<Field>> _columns;
     };
 
+    struct MeshPulls : TypedMeshPulls<index>
+    {
+        using TypedMeshPulls<index>::TypedMeshPulls;
+    };
+
     template <auto Prepare, class Lane>
     void RunMeshPulls(MeshGroup<Lane> &batch)
     {
         using Request = MeshPhase<Prepare, MeshRecords<Lane>>;
-        using Reply = MeshPhase<&MeshPulls::ResolveRequests, PayloadRound<index>, &MeshPulls::RetirePulls>;
+        using Base = typename Lane::PullBase;
+        using Reply = MeshPhase<&Base::ResolveRequests, PayloadRound<typename Lane::Payload>, &Base::RetirePulls>;
         RunMeshPhases<Request, Reply>(batch);
     }
 }

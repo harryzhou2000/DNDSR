@@ -168,6 +168,15 @@ All members of a mesh declare the same ordered columns even with zero
 requests. Ranks outside a mesh leave its slot empty and still enter the
 common schedule.
 
+`PartitionNativeMeshesOwned` builds the exact graph supports and transfers
+owned rows for the full set of mesh slots. Each graph keeps its own weights,
+target ranks and numbering. A single reader can compute its cut locally with
+METIS. For a graph distributed over several owners, the external ParMETIS
+provider still blocks on that graph's participating ranks during setup.
+The grouped migration accepts explicit target ranks independently of this
+provider. In particular, moving TreeOverset supplies its joint space-filling
+curve cut directly. The scalar `PartitionOwned` wraps the same grouped path.
+
 For an entire construction pipeline use `ReadNativeCGNSOwned` or
 `ReadNativeOpenFOAMOwned`, `NativeMeshPreparation::PartitionOwned`, optional
 `NativeMeshRefinement::{ElevateOwned,BisectOwned}`,

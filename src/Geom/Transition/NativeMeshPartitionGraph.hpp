@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <utility>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace DNDS::Runtime
@@ -20,6 +21,7 @@ namespace DNDS::Geom
     struct NativeCellClosure;
     struct NativeOwnedMeshData;
     struct NativePartitionOptions;
+    struct OwnedPartitionInput;
 
     /// Private setup descriptor for exact face-neighbor cell rows. Partition
     /// construction computes these rows for METIS; retaining them across the
@@ -74,6 +76,17 @@ namespace DNDS::Geom
             std::vector<idx_t> offsets, adjacency, weights;
         };
         NativePartitionGraph BuildNativePartitionGraph(const UnstructuredMeshState &source, const MPIInfo &mpi, int edgeWeightMethod = 0);
+        void ApplyPartitionWeights(const std::vector<real> &diameters, index directedEdges, real maximum, NativePartitionGraph &graph);
+
+        struct PartitionSupport
+        {
+            NativePartitionGraph graph;
+            std::vector<index> counts;
+        };
+        std::vector<std::optional<PartitionSupport>> BuildPartitionSupports(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<OwnedPartitionInput>> &inputs, bool allowPrimary);
+
         /// Primary cell graph already published by owned construction. It uses
         /// the legacy vertex-sharing cell neighborhood and is the fast partition
         /// input when a primary Cell2Cell relation is available.

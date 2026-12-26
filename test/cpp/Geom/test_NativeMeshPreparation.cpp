@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "MeshFacadeOverlapFixture.hpp"
 #include "Geom/Unstructured/NativeMeshPreparation.hpp"
+#include "Geom/Unstructured/OwnedPartition.hpp"
 #include "Geom/Access/EntityField.hpp"
 #include "Geom/IO/NativeMeshCGNS.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
@@ -27,6 +28,60 @@ TEST_CASE("Owned graph rejects mismatched weight branches before coordinate exch
     CHECK_NOTHROW(owned.coords->Write());
     owned.dimension = 1;
     CHECK_THROWS(G::detail::BuildOwnedPartitionGraph(owned, mpi, 0));
+}
+
+TEST_CASE("Joint cuts separate distributed weight normalization from a reader-owned recursive partition")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm part = MPI_COMM_NULL;
+    const int color = mpi.rank % 2;
+    MPI_Comm_split(mpi.comm, color, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        const auto path = (NativeReorderChecks::Root() / "data/mesh/UniformSquare_10.cgns").string();
+        auto distributed = G::ReadNativeCGNSOwned(mpi, path, 2, G::FBC_Name_2_ID_Default, 0, {1, true}, {}, G::NativeSerialDistribution::Even);
+        auto reader = G::ReadNativeCGNSOwned(group, path, 2, G::FBC_Name_2_ID_Default, group.size - 1, {1, true}, {}, G::NativeSerialDistribution::ReaderOwned);
+        G::NativePartitionOptions weighted, serial;
+        weighted.edgeWeightMethod = 1;
+        serial.metisType = "RB";
+        const auto k = size_t(color + 1);
+        std::vector<std::optional<G::OwnedPartitionInput>> inputs(4);
+        inputs[0].emplace(G::OwnedPartitionInput{distributed, mpi, weighted});
+        inputs[k].emplace(G::OwnedPartitionInput{reader, group, serial});
+        if (mpi.size > 1)
+        {
+            if (mpi.rank == 0)
+                inputs[0]->options.edgeWeightMethod = 0;
+            CHECK_THROWS(G::PartitionNativeMeshesOwned(mpi, context, inputs));
+            inputs[0]->options = weighted;
+        }
+        auto joint = G::PartitionNativeMeshesOwned(mpi, context, inputs);
+        REQUIRE(joint[0]);
+        REQUIRE(joint[k]);
+        CHECK_FALSE(joint[3 - k]);
+        CHECK_FALSE(joint[3]);
+        const auto expected = G::NativeMeshPreparation::PartitionOwned(reader, group, serial);
+        for (auto kind : {G::EntityKind::Cell, G::EntityKind::Node, G::EntityKind::Bnd})
+        {
+            CHECK(joint[k]->transfers.at(kind).targetRanks == expected.transfers.at(kind).targetRanks);
+            CHECK(joint[k]->transfers.at(kind).newGlobalIndices == expected.transfers.at(kind).newGlobalIndices);
+        }
+        auto original = G::AssembleNativeMesh(mpi, distributed);
+        auto rebuilt = G::AssembleNativeMesh(mpi, std::move(joint[0]->owned));
+        for (auto kind : {G::EntityKind::Cell, G::EntityKind::Node, G::EntityKind::Bnd})
+        {
+            const auto rows = NativeReorderChecks::Records(*original, kind);
+            auto route = G::NativeRowTransfer(joint[0]->transfers.at(kind), mpi);
+            R::Array<I> moved(route.DestinationLayout(rows.Layout()));
+            R::PayloadPlan(route, rows.Layout(), moved.Layout(), R::ElementSchema::Arithmetic<I>())
+                .Bind(rows, moved, R::TransferTransport::Direct, {R::TransferMode::Transient})
+                .Begin()
+                .Wait();
+            NativeReorderChecks::Equal(moved, NativeReorderChecks::Records(*rebuilt, kind));
+        }
+    }
+    MPI_Comm_free(&part);
 }
 
 TEST_CASE("Owned CGNS partition permutation and faces need only one final assembly")

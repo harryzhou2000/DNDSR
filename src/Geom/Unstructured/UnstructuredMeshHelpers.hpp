@@ -43,7 +43,22 @@ namespace DNDS::Geom
         bool coreFirst = false; ///< Keep the complete owned node-star core in one physical run.
     };
 
-    inline NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
+    struct MeshDerivationInput
+    {
+        MPIInfo mpi;
+        NativeOwnedMeshData owned;
+        PartitionOptions partition;
+        int elevation = 0, bisect = 0;
+    };
+
+    /// Partition before order derivation. Elevation retains the parent cell
+    /// identity and existing O2 input. Bisection uses rank-prefix child IDs.
+    /// Distributed archives already contain the requested derived cells.
+    std::vector<std::optional<NativeOwnedMeshData>> DeriveAndPartitionNativeMeshesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<MeshDerivationInput>> inputs);
+
+    NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
         NativeOwnedMeshData owned, const MPIInfo &mpi,
         const PartitionOptions &partOpts, int elevation, int bisect);
 
@@ -78,49 +93,6 @@ namespace DNDS::Geom
         const t_FBCName_2_ID &nameMapper, std::optional<NativePeriodicImportOptions> periodic = {},
         int elevation = 0, int bisect = 0, int readerRank = 0,
         MeshAuditOptions audit = {}, std::shared_ptr<Runtime::CommunicationContext> communication = {});
-
-    /// Partition the source before optional order derivation, matching source
-    /// mesh setup. Refinement retains parent ownership without repartitioning;
-    /// all metadata comes from native publications and existing O2 is retained.
-    /// Elevation retains Cell IDs for Euler legacy restart compatibility;
-    /// bisection establishes fresh rank-prefix child IDs as in source setup.
-    inline NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
-        NativeOwnedMeshData owned, const MPIInfo &mpi,
-        const PartitionOptions &partOpts, int elevation, int bisect)
-    {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !owned.communication || owned.communication->ChecksCollectivePreflight());
-        owned.LocalStage(mpi, [&]
-                         { DNDS_check_throw_info((elevation == 0 || elevation == 1) && bisect >= 0 && bisect <= 4,
-                                                 "native mesh setup requires elevation 0/1 and bisection count 0..4"); });
-        std::array<int, 2> derived{elevation, bisect}, expected = derived;
-        MPI_Bcast(expected.data(), int(expected.size()), MPI_INT, 0, mpi.comm);
-        owned.LocalStage(mpi, [&]
-                         { DNDS_check_throw_info(derived == expected, "native mesh derivation options differ across ranks"); });
-        NativePartitionOptions partition{partOpts.metisType, partOpts.metisUfactor, partOpts.metisSeed,
-                                         partOpts.edgeWeightMethod, std::max(partOpts.metisNcuts, 1), 1};
-        owned = NativeMeshPreparation::PartitionOwned(owned, mpi, partition).owned;
-        auto isO2 = [&]
-        {
-            int local = 1;
-            owned.LocalStage(mpi, [&]
-                             {
-                auto info = owned.cellInfo->Read();
-                for (size_t row = 0; row < owned.cellInfo->RowCount(); ++row)
-                    local = local && Elem::Element{info.View()(row, 0).getElemType()}.GetOrder() == 2; });
-            MPI_Allreduce(MPI_IN_PLACE, &local, 1, MPI_INT, MPI_MIN, mpi.comm);
-            return bool(local);
-        };
-        const NativeMeshBuildOptions build{1, true};
-        if (elevation && !isO2())
-            owned = NativeMeshRefinement::ElevateOwned(owned, mpi, build, true).owned;
-        for (int pass = 0; pass < bisect; ++pass)
-        {
-            if (!isO2())
-                owned = NativeMeshRefinement::ElevateOwned(owned, mpi, build, true).owned;
-            owned = NativeMeshRefinement::BisectOwned(owned, mpi, build).owned;
-        }
-        return owned;
-    }
 
     inline std::shared_ptr<const UnstructuredMeshState> DeriveAndPartitionNativeMesh(
         NativeOwnedMeshData owned, const MPIInfo &mpi,
