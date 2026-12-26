@@ -286,7 +286,7 @@ namespace DNDS::ODE
             _nextCoupledStage = 0;
         }
         template <class Copy>
-        void TransferFrom(const DITRMethod &source, State &endpoint, Copy &&copy)
+        void CollectTransfer(const DITRMethod &source, Copy &&copy)
         {
             DNDS_check_throw_info(!source._prepared && source._nextCoupledStage == 0,
                                   "DITR migration requires both corrections and their stopping observation");
@@ -298,15 +298,24 @@ namespace DNDS::ODE
                 copy(_middleRate, source._middleRate);
                 copy(_endRate, source._endRate);
             }
+        }
+        /// Install bindings only after the midpoint and both rates are ready.
+        void PublishTransfer(const DITRMethod &source, State &endpoint)
+        {
+            Discard();
             _time = source._time;
             _dt = source._dt;
             _inverseDt = source._inverseDt;
             _active = source._active;
-            _prepared = false;
-            _nextCoupledStage = 0;
             _middleBinding = Binding(_middle);
             if (_active)
                 _endpointBinding.emplace(endpoint);
+        }
+        template <class Copy>
+        void TransferFrom(const DITRMethod &source, State &endpoint, Copy &&copy)
+        {
+            CollectTransfer(source, copy);
+            PublishTransfer(source, endpoint);
         }
         /// Caller commits its endpoint only after acceptance/publication. No
         /// hidden time/history commit is required for this one-step method.
