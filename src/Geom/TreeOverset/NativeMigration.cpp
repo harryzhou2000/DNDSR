@@ -17,7 +17,7 @@ namespace DNDS::Geom::TreeOverset
         /// local, including for reversed and partially overlapping subgroups.
         std::vector<NativeMigrationResult> Membership(
             const std::shared_ptr<Runtime::CommunicationContext> &coupling,
-            const std::vector<NativeMigrationInput> &inputs, int ghostLayers)
+            const std::vector<NativeMigrationInput> &inputs, int ghostLayers, bool keepRoutes = false)
         {
             const MPIInfo mpi(coupling->Communicator());
             const auto width = inputs.size();
@@ -27,7 +27,7 @@ namespace DNDS::Geom::TreeOverset
             coupling->LocalStage([&]
                                  {
                 DNDS_check_throw_info(width<=INT_MAX/2 && ghostLayers>0,"invalid native migration batch");
-                description=std::to_string(ghostLayers);
+                description=std::to_string(ghostLayers) + "/" + std::to_string(keepRoutes);
                 for(const auto &request:inputs)
                     description+="/"+std::to_string(request.body);
                 results.resize(width);
@@ -82,10 +82,11 @@ namespace DNDS::Geom::TreeOverset
 
     std::vector<NativeMigrationResult> PrepareNativeMigrations(
         const std::shared_ptr<Runtime::CommunicationContext> &coupling, const std::vector<NativeMigrationInput> &inputs,
-        const std::function<void(const char *)> &checkpoint, int ghostLayers)
+        const std::function<void(const char *)> &checkpoint, int ghostLayers,
+        std::vector<Runtime::RowTransferPlan> *cellRoutes)
     {
         DNDS_check_throw_info(coupling, "native overset migration requires a coupling context");
-        auto results = Membership(coupling, inputs, ghostLayers);
+        auto results = Membership(coupling, inputs, ghostLayers, cellRoutes != nullptr);
         const MPIInfo mpi(coupling->Communicator());
         std::vector<Lane> lanes(inputs.size());
         std::vector<uint64_t> moved(inputs.size());
@@ -142,6 +143,34 @@ namespace DNDS::Geom::TreeOverset
                     requests[i].emplace(PreparedMeshTransition::Request{*lane.handle,lane.input,lane.registrations,ghostLayers});
             } });
         auto prepared = PreparedMeshTransition::PrepareBatch(coupling, requests, checkpoint);
+        std::vector<Runtime::RowTransferPlan> routes;
+        if (cellRoutes)
+        {
+            std::vector<Runtime::RowTransferPlan::KnownRows> rows;
+            coupling->LocalStage([&]
+                                 {
+                rows.resize(lanes.size());
+                for (size_t i = 0; i < lanes.size(); ++i)
+                {
+                    auto &slot = rows[i];
+                    slot.send.resize(mpi.size);
+                    slot.receive.resize(mpi.size);
+                    if (!lanes[i].handle) continue;
+                    auto local = prepared.At(i).DescribeParentRows(EntityKind::Cell);
+                    const auto &peers = results[i].domainToCoupling;
+                    DNDS_check_throw_info(local.send.size() == peers.size() && local.receive.size() == peers.size(),
+                                          "native cell migration peer count changed");
+                    slot.sourceRows = local.sourceRows;
+                    slot.destinationRows = local.destinationRows;
+                    slot.dependencies = std::move(local.dependencies);
+                    for (size_t peer = 0; peer < peers.size(); ++peer)
+                    {
+                        slot.send[peers[peer]] = std::move(local.send[peer]);
+                        slot.receive[peers[peer]] = std::move(local.receive[peer]);
+                    }
+                } });
+            routes = Runtime::RowTransferPlan::KnownBatch(coupling, std::move(rows));
+        }
         PreparedMeshTransition::PublishBatch(mpi, prepared);
         for (size_t i = 0; i < lanes.size(); ++i)
             if (lanes[i].handle)
@@ -149,6 +178,8 @@ namespace DNDS::Geom::TreeOverset
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<uint64_t>{moved.data(), moved.size()}, mpi.comm);
         for (size_t i = 0; i < inputs.size(); ++i)
             results[i].movedCells = moved[i];
+        if (cellRoutes)
+            *cellRoutes = std::move(routes);
         return results;
     }
 

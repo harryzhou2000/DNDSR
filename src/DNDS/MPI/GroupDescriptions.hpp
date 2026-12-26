@@ -18,14 +18,22 @@ namespace DNDS::MPI
         std::string bytes;
     };
 
+    enum class GroupAudience
+    {
+        Members,
+        Control
+    };
+
     /// Check one exact, variable-length description per ordered group. Each
     /// group leader supplies its bytes. Nonmembers contribute identities and
     /// compare no payload. This is only for bounded preparation metadata.
     /// Every control rank must have the same previously agreed slot count.
-    /// With a destination, publish the leader's bytes to its members.
+    /// With a destination, publish the leader's bytes to its members or,
+    /// for cross-group protocols, to every participant on control.
     /// Otherwise require byte-for-byte agreement of all members.
     inline void ExchangeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups,
-                                          std::vector<std::string> *destination)
+                                          std::vector<std::string> *destination,
+                                          GroupAudience audience = GroupAudience::Members)
     {
         if (groups.empty())
             return;
@@ -76,7 +84,7 @@ namespace DNDS::MPI
             for(size_t i=0;i<groups.size();++i)
             {
                 const auto &g=groups[i];
-                if(g.members && destination)
+                if(destination && (g.members || audience==GroupAudience::Control))
                     destination->at(i).assign(canonical.begin()+offset, canonical.begin()+offset+size_t(header[4*i+3]));
                 else if(g.members)
                     DNDS_check_throw_info(std::equal(g.bytes.begin(),g.bytes.end(),canonical.begin()+offset,
@@ -90,10 +98,11 @@ namespace DNDS::MPI
         ExchangeGroupDescriptions(control, groups, nullptr);
     }
 
-    inline std::vector<std::string> PublishGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups)
+    inline std::vector<std::string> PublishGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups,
+                                                             GroupAudience audience = GroupAudience::Members)
     {
         std::vector<std::string> result;
-        ExchangeGroupDescriptions(control, groups, &result);
+        ExchangeGroupDescriptions(control, groups, &result, audience);
         return result;
     }
 }

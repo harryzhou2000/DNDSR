@@ -121,6 +121,19 @@ namespace DNDS::Geom
                                                 SurfaceRoutingMode mode = SurfaceRoutingMode::CoarseBoxes,
                                                 SurfaceSearchSettings settings = {},
                                                 std::shared_ptr<Runtime::CommunicationContext> communication = {});
+        struct Input
+        {
+            SurfacePatch surface;
+            Runtime::Array<real> points;
+            Runtime::Array<index> queryIds;
+            SurfaceRoutingMode mode = SurfaceRoutingMode::CoarseBoxes;
+            SurfaceSearchSettings settings = {};
+        };
+        /// Ordered collective search across independent surfaces. Sparse slots
+        /// share bounded request and reply rounds using the smallest selected
+        /// budgets. Dense slots share one replicated geometry exchange.
+        static std::vector<DistributedSurfacePointMap> MatchBatch(
+            MPIInfo mpi, std::vector<Input> inputs, std::shared_ptr<Runtime::CommunicationContext> communication = {});
         index Size() const;
         SurfacePointMatch Get(index iQuery) const;
         void ValidateFor(const SurfacePatch &active) const;

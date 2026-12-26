@@ -75,7 +75,6 @@ namespace DNDS::Geom
         std::optional<Runtime::RowTransferPlan> _cellRows, _boundaryRows;
         std::unordered_set<EntityKind> _recreated;
 
-        Runtime::RowTransferPlan::KnownRows DescribeParentRows(EntityKind kind) const;
         void CheckPublication(const std::shared_ptr<MeshTransitionHandle::Slot> &) const;
         void CommitPublication(MeshTransitionHandle::Slot &) noexcept;
         explicit PreparedMeshTransition(MeshTransitionHandle &handle) : _destination(handle._slot) {}
@@ -140,6 +139,10 @@ namespace DNDS::Geom
         /// Selected/reordered families only: an unchanged family can be absent.
         /// Internal topology and ghost assembly still handle every family.
         const std::unordered_map<EntityKind, PermutationTransfer> &ParentTransfers() const;
+        /// Local sender and receiver lists in domain peer order. For a joint
+        /// plan, translate both lists to the common communicator before
+        /// KnownBatch. Obtain these while the transition is still pending.
+        Runtime::RowTransferPlan::KnownRows DescribeParentRows(EntityKind kind) const;
         /// Authoritative owned-row route, including identity correspondence for
         /// an untouched family. Returns an admitted batch route locally, or
         /// prepares the requested family collectively. Recreated families have

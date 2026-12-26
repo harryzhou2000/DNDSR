@@ -87,6 +87,10 @@ namespace DNDS::Geom
         /// The retained map validates the patch/pose; receivers keep the original
         /// query point and donors evaluate at the projected reference point.
         static DistributedDonorPointRoute FromSurface(DistributedInterfacePointMap map);
+        /// Match donor identities for an ordered set of independent patches
+        /// with one sparse request route. Input maps share the coupling order.
+        static std::vector<DistributedDonorPointRoute> FromSurfaces(
+            const std::shared_ptr<Runtime::CommunicationContext> &context, std::vector<DistributedInterfacePointMap> maps);
 
         void Validate() const;
         void ValidateFor(const std::shared_ptr<const void> &publication, DonorRouteIdentity identity) const;

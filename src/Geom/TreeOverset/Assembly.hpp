@@ -799,11 +799,12 @@ namespace DNDS::Geom::TreeOverset
         /// it must not enter collectives or mutate source publications.
         static Assembly Prepare(SpatialOverlay<dim> overlay, AssemblyMargins margins,
                                 const std::function<void(const char *)> &checkpoint = {}, const Assembly *previous = nullptr,
-                                bool reuseSearchCache = true, const RestoreMask &restore = {})
+                                bool reuseSearchCache = true, const RestoreMask &restore = {},
+                                const std::vector<Runtime::RowTransferPlan> &foregroundMigration = {})
         {
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 1>{bool(restore)});
+            Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(restore), foregroundMigration.size()});
             DNDS_check_throw_info(!restore || !previous, "cannot replay an assembly and advance it simultaneously");
             const bool sameTree = reuseSearchCache && previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity();
             const bool buildGap = margins.foregroundPolicy == ForegroundPolicy::Staircase || margins.buildErodedPermission;
@@ -890,7 +891,8 @@ namespace DNDS::Geom::TreeOverset
                 result->deferredForeground = FilterForegroundGains(previous->Overlay(), previous->_state->foregroundActive,
                                                                    previous->_state->backgroundActive, result->overlay,
                                                                    result->foregroundActive, margins.handoff, result->counters.handoff,
-                                                                   ForegroundDeferralHistory{previous->DeferredForegroundRows(), result->repeatedDeferredForeground});
+                                                                   ForegroundDeferralHistory{previous->DeferredForegroundRows(), result->repeatedDeferredForeground},
+                                                                   foregroundMigration);
             std::optional<AcceptedMask> saved;
             if (restore)
             {

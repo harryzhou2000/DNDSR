@@ -133,10 +133,13 @@ namespace DNDS::Geom::TreeOverset
         const NativeFieldBundle &fields;
         const std::vector<int> &targets;
     };
+    /// If requested on every rank, retain one cell route per slot on the
+    /// coupling context, including empty peers for nonmembers.
     std::vector<NativeMigrationResult> PrepareNativeMigrations(
         const std::shared_ptr<Runtime::CommunicationContext> &coupling,
         const std::vector<NativeMigrationInput> &inputs,
-        const std::function<void(const char *)> &checkpoint = {}, int ghostLayers = 1);
+        const std::function<void(const char *)> &checkpoint = {}, int ghostLayers = 1,
+        std::vector<Runtime::RowTransferPlan> *cellRoutes = nullptr);
 
     /// Agree the body communicator membership before entering domain-only
     /// collectives. Returns the domain-to-coupling map on every coupling rank.

@@ -191,13 +191,27 @@ namespace DNDS::Geom
     DistributedDonorPointRoute DistributedDonorPointRoute::FromSurface(DistributedInterfacePointMap map)
     {
         const auto context = map.Context();
-        std::shared_ptr<const DistributedInterfacePointMap> retained;
-        std::optional<EntitySpace> donors;
-        std::vector<DonorPointMatch> matches;
+        auto routes = FromSurfaces(context, {std::move(map)});
+        return std::move(routes.front());
+    }
+
+    std::vector<DistributedDonorPointRoute> DistributedDonorPointRoute::FromSurfaces(
+        const std::shared_ptr<R::CommunicationContext> &context, std::vector<DistributedInterfacePointMap> maps)
+    {
+        DNDS_check_throw_info(context, "surface donor routes require a coupling context");
+        std::vector<Input> inputs;
         context->LocalStage([&]
                             {
+            inputs.reserve(maps.size());
+            for (auto &map:maps)
+            {
             map.Validate();
-            retained = std::make_shared<const DistributedInterfacePointMap>(std::move(map));
+            int order=MPI_UNEQUAL;
+            MPI_Comm_compare(context->Communicator(),map.Context()->Communicator(),&order);
+            DNDS_check_throw_info(order==MPI_IDENT || order==MPI_CONGRUENT,"surface donor map has a different peer order");
+            auto retained = std::make_shared<const DistributedInterfacePointMap>(std::move(map));
+            std::optional<EntitySpace> donors;
+            std::vector<DonorPointMatch> matches;
             if (retained->HasLocalDonor()) donors = retained->Donor().Cells();
             matches.reserve(size_t(retained->Size()));
             for (index row = 0; row < retained->Size(); ++row)
@@ -205,10 +219,12 @@ namespace DNDS::Geom
                 const auto match = retained->Get(row);
                 matches.push_back({match.geometry.queryId, match.donorRank, match.donorOwnedCell, match.donorCellOriginalId,
                     match.geometry.queryPoint, match.geometry.donorPoint, DonorPointKind::SurfaceProjection, std::nullopt});
-            } });
-        return Prepare(context, std::move(donors), std::move(matches), retained->Publication(), [retained]
+            }
+            inputs.push_back({std::move(donors), std::move(matches), retained->Publication(), [retained]
                        { retained->Validate(); }, [retained](index cell)
-                       { return retained->Donor().OriginalCellId(cell); }, {}, false);
+                       { return retained->Donor().OriginalCellId(cell); }, {}, false});
+            } });
+        return PrepareBatch(context, std::move(inputs));
     }
 
     void DistributedDonorPointRoute::Validate() const

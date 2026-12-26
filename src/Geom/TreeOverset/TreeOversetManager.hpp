@@ -116,6 +116,7 @@ namespace DNDS::Geom::TreeOverset
             OversetSettings settings;
             std::vector<NativeForeground> foreground;
             std::vector<std::optional<ForegroundSnapshot>> snapshots;
+            bool foregroundIdsVerified = false;
             Assembly<dim> assembly;
             MotionInterval<dim> interval;
             Cartesian::CartesianTreeMesh<dim> cartesian;
@@ -213,6 +214,7 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<const EpochState> _source;
             std::shared_ptr<const void> _sourceConsumer, _consumer;
             std::shared_ptr<EpochState> _candidate;
+            std::vector<Runtime::RowTransferPlan> _foregroundMigration;
             std::vector<std::function<void()>> _sourceGuards, _candidateGuards;
             std::function<void()> _consumerValidation;
             bool _terminal = false;
@@ -227,6 +229,13 @@ namespace DNDS::Geom::TreeOverset
             /// Only destruction is supported on the moved-from handle.
             PreparedOversetUpdate(PreparedOversetUpdate &&) noexcept = default;
             PreparedOversetUpdate &operator=(PreparedOversetUpdate &&) = delete;
+            /// Empty for retained ownership. The candidate's recut routes
+            /// are needed only until the consumer finishes preparing remap.
+            const std::vector<Runtime::RowTransferPlan> &ForegroundMigration() const
+            {
+                DNDS_check_throw_info(!_terminal && _candidate, "overset update is not pending");
+                return _foregroundMigration;
+            }
             AssemblyEpoch Candidate() const
             {
                 DNDS_check_throw_info(!_terminal && _candidate, "overset update is not pending");
@@ -285,6 +294,7 @@ namespace DNDS::Geom::TreeOverset
                 // schema/field checks and cross-rank readiness precede it.
                 destination->current = std::move(publication);
                 _terminal = true;
+                _foregroundMigration.clear();
                 return AssemblyEpoch(_candidate, _consumer);
             }
             void Discard()
@@ -294,6 +304,7 @@ namespace DNDS::Geom::TreeOverset
                                      { DNDS_check_throw_info(!_terminal, "overset update is already terminal"); });
                 _terminal = true;
                 _candidate.reset();
+                _foregroundMigration.clear();
                 _consumer.reset();
                 _consumerValidation = {};
                 _sourceGuards.clear();
@@ -482,6 +493,10 @@ namespace DNDS::Geom::TreeOverset
             };
             auto snapshots = capture();
             check("captured");
+            // Native publication may only have checked ghost IDs. Do the
+            // global check once for an advancing group, including on resume.
+            if (source && !source->foregroundIdsVerified && !foreground.empty())
+                HandoffDetail::ValidateIdentities(context, source->assembly.Overlay().Owned());
             OversetUpdateCounters counters;
             const bool needsEdgeBalance = dim == 3 && settings.margins.foregroundPolicy != ForegroundPolicy::Staircase;
             if (size)
@@ -578,7 +593,8 @@ namespace DNDS::Geom::TreeOverset
                 auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry);
                 check("overlay");
                 auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr, true,
-                                                     resume ? resume->masks : typename Assembly<dim>::RestoreMask{});
+                                                     resume ? resume->masks : typename Assembly<dim>::RestoreMask{},
+                                                     prepared._foregroundMigration);
                 counters.overlays.push_back(result.Overlay().Counters());
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;
@@ -616,7 +632,8 @@ namespace DNDS::Geom::TreeOverset
                         if(snapshots[body]) targets[body]=NativeForegroundTargets(proposal,*snapshots[body]);
                         requests.push_back({body,foreground[body].mesh,foreground[body].fields,targets[body]});
                     } });
-                auto migrated = PrepareNativeMigrations(context, requests, {}, settings.ghostLayers);
+                auto migrated = PrepareNativeMigrations(context, requests, {}, settings.ghostLayers,
+                                                        source ? &prepared._foregroundMigration : nullptr);
                 for (size_t body = 0; body < foreground.size(); ++body)
                 {
                     foreground[body].mesh = std::move(migrated[body].mesh);
@@ -653,6 +670,7 @@ namespace DNDS::Geom::TreeOverset
                 prepared._candidate = std::make_shared<EpochState>(prepared._identity, id, std::move(settings), std::move(foreground),
                                                                  std::move(snapshots), std::move(assembly), std::move(interval), background);
                 auto &next = *prepared._candidate;
+                next.foregroundIdsVerified = bool(source);
                 next.before = proposal.Current(); next.accepted = std::move(metrics); next.decision = decision;
                 next.migration = decision.action == PartitionAction::Repartition ? proposal.Migration() : MigrationEstimate{};
                 next.lastMigration = !resume && decision.action == PartitionAction::Repartition ? std::optional<uint64_t>(id) : last;

@@ -1172,10 +1172,12 @@ namespace DNDS::Runtime
             _state->Preflight(valid && idle && _state->plan->route.Valid() &&
                                   placed(_state->source) && placed(_state->destination),
                               "transfer access/stream preflight failed on a rank", posting);
-            auto retained = _state;
             try
             {
-                emptyEngine->Submit(stream, [retained](ExecutionContext) {});
+                // An empty transfer needs only a stream marker. Capturing the
+                // MPI binding could retire the last request and tag from a
+                // compute worker if a later batch member rejects admission.
+                emptyEngine->Submit(stream, [](ExecutionContext) {});
                 TransferOperation result;
                 result._nativeCompletion = std::make_shared<StreamEvent>(stream.Record());
                 return result;

@@ -195,6 +195,16 @@ The grouped migration accepts explicit target ranks independently of this
 provider. In particular, moving TreeOverset supplies its joint space-filling
 curve cut directly. The scalar `PartitionOwned` wraps the same grouped path.
 
+`PreparedMeshTransition::Batch::PrepareParentRows` retains the sender
+offsets computed during migration and checks the corresponding cell and
+boundary routes together. Call it while the source and detached destination
+are both valid. `CellRows(slot)` then lends the admitted route to the
+numerical migration controller. Peers are numbered in the mesh group,
+including when that group reverses the order of the control ranks.
+Unchanged families still need a valid identity or local permutation.
+A recreated parent without a one-to-one correspondence cannot be replayed
+with this operation.
+
 For an entire construction pipeline use `ReadNativeCGNSOwned` or
 `ReadNativeOpenFOAMOwned`, `NativeMeshPreparation::PartitionOwned`, optional
 `NativeMeshRefinement::{ElevateOwned,BisectOwned}`,
@@ -766,3 +776,25 @@ Its native read view can report neighbors outside this limited closure as
 unavailable. An operator requiring a complete star must prepare it before
 taking the read lease. A physical absence and an unavailable remote row
 have different encodings.
+
+## Coordinating surface queries and foreground handoff
+
+`DistributedInterfacePointMap::MatchBatch` accepts ordered patches on
+one coupling communicator. A process can supply an empty point table
+and can omit a nonlocal donor. Query IDs need only be unique within their
+local slot. Sparse slots share the coarse-box gather and receiver credits.
+The smallest requested budgets apply to the shared sparse exchange.
+Explicit all-gather slots retain their replicated geometry behavior.
+The receiver arbitrates all proposals within each slot before requesting
+the selected elements' metadata. `DistributedDonorPointRoute::FromSurfaces`
+then verifies donor identities and prepares a return route per patch.
+The single-map entry points run the same sequence with one slot.
+
+For a native foreground recut, retain the sender order and translate peers
+to the coupling rank order while the source and destination are both alive.
+This provides the material row map for activity handoff. A replacement
+without that provenance needs the sparse join on body and persistent cell
+ID. An unchanged order can use a local map once identity is established.
+The resulting activity transfer carries bits for the participating bodies.
+It precedes the decision that can admit a new active row. Solver mean and
+history transfers consume the finalized support separately.

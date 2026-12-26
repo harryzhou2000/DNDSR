@@ -625,6 +625,96 @@ TEST_CASE("Two distributed recuts use independent leader maps and preserve both 
     }
 }
 
+TEST_CASE("Foreground routes retain reversed disjoint groups with empty members across opposing recuts")
+{
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm comm[2] = {MPI_COMM_NULL, MPI_COMM_NULL};
+    for (int b = 0; b < 2; ++b)
+    {
+        // On four ranks use disjoint {2,0}, {3,1}. Extra ranks only serve
+        // coupling operations. On two ranks include a single-rank body.
+        const bool member = world.size < 4 ? (b == 0 || world.rank == 0) : (world.rank == b || world.rank == b + 2);
+        MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, -world.rank, &comm[b]);
+    }
+    {
+        NativeFixture current[2];
+        for (int b = 0; b < 2; ++b)
+            if (comm[b] != MPI_COMM_NULL)
+                current[b] = Fixture(DNDS::MPIInfo(comm[b]));
+        for (int phase = 0; phase < 2; ++phase)
+        {
+            std::vector<O::NativeMigrationInput> slots;
+            std::vector<int> targets[2];
+            for (int b = 0; b < 2; ++b)
+            {
+                if (const auto &mesh = current[b].mesh)
+                    for (DNDS::index row = 0; row < mesh->NumCell(); ++row)
+                    {
+                        const auto id = mesh->OriginalEntityId(G::EntityKind::Cell, row);
+                        const int low = world.size < 4 ? 0 : b;
+                        const int high = world.size < 4 ? (b ? 0 : world.size - 1) : b + 2;
+                        targets[b].push_back((id + phase) % 2 ? low : high);
+                    }
+                slots.push_back({uint64_t(b), current[b].mesh, current[b].fields, targets[b]});
+            }
+            std::vector<R::RowTransferPlan> routes;
+            const auto moved = O::PrepareNativeMigrations(coupling, slots, {}, 1, &routes);
+            REQUIRE(routes.size() == 2);
+            std::vector<O::MaterialCell> from(1), to(2);
+            from[0].role = to[0].role = to[1].role = O::MaterialRole::Solid;
+            const auto append = [](auto &cells, const auto &mesh, int b)
+            {
+                if (!mesh)
+                    return;
+                for (DNDS::index i = 0; i < mesh->NumCell(); ++i)
+                {
+                    auto &cell = cells.emplace_back();
+                    cell.body = uint32_t(b);
+                    cell.persistentId = mesh->OriginalEntityId(G::EntityKind::Cell, i);
+                }
+            };
+            for (int b = 0; b < 2; ++b)
+            {
+                append(from, current[b].mesh, b);
+                append(to, moved[b].mesh, b);
+            }
+            const auto flags = [](const auto &cells, int step)
+            {
+                return R::BuildArrayRows<uint8_t>(cells.size(), [](size_t)
+                                                  { return 1; }, [&](size_t i, auto row)
+                                                  { row[0] = (cells[i].persistentId + cells[i].body + step) % 3 == 0; }, 1);
+            };
+            const auto before = flags(from, 0), after = flags(to, 1);
+            const auto changes = O::HandoffDetail::Transitions(coupling, 2, from, before.Read(), to, after.Read(), routes);
+            for (int b = 0; b < 2; ++b)
+            {
+                const auto &change = changes[b];
+                const auto &old = current[b].mesh;
+                const auto &next = moved[b].mesh;
+                CHECK(change.route.SourceRows() == (old ? old->NumCell() : 0));
+                CHECK(change.route.DestinationRows() == (next ? next->NumCell() : 0));
+                std::vector<DNDS::index> gains, losses;
+                if (old)
+                {
+                    for (DNDS::index i = 0; i < old->NumCell(); ++i)
+                        if ((old->OriginalEntityId(G::EntityKind::Cell, i) + b) % 3 == 0)
+                            losses.push_back(i);
+                    for (DNDS::index i = 0; i < next->NumCell(); ++i)
+                        if ((next->OriginalEntityId(G::EntityKind::Cell, i) + b + 1) % 3 == 0)
+                            gains.push_back(i);
+                    CheckFields({next, moved[b].fields});
+                }
+                CHECK(change.gained == gains);
+                CHECK(change.lost == losses);
+                current[b] = {next, moved[b].fields};
+            }
+        }
+    }
+    for (auto &group : comm)
+        if (group != MPI_COMM_NULL)
+            MPI_Comm_free(&group);
+}
+
 TEST_CASE("Native migration checks every schema and reserves all destinations before publication")
 {
     using Transition = G::PreparedMeshTransition;
@@ -1005,6 +1095,53 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
             const auto sent = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(donors.Counters().sentBytes, world.comm);
             const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(donors.Counters().receivedBytes, world.comm);
             CHECK(sent == received);
+            if (lambda == .5)
+            {
+                // One requester, with every other rank still serving. Limit a
+                // round to one reply and compare with the unrestricted search.
+                const auto samples = layout.QueriesAt(lambda);
+                const int requester = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(
+                    samples.empty() ? world.size : world.rank, world.comm);
+                REQUIRE(requester < world.size);
+                std::vector<O::VolumeQuery> queries;
+                constexpr DNDS::index firstId = (DNDS::index(1) << 54) + 1;
+                if (world.rank == requester)
+                    for (size_t i = 0; i < 3; ++i)
+                    {
+                        queries.push_back(samples[i % samples.size()]);
+                        queries.back().id = firstId + DNDS::index(i);
+                    }
+                constexpr size_t reply = 6 * sizeof(DNDS::index) + 4 * sizeof(DNDS::real);
+                const auto batch = O::VolumeDonorPlan<2>::Prepare(active, std::move(queries), lambda, 101, layout.Id(),
+                                                                  65536, true, 65536 + 3 * sizeof(DNDS::index), reply);
+                CHECK(batch.Counters().traffic.rounds >= 3);
+                CHECK(batch.Counters().traffic.peakRequests <= 1);
+                CHECK(batch.Counters().traffic.peakServed <= 1);
+                CHECK(batch.Counters().traffic.peakReplyBytes <= reply);
+                REQUIRE(batch.Locations().size() == (world.rank == requester ? 3 : 0));
+                REQUIRE(batch.Routes().size() == 2);
+                std::array<DNDS::index, 2> used{};
+                for (size_t i = 0; i < batch.Locations().size(); ++i)
+                {
+                    const auto &expected = donors.Locations().at(i % samples.size());
+                    const auto &got = batch.Locations()[i];
+                    REQUIRE(got.donorDomain == expected.donorDomain);
+                    const auto match = batch.Routes()[got.donorDomain].Get(used[got.donorDomain]++);
+                    CHECK(match.queryId == firstId + DNDS::index(i));
+                    CHECK(match.donorCellId == expected.match.donorCellId);
+                    CHECK(match.donorOwnedCell == expected.match.donorOwnedCell);
+                    CHECK(match.donorRank == expected.match.donorRank);
+                    CHECK(match.donorPoint == expected.match.donorPoint);
+                    CHECK(match.coordinateError == expected.match.coordinateError);
+                }
+                for (size_t lane = 0; lane < used.size(); ++lane)
+                {
+                    const auto &route = batch.Routes()[lane];
+                    CHECK(route.Size() == used[lane]);
+                    CHECK_FALSE(route.HostOnly());
+                    CHECK((route.Identity() == G::DonorRouteIdentity{lane, epoch.Id(), 101, layout.Id()}));
+                }
+            }
         }
         CHECK_THROWS(O::FaceSamplingLayout<2>::Build(active, 18, [](auto, const auto &, auto)
                                                      { return std::vector<O::FacialSamplePoint>{}; }));
@@ -1148,7 +1285,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CHECK(manager.Current()->Publication() == final.Publication());
 }
 
-static void CheckSeparatingForegrounds(O::CompetitionMode mode)
+static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = false)
 {
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 5, D::SfcOrdering::Morton);
@@ -1160,6 +1297,7 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode)
     O::OversetSettings settings;
     settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 4096};
     settings.margins.handoff.mode = mode;
+    settings.forceIntervalPartition = recut;
     if (mode != O::CompetitionMode::Disabled)
         settings.margins.handoff.nextGapError = .125;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
@@ -1182,6 +1320,7 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode)
     const std::vector<std::vector<int32_t>> zones(2, {G::BC_ID_DEFAULT_FAR});
     const auto source = O::ActiveAssembly<2>::Build(first.Commit(false), zones);
     auto pending = manager.PrepareNext(motion, 2);
+    CHECK(pending.ForegroundMigration().size() == (recut ? 2u : 0u));
     const auto destination = O::ActiveAssembly<2>::Build(pending.Candidate(), zones);
     const O::OversetTransition<2> transition(pending, source, destination);
     uint64_t gains = 0;
@@ -1190,12 +1329,31 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode)
         const auto &change = transition.Foreground()[body];
         const auto before = source.Foreground()[body]->AcquireRead();
         const auto after = destination.Foreground()[body]->AcquireRead();
-        const auto &snapshot = *destination.AssemblyEpoch().Snapshots()[body];
-        for (size_t row = 0; row < snapshot.cells.size(); ++row)
+        const auto &old = source.AssemblyEpoch().Snapshots()[body]->cells;
+        const auto &next = destination.AssemblyEpoch().Snapshots()[body]->cells;
+        // Independent tiny oracle indexed by fixture ID, never by ownership.
+        std::array<int, 64> activity{};
+        for (size_t row = 0; row < old.size(); ++row)
+            activity.at(old[row].persistentId - 100) = before.HostView().IsActive(row);
+        for (size_t row = 0; row < next.size(); ++row)
+            activity.at(next[row].persistentId - 100 + 32) = after.HostView().IsActive(row);
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(activity, world.comm);
+        const auto ids = R::BuildArrayRows<DNDS::index>(old.size(), [](size_t)
+                                                        { return 1; }, [&](size_t i, auto out)
+                                                        { out[0] = old[i].persistentId; }, 1);
+        const auto transferred = G::Setup::Transfer(change.route, ids);
+        const auto read = transferred.Read();
+        for (size_t row = 0; row < next.size(); ++row)
         {
-            const bool oldActive = before.HostView().IsActive(row);
+            CHECK(read.View()(row, 0) == next[row].persistentId);
+            const bool oldActive = activity.at(next[row].persistentId - 100);
             const bool newActive = after.HostView().IsActive(row);
             CHECK(std::binary_search(change.gained.begin(), change.gained.end(), DNDS::index(row)) == (newActive && !oldActive));
+        }
+        for (size_t row = 0; row < old.size(); ++row)
+        {
+            const bool oldActive = before.HostView().IsActive(row);
+            const bool newActive = activity.at(old[row].persistentId - 100 + 32);
             CHECK(std::binary_search(change.lost.begin(), change.lost.end(), DNDS::index(row)) == (oldActive && !newActive));
         }
         gains += change.gained.size();
@@ -1235,6 +1393,7 @@ TEST_CASE("Separating foregrounds recover material rows through the old backgrou
 {
     CheckSeparatingForegrounds(O::CompetitionMode::Disabled);
     CheckSeparatingForegrounds(O::CompetitionMode::Observe);
+    CheckSeparatingForegrounds(O::CompetitionMode::Observe, true);
     CheckSeparatingForegrounds(O::CompetitionMode::Suppress);
 }
 

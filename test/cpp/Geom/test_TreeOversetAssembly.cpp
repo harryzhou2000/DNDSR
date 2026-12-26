@@ -259,6 +259,17 @@ TEST_CASE("Competition suppression prevents foreign-only takeover across FG migr
         O::HandoffCounters counts;
         O::HandoffSettings observe;
         observe.mode = Mode::Observe;
+        CHECK_NOTHROW(O::HandoffDetail::ValidateIdentities(ctx, old.Owned()));
+        auto duplicate = old.Owned();
+        if (mpi.rank == mpi.size - 1)
+            duplicate.push_back(material.front());
+        CHECK_THROWS(O::HandoffDetail::ValidateIdentities(ctx, duplicate));
+        auto changed = next.Owned();
+        for (auto &cell : changed)
+            if (cell.body == 0 && cell.persistentId == 0)
+                cell.persistentId = INT64_MAX;
+        const auto invalid = O::SpatialOverlay<2>::Build(nextTree, {}, std::move(changed), {0, 0}, 3);
+        CHECK_THROWS(O::FilterForegroundGains(old, inactive, unavailable, invalid, gains, observe, counts));
         auto held = O::FilterForegroundGains(old, inactive, unavailable, next, gains, observe, counts,
                                              O::ForegroundDeferralHistory{prior, repeated});
         CHECK(Sum(held.size()) == 144);
