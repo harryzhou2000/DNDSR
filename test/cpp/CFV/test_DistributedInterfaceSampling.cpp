@@ -147,6 +147,37 @@ TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the 
     auto otherTime = identity;
     ++otherTime.time;
     CHECK_THROWS(route.ValidateFor(publication, otherTime));
+    {
+        using Route = G::DistributedDonorPointRoute;
+        auto reverse = matches;
+        std::reverse(reverse.begin(), reverse.end());
+        // Duplicate query IDs across lanes are independent. Include a
+        // deliberately empty lane between two nonempty directions.
+        const auto lanes = Route::PrepareBatch(context, {{cells, matches, publication, validate, originalId, identity},
+                                                         {cells, {}, publication, validate, originalId, identity},
+                                                         {cells, reverse, publication, validate, originalId, otherTime}});
+        REQUIRE(lanes.size() == 3);
+        CHECK(lanes[1].Size() == 0);
+        CHECK(lanes[1].DonorQueryCells().RowCount() == 0);
+        const auto reference = Route::Prepare(context, cells, reverse, publication, validate, originalId, otherTime);
+        for (size_t lane : {0u, 2u})
+        {
+            const auto &single = lane ? reference : route;
+            const auto &merged = lanes.at(lane);
+            CHECK(single.Identity() == merged.Identity());
+            CHECK(single.ReturnRoute().SendRows() == merged.ReturnRoute().SendRows());
+            CHECK(single.ReturnRoute().ReceiveRows() == merged.ReturnRoute().ReceiveRows());
+            const auto oldCells = single.DonorQueryCells().Read(), newCells = merged.DonorQueryCells().Read();
+            const auto oldPoints = single.DonorQueryPoints().Read(), newPoints = merged.DonorQueryPoints().Read();
+            REQUIRE(single.DonorQueryCells().RowCount() == merged.DonorQueryCells().RowCount());
+            for (I i = 0; i < single.DonorQueryCells().RowCount(); ++i)
+            {
+                CHECK(oldCells.View()(i, 0) == newCells.View()(i, 0));
+                for (int axis = 0; axis < 3; ++axis)
+                    CHECK(oldPoints.View()(i, axis) == newPoints.View()(i, axis));
+            }
+        }
+    }
     CHECK_THROWS(route.ValidateFor(std::make_shared<const int>(0), identity));
     {
         auto buffer = route.DonorQueryPoints();

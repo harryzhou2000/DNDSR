@@ -626,6 +626,44 @@ TEST_CASE("Typed binding rejects same-size arithmetic schema confusion")
     CHECK(destination.Storage().IsIdle());
 }
 
+TEST_CASE("Known route batches validate each slot even when aggregate counts agree")
+{
+    int size = 0, rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const auto context = std::make_shared<CommunicationContext>(MPI_COMM_WORLD);
+    using Rows = RowTransferPlan::KnownRows;
+    std::vector<Rows> batch(3);
+    for (auto &lane : batch)
+    {
+        lane.sourceRows = lane.destinationRows = 2;
+        lane.send.resize(size);
+        lane.receive.resize(size);
+    }
+    const auto source = (rank + size - 1) % size;
+    const auto target = (rank + 1) % size;
+    batch[0].send[target] = {1, 0};
+    batch[0].receive[source] = {1, 1};
+    batch[2].send[target] = {0};
+    batch[2].receive[source] = {1};
+    const auto plans = RowTransferPlan::KnownBatch(context, batch);
+    REQUIRE(plans.size() == 3);
+    CHECK(plans[0].HasCollisions());
+    CHECK_FALSE(plans[0].Reverse().HasCollisions());
+    CHECK(plans[1].SendRows()[target].empty());
+    CHECK(plans[2].ReceiveRows()[source] == batch[2].receive[source]);
+    if (rank == 0)
+        std::swap(batch[0].receive, batch[2].receive);
+    CHECK_THROWS(RowTransferPlan::KnownBatch(context, batch));
+    if (size > 1)
+    {
+        if (rank == 0)
+            batch.pop_back();
+        CHECK_THROWS(RowTransferPlan::KnownBatch(context, batch));
+    }
+    CHECK(RowTransferPlan::KnownBatch(context, {}).empty());
+}
+
 TEST_CASE("Sender ordering derives a checked route without changing peer row correspondence")
 {
     int rank = 0, size = 0;

@@ -53,6 +53,25 @@ namespace DNDS::Runtime
         static RowTransferPlan Known(std::shared_ptr<CommunicationContext> context, index sourceRows, index destinationRows,
                                      std::vector<std::vector<index>> send, std::vector<std::vector<index>> receive,
                                      std::vector<VersionStamp> dependencies = {});
+        /// Independent peer relations sharing a matching namespace. Peer
+        /// indices and source/destination row numbers are local to each slot.
+        struct KnownRows
+        {
+            index sourceRows = 0, destinationRows = 0;
+            std::vector<std::vector<index>> send, receive;
+            std::vector<VersionStamp> dependencies;
+        };
+        /// Construct a common ordered set of routes, including empty slots.
+        /// Exchange one vector of counts per peer, preserving the checks and
+        /// collision semantics of Known. Concurrent payloads need unique tags.
+        static std::vector<RowTransferPlan> KnownBatch(std::shared_ptr<CommunicationContext> context,
+                                                       std::vector<KnownRows> rows);
+
+    private:
+        static std::vector<RowTransferPlan> BuildKnown(std::shared_ptr<CommunicationContext>,
+                                                       std::vector<KnownRows>, bool single);
+
+    public:
         RowTransferPlan Reverse() const;
         /// Collective schedule derivation for a complete source permutation.
         /// Every source row must occur exactly once across the send lists.

@@ -369,11 +369,13 @@ namespace DNDS::Cauchy
             {
                 const auto &epoch = frame.active.AssemblyEpoch();
                 const size_t bodies = ids.size() - 1;
-                std::vector<VolumeConnection> result;
+                using Route = Geom::DistributedDonorPointRoute;
+                std::vector<Route::Input> inputs;
+                placement.ControlContext()->LocalStage([&]
+                                                       {
                 for (size_t i = 0; i < lanes.size(); ++i)
                 {
                     const size_t donor = i % 2 ? bodies : i / 2;
-                    const size_t receiver = i % 2 ? i / 2 : bodies;
                     std::optional<Geom::EntitySpace> cells;
                     if (donor == bodies)
                     {
@@ -382,11 +384,18 @@ namespace DNDS::Cauchy
                     }
                     else if (frame.active.Foreground()[donor])
                         cells = frame.active.Foreground()[donor]->Cells();
-                    auto route = Geom::DistributedDonorPointRoute::Prepare(placement.ControlContext(), std::move(cells), std::move(lanes[i].matches), plan, [plan]
+                    inputs.push_back({std::move(cells), std::move(lanes[i].matches), plan, [plan]
                                                                            { plan->Donors().Validate(); }, [epoch, donor, bodies](index cell)
                                                                            { return donor == bodies ? epoch.BackgroundCells().OwnedRouteCellId(cell)
-                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), O::RealBits(time), i + 1}, false);
-                    result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(route)});
+                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), O::RealBits(time), i + 1}, false});
+                } });
+                auto routes = Route::PrepareBatch(placement.ControlContext(), std::move(inputs));
+                std::vector<VolumeConnection> result;
+                for (size_t i = 0; i < lanes.size(); ++i)
+                {
+                    const size_t donor = i % 2 ? bodies : i / 2;
+                    const size_t receiver = i % 2 ? i / 2 : bodies;
+                    result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(routes[i])});
                 }
                 return result;
             }
