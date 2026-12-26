@@ -148,3 +148,13 @@ names include their source line and column. Capture initializers execute
 in the enclosing scope. The conservative callback edge keeps an enclosing
 root responsible for reviewing the body, even when the registration site
 is opaque. A callback edge does not establish invocation or timing.
+
+For a fixed sequence over a runtime set of meshes, prefer named methods
+bound as non-type template arguments, for example
+`each<&Mesh::Prepare>(meshes, count)`. The instantiated call
+`(meshes[i].*Method)()` exposes the target to the checker. The
+`communication_tests/phases.cpp` fixture checks a pack of such methods
+and a cross-file violation. A pointer supplied as an ordinary argument
+to a function template or retrieved from a runtime callback list remains
+indirect. Strict mode rejects those unknown edges. Audit communication
+order and completion separately from the local call graph.

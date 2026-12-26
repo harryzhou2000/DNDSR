@@ -23,6 +23,19 @@ assert r.returncode == 0, (r.stdout, r.stderr)
 assert 'EFFECT ' not in r.stdout and 'UNKNOWN ' not in r.stdout, r.stdout
 r = run('--fail-on-findings', '--root-filter=compare_groups')
 assert r.returncode == 0 and 'ROOT ' in r.stdout, (r.stdout, r.stderr)
+phases = str(pathlib.Path(root) / 'phases.cpp')
+def check_phase(name):
+    return subprocess.run([exe, '--annotated-only', '--fail-on-findings',
+                           '--root-filter=' + name, phases, b, '--', '-std=c++17'],
+                          text=True, capture_output=True)
+r = check_phase('clean_phases')
+assert r.returncode == 0 and 'findings=0' in r.stdout, (r.stdout, r.stderr)
+r = check_phase('leaking_phases')
+assert r.returncode == 1 and 'EFFECT ' + b + ':2:' in r.stdout, (r.stdout, r.stderr)
+assert 'Mesh::hidden_post' in r.stdout and 'MPI_Allreduce' in r.stdout, r.stdout
+for root_name in ('dynamic_list', 'pointer_argument'):
+    r = check_phase(root_name)
+    assert r.returncode == 1 and 'indirect/callback dispatch' in r.stdout, (r.stdout, r.stderr)
 r = run()
 assert r.returncode == 0, (r.stdout, r.stderr)
 r = run('--annotated-only', '--additional-root=register_callback::lambda@',
