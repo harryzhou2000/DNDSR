@@ -233,13 +233,17 @@ namespace DNDS::Cauchy
         return Agree(std::move(outcome), "time-group completion");
     }
 
-    StepResult StageCoordinator::PrepareStandalone(real dt)
+    StepResult StageCoordinator::PrepareStandalone(real dt, const PolicyAdapter &adapt)
     {
         DNDS_check_throw_info(_single, "expected standalone stage controller");
         uint64_t trial = 0;
         return Run(dt, trial, [](const DomainStageGroup &) {}, [&](auto &sessions, const DomainStageGroup &)
                    {
-                       SolveNonlinear(*sessions.front(), &Spatial());
+                       NonlinearSolveGroup group;
+                       group.spatial=&Spatial();
+                       group.domains.emplace_back(*sessions.front());
+                       if (adapt) group.policy=adapt(sessions.front()->Policy().Descriptor());
+                       SolveNonlinearGroup(group);
                        return false; });
     }
 

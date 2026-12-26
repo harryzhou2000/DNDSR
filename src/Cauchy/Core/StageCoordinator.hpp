@@ -5,6 +5,8 @@
 
 namespace DNDS::Cauchy
 {
+    class UpdatePolicy;
+    struct UpdatePolicyDescriptor;
     /// Own the physical stage cursor and the agreements between stages.
     /// Slots follow simulation order even on a control-only rank. Always
     /// reload the domain from its slot after a solve that may redistribute.
@@ -86,6 +88,10 @@ namespace DNDS::Cauchy
             return {};
         }
 
-        StepResult PrepareStandalone(real dt);
+        /// A language frontend may supply a different implementation of
+        /// the configured policy. Native group admission still verifies its
+        /// descriptor, and all rate, retry and publication phases stay shared.
+        using PolicyAdapter = std::function<std::shared_ptr<const UpdatePolicy>(const UpdatePolicyDescriptor &)>;
+        StepResult PrepareStandalone(real dt, const PolicyAdapter &adapt = {});
     };
 }

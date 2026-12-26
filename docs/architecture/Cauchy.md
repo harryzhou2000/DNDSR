@@ -19,6 +19,16 @@ each local membership. Its prepared geometry exposes either an unstructured
 mesh or a Cartesian tree. FV and reconstruction select typed operations there.
 The same update policy schedules the local domains and coordinates acceptance.
 
+Placement is relative to the supplied simulation communicator. A rank omitted
+from a domain gets `MPI_UNDEFINED` at its communicator split, has no local
+`Domain` and submits no rows for that slot. A member with zero owned cells
+still has the group communicator and can serve or receive data. The rank
+controller keeps the global slot numbers in either case. Shared membership,
+intersecting groups and entirely disjoint foreground groups can use retained
+placement. Joint weighted SFC placement requires the same ordered group.
+One `RankExecution` owns the engine and lanes per simulation rank. A rank
+outside all domain groups still participates in simulation control.
+
 | Mode | Geometry and state during a step | Execution |
 |---|---|---|
 | Single unstructured or [static Cartesian](CartesianDomain.md) | Fixed topology. A Cartesian solid mask can disable rows. Static forcing uses a relaxation source. | CPU or supported single-domain CUDA profile |
@@ -53,7 +63,10 @@ maps the cross-module regressions to these contracts.
 For operator-by-operator call graphs, see [the nonlinear loop, DITR and FV
 schedule](CauchyIteration.md) and [the CPU/CUDA dispatch diagrams](CauchyDispatch.md).
 
-The CLI selects the step size and handles retries and output. Within an attempt,
+The CLI and Python `pyCauchy` call the same [run controller](../../src/Cauchy/IO/RunSimulation.cpp).
+`Simulation::SelectPhysicalStep` prepares the next interval, batches the
+spectral and positivity probes and returns per-domain limits. The output
+controller can snap this step to an exact time. Within an attempt,
 `Simulation::Advance` coordinates every participating domain. The expanded loop
 below is the single-stage implicit policy used by steady and ESDIRK Orion runs.
 ESDIRK visits this loop for each implicit stage.
@@ -80,11 +93,11 @@ flowchart TD
 ```
 
 A terminal implicit group can be converged or capped. A numerical rejection
-discards the trial and returns to the CLI, which can halve the step size and
+discards the trial and returns to the run controller, which can halve the step size and
 retry. An interrupted solve returns to the output controller. In steady mode
 the accepted-step counter advances while physical time stays fixed.
 [CLI](../../app/Cauchy/cauchy.cpp) ·
-[Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) ·
+[Stage coordination](../../src/Cauchy/Core/StageCoordinator.cpp) ·
 [Nonlinear policies](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
 
 The residual box has three main dependencies on the Orion path.

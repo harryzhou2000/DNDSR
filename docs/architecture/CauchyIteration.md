@@ -1,4 +1,4 @@
-# Cauchy execution from the CLI to one mean update
+# Cauchy execution from the run controller to one mean update
 
 These diagrams follow the production C++ driver. Read downward for execution
 order. A box can submit work to a stream and return before the numerical work
@@ -14,8 +14,11 @@ stage group. In particular, the policy has a longer lifetime than a session.
 
 ```mermaid
 flowchart TD
-    CLI["cauchy CLI"] --> Sim["Simulation"]
-    CLI --> IO["RunControl / ControlServer / OutputCoordinator"]
+    CLI["cauchy CLI"] --> Driver["RunSimulation"]
+    Python["pyCauchy"] --> Driver
+    Driver --> Sim["Simulation"]
+    Driver --> IO["RunControl / ControlServer / OutputCoordinator"]
+    Sim --> Lanes["RankExecution<br/>one EagerEngine, compute and communication lanes"]
     Sim --> Placement["DomainPlacement and control reductions"]
     Sim --> Policy["UpdatePolicy"]
     Sim --> Iface["Optional InterfaceCoupling and ConnectedPressureGauge"]
@@ -26,7 +29,10 @@ flowchart TD
     Dom --> Exec["DomainExecution"]
     Problem --> FV["EquationSystem, admissibility, FiniteVolume<br/>mesh, CFV plans, BC and flux policies"]
     State --> Values["EquationDofs, ReconstructionState,<br/>EquationTimeStepper and method history"]
-    Exec --> Runtime["DomainExecutionContext<br/>EagerEngine and compute / communication streams"]
+    Exec --> Runtime["DomainExecutionContext"]
+    Runtime -->|shared owner| Lanes
+    Sim --> Batch["SpatialBatch<br/>prepared routes and reduction slots"]
+    Batch -.->|borrows| Lanes
     Exec --> Work["FiniteVolume::Workspace<br/>temporary gradients, auxiliaries and interface bindings"]
     Exec --> NL["NonlinearSolver / optional PolynomialMultigrid"]
     NL --> Linear["LinearProblemContext and DofLinearSolver"]
@@ -44,7 +50,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     Start["ResolveCollective → ResolveRestartConfiguration if restarting<br/>Construct Simulation → ReadCheckpoint if requested"] --> Budget["PreparePhysicalInterval<br/>reassemble fitted meshes at an expired interval"]
-    Budget --> Step["CLI selects a bounded dt and calls BeginAttempt"]
+    Budget --> Step["Simulation::SelectPhysicalStep<br/>spectral and positivity limits, then output snapping and BeginAttempt"]
     Step --> S["Simulation::Advance<br/>prepare optional immersed trial, then StageCoordinator::Begin"]
     S --> G["StageCoordinator::PrepareGroup<br/>collect local group descriptions and agree on stage times"]
     G --> If["For coupled domains: prepare predictor and refined interface packets per slot"]

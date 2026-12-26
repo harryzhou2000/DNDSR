@@ -221,6 +221,7 @@ set(CPPS
     IO/RunControl.cpp
     IO/SteeringRules.cpp
     IO/ControlServer.cpp
+    IO/RunSimulation.cpp
     IO/OutputPlan.cpp
     IO/OutputCoordinator.cpp
 

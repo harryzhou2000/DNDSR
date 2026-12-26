@@ -655,3 +655,33 @@ compatible; this is not arbitrary remeshing interpolation. The default solution 
 when moving a restart. Visualization instead writes one `<prefix>_domainN.vtkhdf`
 per domain, in reference coordinates; a renderer applies the recorded rigid pose
 when displaying the ground-frame geometry.
+
+## Python run controller
+
+With the Cauchy Python component installed, launch the same case on the
+configured communicator with `mpirun -np 4 python -m DNDSR.Cauchy case.json`.
+For a Python application, pass a filename or a JSON-compatible mapping.
+All members must enter with matching inputs, even those without local domains.
+
+```python
+from mpi4py import MPI
+from DNDSR import DNDS
+from DNDSR.Cauchy import pyCauchy
+
+control = DNDS.MPIInfo(MPI.COMM_WORLD.handle)
+status = pyCauchy("case.json", mpi=control)
+```
+
+`restart="path/to/checkpoint.h5"` resumes a saved run. Set
+`means_only=True` with that argument to start new numerical history.
+Input paths resolve from the working directory. The Python process owns MPI
+and its signal handlers. Both frontends run the same native controller for
+mesh setup, timestep selection, retries, HTTP steering, output and restart.
+An unexpected solver exception during collective work is fatal to the supplied
+communicator. Keep case submission and steering on the designated MPI thread.
+
+For an existing Python `Simulation` with supplied meshes, call
+`dt, limits = simulation.select_physical_step()` before `simulation.advance(dt)`.
+This returns the stability and positivity bound before snapping to output
+times. The application owns retry decisions in this interactive API. Release
+borrowed views before selecting a new interval and before advancing.
