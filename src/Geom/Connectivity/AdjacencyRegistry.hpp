@@ -6,6 +6,11 @@
 
 namespace DNDS::Geom
 {
+    namespace Setup
+    {
+        struct GhostRows;
+    }
+
     /// Node-parallel periodic metadata, bound to one ordered cone. Bits are
     /// values in the parent's frame, never target indices. Native values and
     /// layouts remain protected by the same retained lease boundary.
@@ -75,7 +80,7 @@ namespace DNDS::Geom
         mutable std::unordered_map<AdjacencyDescriptor, FetchedRows, AdjacencyDescriptorHash> _fetchedRows;
         void ValidateCollectively(const std::function<void()> &validate) const;
         static Runtime::Array<index> GlobalValues(const MeshAdjacencyRead &relation);
-        static EntitySpace MakeSpace(EntityKind kind, index owned, const EntitySpace &anchor);
+        struct Interpolation;
 
     public:
         explicit AdjacencyRegistry(MPIInfo mpi, std::shared_ptr<Runtime::CommunicationContext> communication = {})
@@ -135,6 +140,9 @@ namespace DNDS::Geom
             const AdjacencyRegistry &registry;
             const GhostResult &discovery;
             const std::vector<AdjacencyDescriptor> *selection = nullptr;
+            /// Optional detached push lists for the next payload phase,
+            /// indexed by EntityKind. The caller owns this setup scratch.
+            std::vector<Setup::GhostRows> *pushLists = nullptr;
         };
         /// Materialize spaces and relation values jointly. The standalone
         /// wrapper additionally exports reusable per-mesh Runtime routes.
@@ -142,6 +150,20 @@ namespace DNDS::Geom
         static std::vector<AdjacencyGhostPublication> PublishBatch(
             const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
             const std::vector<std::optional<PublicationInput>> &inputs);
+        struct InterpolationInput
+        {
+            const MeshAdjacencyRead &cone;
+            EntityKind kind;
+            const SubEntityQueryPbi &query;
+            const OwnershipResolverMulti &resolver;
+            const RelationPeriodicBits *periodic = nullptr;
+        };
+        /// Parent ghost rows are complete before enumeration. Queries and
+        /// ownership policies are rank-local and live through the call.
+        /// Slots can mix faces, edges, periodic and nonperiodic parents.
+        static std::vector<std::optional<NativeInterpolation>> InterpolateBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<InterpolationInput>> &inputs);
         static NativeInterpolation Interpolate(const MeshAdjacencyRead &parent2node, EntityKind entityKind,
                                                const SubEntityQueryPbi &query, const OwnershipResolverMulti &resolver,
                                                const RelationPeriodicBits *periodic = nullptr);

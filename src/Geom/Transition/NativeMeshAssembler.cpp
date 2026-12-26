@@ -286,7 +286,7 @@ namespace DNDS::Geom
         std::map<EntityKind, Runtime::ArrayPair<index>> idPairs;
         std::map<EntityKind, RArray> ids;
         std::map<EntityKind, EntitySpace> spaces;
-        std::map<EntityKind, Setup::GhostRows> routes;
+        std::vector<Setup::GhostRows> routes;
         template <class T>
         using Columns = std::vector<Setup::PartitionColumn<T>>;
         std::tuple<Columns<index>, Columns<real>, Columns<ElemInfo>, Columns<NodePeriodicBits>> payloads;
@@ -602,28 +602,12 @@ namespace DNDS::Geom
         template <class T>
         void Append(Runtime::ArrayPair<T> &pair, const Runtime::Array<T> &values, EntityKind kind)
         {
-            pair.owned = values;
-            const auto &route = routes.at(kind);
-            if (route.Empty())
-                pair.ghost = Runtime::Array<T>(Runtime::TransferLayout{}.Apply(values.Layout(), std::vector<size_t>{}));
-            else
-                std::get<Columns<T>>(payloads).push_back(route.Column(values, pair.ghost));
+            routes.at(size_t(kind)).Append(pair, values, payloads);
         }
 
         DNDS_LOCAL_OPERATOR void PrepareColumns()
         {
             Localize();
-            for (const auto &[kind, space] : publication.spaces)
-            {
-                auto &route = routes[kind];
-                const auto &map = *space._ghostMap;
-                route.incoming.assign(map.ghostStart.begin(), map.ghostStart.end());
-                route.sendOffsets.assign(map.pushIndexStarts.begin(), map.pushIndexStarts.end());
-                const auto first = space._global->ROffsets()[mpi.rank];
-                route.sendRows.reserve(map.pushingIndexGlobal.size());
-                for (auto global : map.pushingIndexGlobal)
-                    route.sendRows.push_back(global - first);
-            }
             auto companion = [&](auto &destination, const auto &values, EntityKind kind)
             {
                 if (values)
@@ -700,7 +684,7 @@ namespace DNDS::Geom
                 ready.resize(inputs.size());
                 for (auto *mesh : batch.members)
                     if (active[mesh->slot])
-                        ready[mesh->slot].emplace(AdjacencyRegistry::PublicationInput{mesh->connectivity, mesh->discovery}); });
+                        ready[mesh->slot].emplace(AdjacencyRegistry::PublicationInput{mesh->connectivity, mesh->discovery, nullptr, &mesh->routes}); });
             auto assembled = AdjacencyRegistry::PublishBatch(control, batch.context, ready);
             active = batch.Maxima([&](Assembly &mesh)
                                   {

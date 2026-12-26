@@ -62,7 +62,23 @@ namespace DNDS::Geom::Setup
                 }
         }
 
-        bool Empty() const { return sendRows.empty() && incoming.back() == 0; }
+        bool Empty() const
+        {
+            DNDS_check_throw_info(!incoming.empty(), "missing ghost request map");
+            return sendRows.empty() && incoming.back() == 0;
+        }
+
+        /// Prepare a companion on the same numbering as the relation.
+        /// A rank with no receives can still have values to send.
+        template <class T, class Columns>
+        void Append(Runtime::ArrayPair<T> &pair, const Runtime::Array<T> &values, Columns &payloads) const
+        {
+            pair.owned = values;
+            if (Empty())
+                pair.ghost = Runtime::Array<T>(Runtime::TransferLayout{}.Apply(values.Layout(), std::vector<size_t>{}));
+            else
+                std::get<std::vector<PartitionColumn<T>>>(payloads).push_back(Column(values, pair.ghost));
+        }
 
         template <class T>
         PartitionColumn<T> Column(const Runtime::Array<T> &values, Runtime::Array<T> &output) const

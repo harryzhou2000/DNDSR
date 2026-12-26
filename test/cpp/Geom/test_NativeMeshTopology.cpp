@@ -414,6 +414,49 @@ TEST_CASE("Construction closure tree agrees across complete graph and node-star 
     }
 }
 
+TEST_CASE("Joint construction closure follows independent graphs and reversed membership")
+{
+    const auto mpi = MPI();
+    auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm part = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, mpi.rank % 2, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        const auto all = Fixture(mpi, 2), local = Fixture(group, 2);
+        auto graph = G::NativeMeshAssembler::CaptureOwned(*all, mpi);
+        graph.cellCellsComplete = true;
+        auto supplied = G::NativeMeshAssembler::CaptureOwned(*local, group);
+        supplied.cellCellsComplete = false;
+        auto inverse = supplied;
+        inverse.relations[size_t(G::MeshRelation::NodeCells)].reset();
+        std::vector<std::optional<G::CellClosureInput>> slots(5);
+        slots[0].emplace(G::CellClosureInput{graph, mpi});
+        slots[1 + mpi.rank % 2].emplace(G::CellClosureInput{inverse, group});
+        // The supplied star belongs to the same subgroup as the inverse.
+        // Each subgroup must get its own slot, including its empty owners.
+        slots[3 + mpi.rank % 2].emplace(G::CellClosureInput{supplied, group});
+        const auto results = G::BuildNativeCellClosures(mpi, control, slots);
+        REQUIRE(results.size() == slots.size());
+        const std::vector<std::vector<I>> expected{{0, 1, 2}, {1, 3, 2}};
+        for (size_t k = 0; k < slots.size(); ++k)
+        {
+            REQUIRE(bool(results[k]) == bool(slots[k]));
+            if (!slots[k])
+                continue;
+            auto rows = results[k]->cellNodes.Read();
+            const auto metadata = results[k]->cellInfo.ReadCombined();
+            REQUIRE(rows.RowCount() == (rows.NumOwned() ? 2 : 0));
+            REQUIRE(metadata.View().RowCount() == rows.RowCount());
+            for (I i = 0; i < rows.RowCount(); ++i)
+            {
+                CHECK(rows.GlobalRow(i) == expected.at(size_t(rows.Source().LocalToGlobal(i))));
+                CHECK(metadata.View()(i, 0).type == G::Elem::Tri3);
+            }
+        }
+    }
+    MPI_Comm_free(&part);
+}
+
 TEST_CASE("Three tetrahedra retain a shared edge with three incident parents")
 {
     const auto mpi = MPI();

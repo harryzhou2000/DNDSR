@@ -458,16 +458,47 @@ namespace DNDS::Geom
         std::optional<RelationPeriodicBits> periodic;
         if (closure.cellNodesPbi)
             periodic.emplace(coneRead, closure.cellNodesPbi->owned, closure.cellNodesPbi->ghost);
-        auto owner = [mpi](const std::vector<index> &, const std::vector<MPI_int> &ranks, index)
+        const OwnershipResolverMulti owner = [mpi](const std::vector<index> &, const std::vector<MPI_int> &ranks, index)
         { return OwnershipDecision{*std::min_element(ranks.begin(), ranks.end()) == mpi.rank, {}}; };
 
+        // Both families depend on the same cell closure. Keep the queries,
+        // periodic bits and parent reads alive through both provider calls.
+        using Input = AdjacencyRegistry::InterpolationInput;
+        std::vector<std::optional<Input>> families(2);
+        std::array<SubEntityQueryPbi, 2> queries;
+        data.LocalStage(mpi, [&]
+                        {
+            for (size_t slot=0;slot<families.size();++slot)
+            {
+                if (!(slot ? buildEdges : buildFaces)) continue;
+                const auto *bits=periodic ? &*periodic : nullptr;
+                queries[slot]=Query(cellTypes,coneRead,slot!=0,bits);
+                families[slot].emplace(Input{coneRead,slot ? EntityKind::Edge : EntityKind::Face,
+                                             queries[slot],owner,bits});
+            } });
+        auto generated = AdjacencyRegistry::InterpolateBatch(mpi, data.communication, families);
+        std::vector<std::optional<MeshAdjacency>> inverses;
+        {
+            using Inverse = AdjacencyRegistry::InverseInput;
+            std::array<std::optional<MeshAdjacencyRead>, 2> parent;
+            std::vector<std::optional<Inverse>> inputs(families.size());
+            data.LocalStage(mpi, [&]
+                            {
+            for(size_t slot=0;slot<families.size();++slot)
+                if(generated[slot])
+                {
+                    parent[slot].emplace(generated[slot]->parent2entity.Read());
+                    inputs[slot].emplace(Inverse{*parent[slot],mpi});
+                } });
+            inverses = AdjacencyRegistry::InverseBatch(mpi, data.communication, inputs);
+        }
         if (buildFaces)
         {
-            auto faces = AdjacencyRegistry::Interpolate(coneRead, EntityKind::Face, Query(cellTypes, coneRead, false, periodic ? &*periodic : nullptr), owner, periodic ? &*periodic : nullptr);
+            auto faces = std::move(generated[0].value());
             const auto faceNumbering = faces.entities.ReadNumbering();
             const auto &boundaries = data.spaces.at(EntityKind::Bnd);
             const auto boundaryNumbering = boundaries.ReadNumbering();
-            auto inverse = AdjacencyRegistry::Inverse(faces.parent2entity.Read(), mpi);
+            auto inverse = std::move(inverses[0].value());
             auto support = inverse.Read();
             auto occurrences = faces.entity2parent.Read();
             std::optional<Array> physicalStorage;
@@ -744,8 +775,8 @@ namespace DNDS::Geom
         }
         if (buildEdges)
         {
-            auto edges = AdjacencyRegistry::Interpolate(coneRead, EntityKind::Edge, Query(cellTypes, coneRead, true, periodic ? &*periodic : nullptr), owner, periodic ? &*periodic : nullptr);
-            auto inverse = AdjacencyRegistry::Inverse(edges.parent2entity.Read(), mpi);
+            auto edges = std::move(generated[1].value());
+            auto inverse = std::move(inverses[1].value());
             data.LocalStage(mpi, [&]
                             {
                 data.relations[size_t(MeshRelation::CellEdges)] = edges.parent2entity.Owned();

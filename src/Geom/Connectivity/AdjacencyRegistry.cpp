@@ -2,6 +2,8 @@
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
+#include "Geom/Setup/GhostRows.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Connectivity/ConnectivityInterpolateRows.hpp"
 #include "Geom/Connectivity/ConnectivitySetupRows.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -98,38 +100,65 @@ namespace DNDS::Geom
         return found == _relations.end() ? nullptr : found->second;
     }
 
-    EntitySpace AdjacencyRegistry::MakeSpace(EntityKind kind, index owned, const EntitySpace &anchor)
+    /// Retain parent numbering and local enumeration across the two
+    /// dependent rounds. Owners resolve incidence slots before any parent
+    /// can publish its complete row to readers on other ranks.
+    struct AdjacencyRegistry::Interpolation : Setup::MeshMember
     {
-        auto global = std::make_shared<GlobalOffsetsMapping>();
-        global->setMPIAlignBcast(anchor._mpi, owned);
-        auto ghosts = std::make_shared<OffsetAscendIndexMapping>((*global)(anchor._mpi.rank, 0), owned,
-                                                                 OffsetAscendIndexMapping::OwnedOnly{anchor._mpi.size});
-        Runtime::VersionTracker versions;
-        EntitySpace result(kind, anchor._mpi, owned, 0, anchor._identity, versions.Stamp(), global, ghosts, versions);
-        result._publishedMaps = true;
-        result._communication = anchor._communication;
-        return result;
-    }
-
-    NativeInterpolation AdjacencyRegistry::Interpolate(const MeshAdjacencyRead &cone, EntityKind entityKind,
-                                                       const SubEntityQueryPbi &query, const OwnershipResolverMulti &resolver,
-                                                       const RelationPeriodicBits *periodic)
-    {
-        const auto mpi = cone.MPI();
-        AdjacencyRegistry setup(mpi);
-        setup._communication = cone.Source().Communication();
+        struct Occurrence
+        {
+            int peer;
+            index parent, global, sub, bits;
+            static constexpr int width = 4;
+            void Pack(index *dst) const
+            {
+                dst[0] = parent;
+                dst[1] = global;
+                dst[2] = sub;
+                dst[3] = bits;
+            }
+            static Occurrence Unpack(int peer, const index *src)
+            {
+                return {peer, src[0], src[1], src[2], src[3]};
+            }
+        };
+        const MeshAdjacencyRead &cone;
+        const EntityKind entityKind;
+        const SubEntityQueryPbi &query;
+        const OwnershipResolverMulti &resolver;
+        const RelationPeriodicBits *periodic;
         std::optional<ConnectivityRows::SubEntityRows> rows;
         std::vector<std::vector<NodePeriodicBits>> nodeBits, parentBits;
-
-        std::vector<uint8_t> owned;
-        std::vector<index> parentGlobal;
+        std::vector<index> parentGlobal, oldToOwned, ownedEntities, nodeGlobal;
         std::vector<MPI_int> parentOwner;
-        setup.ValidateCollectively([&]
-                                   {
+        index nOwned = 0;
+        std::optional<EntitySpace> numbering;
+        std::vector<Occurrence> outgoing, received;
+        Setup::GhostRows route;
+        Runtime::ArrayPair<index> parentRows;
+        Runtime::ArrayPair<NodePeriodicBits> images;
+        std::tuple<std::vector<Setup::PartitionColumn<index>>, std::vector<Setup::PartitionColumn<NodePeriodicBits>>> payloads;
+        std::optional<NativeInterpolation> result;
+
+        explicit Interpolation(const InterpolationInput &input)
+            : MeshMember(input.cone.MPI()), cone(input.cone), entityKind(input.kind), query(input.query),
+              resolver(input.resolver), periodic(input.periodic) {}
+
+        std::string Describe() const
+        {
+            cone.Validate();
+            return std::to_string(int(entityKind)) + "/" + std::to_string(int(cone.Source().Kind())) +
+                   (periodic ? "/periodic" : "/ordinary") + (cone.Source().ChecksCollectivePreflight() ? "/checked" : "/local");
+        }
+
+        DNDS_LOCAL_OPERATOR void Enumerate()
+        {
+            std::vector<uint8_t> owned;
             cone.Validate();
             DNDS_check_throw_info(cone.Target().Kind() == EntityKind::Node && entityKind != cone.Source().Kind() &&
                                       (entityKind == EntityKind::Face || entityKind == EntityKind::Edge) && bool(query.numSubEntities) && bool(query.describe) &&
-                                      bool(query.extractNodes) && bool(resolver), "invalid native interpolation query/kinds");
+                                      bool(query.extractNodes) && bool(resolver),
+                                  "invalid native interpolation query/kinds");
             DNDS_check_throw_info(cone.RowCount() == cone.Source().NumLocal(), "interpolation requires every parent ghost row");
             if (periodic)
             {
@@ -170,30 +199,34 @@ namespace DNDS::Geom
             std::vector<index> localNodes;
             OMP::ExclusivePrefixRows(
                 cone.RowCount(),
-                [&](index row) { return index(cone._view.RowSize(row)); },
+                [&](index row)
+                { return index(cone._view.RowSize(row)); },
                 [&](index row, index offset)
                 { localStarts[size_t(row)] = size_t(offset); });
             localNodes.resize(localStarts.back());
             OMP::ForSetupRows(0, cone.RowCount(), [&](index iRow)
-            {
+                              {
                 for (index iSlot = 0; iSlot < cone._view.RowSize(iRow); ++iSlot)
-                    localNodes[localStarts[size_t(iRow)] + size_t(iSlot)] = localIndex(iRow, size_t(iSlot));
-            });
+                    localNodes[localStarts[size_t(iRow)] + size_t(iSlot)] = localIndex(iRow, size_t(iSlot)); });
             SubEntityQueryPbi enumeration = query;
             if (periodic)
             {
                 enumeration.matchExtra = [&](index parent, int sub, index entity, index originalParent, int originalSub)
                 {
-                    if (query.matchExtra && !query.matchExtra(parent, sub, entity, originalParent, originalSub)) return false;
+                    if (query.matchExtra && !query.matchExtra(parent, sub, entity, originalParent, originalSub))
+                        return false;
                     auto extract = [&](index p, int slot)
                     {
                         const auto desc = query.describe(p, slot);
                         std::vector<index> nodes(size_t(desc.nNodes));
                         std::vector<NodePeriodicBits> bits(size_t(desc.nNodes));
-                        query.extractNodes(p, slot, [&](int j) { return globalIndex(p, size_t(j)); }, nodes.data());
-                        query.extractPbi(p, slot, [&](int j) { return (*periodic)(p, size_t(j)); }, bits.data());
+                        query.extractNodes(p, slot, [&](int j)
+                                           { return globalIndex(p, size_t(j)); }, nodes.data());
+                        query.extractPbi(p, slot, [&](int j)
+                                         { return (*periodic)(p, size_t(j)); }, bits.data());
                         std::vector<std::pair<index, uint8_t>> result;
-                        for (size_t j = 0; j < nodes.size(); ++j) result.emplace_back(nodes[j], uint8_t(bits[j]));
+                        for (size_t j = 0; j < nodes.size(); ++j)
+                            result.emplace_back(nodes[j], uint8_t(bits[j]));
                         return result;
                     };
                     auto current = extract(parent, sub), original = extract(originalParent, originalSub);
@@ -203,17 +236,16 @@ namespace DNDS::Geom
                     !query.matchExtra || query.matchExtraSupportsParallelGrouping;
             }
             rows.emplace(ConnectivityRows::EnumerateSubEntities([&](index row, int slot)
-            {
+                                                                {
                 const auto first = localStarts[size_t(row)], end = localStarts[size_t(row) + 1];
                 DNDS_check_throw_info(slot >= 0 && size_t(slot) < end - first, "node extraction slot outside cone");
-                return localNodes[first + size_t(slot)];
-            }, enumeration, cone.RowCount(), cone.Target().NumLocal()));
+                return localNodes[first + size_t(slot)]; }, enumeration, cone.RowCount(), cone.Target().NumLocal()));
             if (periodic)
             {
                 nodeBits.resize(size_t(rows->nEntities));
                 parentBits.resize(size_t(cone.RowCount()));
                 OMP::ForSetupRows(0, rows->nEntities, [&](index entity)
-                {
+                                  {
                     const auto parent = rows->entity2parent[size_t(entity)].front();
                     const auto &slots = rows->parent2entity[size_t(parent)];
                     const auto found = std::find(slots.begin(), slots.end(), entity);
@@ -228,10 +260,9 @@ namespace DNDS::Geom
                         DNDS_check_throw_info(slot >= 0 && size_t(slot) < cone.RowSize(parent),
                                               "periodic extraction slot outside cone");
                         return (*periodic)(parent, size_t(slot));
-                    }, stored.data());
-                });
+                    }, stored.data()); });
                 OMP::ForSetupRows(0, cone.RowCount(), [&](index parent)
-                {
+                                  {
                     parentBits[size_t(parent)].resize(rows->parent2entity[size_t(parent)].size());
                     for (size_t sub = 0; sub < rows->parent2entity[size_t(parent)].size(); ++sub)
                     {
@@ -260,25 +291,23 @@ namespace DNDS::Geom
                         auto uniform = NativePeriodicFrame(std::move(current), std::move(original));
                         DNDS_check_throw_info(uniform, "periodic subentity has nonuniform frame transform");
                         parentBits[size_t(parent)][sub] = NodePeriodicBits{*uniform};
-                    }
-                });
+                    } });
             }
             parentGlobal.resize(size_t(cone.RowCount()));
             parentOwner.resize(size_t(cone.RowCount()));
             const auto parentNumbering = cone.Source().ReadNumbering();
             const auto ownedParents = cone.NumOwned();
             OMP::ForSetupRows(0, cone.RowCount(), [&](index parent)
-            {
+                              {
                 const auto global = parentNumbering.LocalToGlobal(parent);
                 parentGlobal[size_t(parent)] = global;
-                parentOwner[size_t(parent)] = parent < ownedParents ? mpi.rank : parentNumbering.OwnerRow(global).first;
-            });
+                parentOwner[size_t(parent)] = parent < ownedParents ? mpi.rank : parentNumbering.OwnerRow(global).first; });
             owned.resize(size_t(rows->nEntities));
             // The user-supplied resolver owns the decision even for entities
             // with exclusively local parents. Reuse one rank list per worker.
             const index workers = std::min<index>(OMP::DistributedThreads(), rows->nEntities);
             OMP::ForSetupRows(0, workers, [&](index worker)
-            {
+                              {
                 const auto perWorker = rows->nEntities / workers;
                 const auto extra = rows->nEntities % workers;
                 const auto first = worker * perWorker + std::min(worker, extra);
@@ -295,158 +324,210 @@ namespace DNDS::Geom
                         ranks.push_back(parentOwner[size_t(parent)]);
                     }
                     owned[size_t(entity)] = anyOwned ? resolver(parents, ranks, ownedParents).owned : 0;
-                }
-            }); });
-        int entityKinds[]{int(entityKind), -int(entityKind)};
-        MPI_Allreduce(MPI_IN_PLACE, entityKinds, 2, MPI_INT, MPI_MIN, mpi.comm);
-        DNDS_check_throw_info(entityKinds[0] == -entityKinds[1], "interpolation entity kind differs between ranks");
-        int periodicFlags[]{int(bool(periodic)), -int(bool(periodic))};
-        MPI_Allreduce(MPI_IN_PLACE, periodicFlags, 2, MPI_INT, MPI_MIN, mpi.comm);
-        DNDS_check_throw_info(periodicFlags[0] == -periodicFlags[1], "periodic interpolation differs between ranks");
-        std::vector<index> oldToOwned(size_t(rows->nEntities), UnInitIndex);
-        const index nOwned = OMP::ExclusivePrefixRows(
-            rows->nEntities,
-            [&](index entity)
-            { return index(bool(owned[size_t(entity)])); },
-            [&](index entity, index offset)
-            {
-                // ExclusivePrefixRows also publishes the terminal total at
-                // entity == nEntities.  It is not an entity row.
-                if (entity < rows->nEntities && owned[size_t(entity)])
-                    oldToOwned[size_t(entity)] = offset;
-            });
-        auto entities = MakeSpace(entityKind, nOwned, cone.Source());
-        const auto entityNumbering = entities.ReadNumbering();
-        std::vector<index> ownedEntities(static_cast<size_t>(nOwned));
-        std::vector<std::vector<index>> messages(size_t(mpi.size));
-        std::vector<index> nodeGlobal(size_t(cone.Target().NumLocal()));
-        setup.ValidateCollectively([&]
-                                   {
-        OMP::ForSetupRows(0, cone.Target().NumLocal(), [&](index iNode)
-                          { nodeGlobal[size_t(iNode)] = cone.Target().LocalToGlobalPinned(iNode); });
-        OMP::ForSetupRows(0, rows->nEntities, [&](index entity)
-        {
+                } });
+            oldToOwned.assign(size_t(rows->nEntities), UnInitIndex);
+            nOwned = OMP::ExclusivePrefixRows(
+                rows->nEntities,
+                [&](index entity)
+                { return index(bool(owned[size_t(entity)])); },
+                [&](index entity, index offset)
+                {
+                    // ExclusivePrefixRows also publishes the terminal total at
+                    // entity == nEntities.  It is not an entity row.
+                    if (entity < rows->nEntities && owned[size_t(entity)])
+                        oldToOwned[size_t(entity)] = offset;
+                });
+
+            ownedEntities.resize(size_t(nOwned));
+            nodeGlobal.resize(size_t(cone.Target().NumLocal()));
+            OMP::ForSetupRows(0, cone.Target().NumLocal(), [&](index iNode)
+                              { nodeGlobal[size_t(iNode)] = cone.Target().LocalToGlobalPinned(iNode); });
+            OMP::ForSetupRows(0, rows->nEntities, [&](index entity)
+                              {
             auto output = oldToOwned[size_t(entity)];
             if (output != UnInitIndex)
-                ownedEntities[size_t(output)] = entity;
-        }); });
-        // Peer batches preserve entity/parent/slot order. The shared per-peer
-        // append and ownership numbering stay on the controller.
-        for (index entity = 0; entity < rows->nEntities; ++entity)
+                ownedEntities[size_t(output)] = entity; });
+        }
+
+        /// Translate rank-major counts to the original mesh rank order.
+        DNDS_LOCAL_OPERATOR void Number(const std::vector<index> &counts, size_t stride)
         {
-            const auto output = oldToOwned[size_t(entity)];
-            if (output == UnInitIndex)
-                continue;
-            const auto global = entityNumbering.LocalToGlobal(output);
-            for (auto parent : rows->entity2parent[size_t(entity)])
+            const auto &anchor = cone.Source();
+            auto global = std::make_shared<GlobalOffsetsMapping>();
+            auto &offsets = global->ROffsets(), &lengths = global->RLengths();
+            offsets.assign(size_t(mpi.size) + 1, 0);
+            lengths.resize(mpi.size);
+            for (int r = 0; r < mpi.size; ++r)
             {
-                if (parent >= cone.NumOwned())
+                lengths[r] = counts.at(size_t(controlRanks[r]) * stride + slot);
+                offsets[r + 1] = CheckedSize::Add(offsets[r], lengths[r]);
+            }
+            auto ghosts = std::make_shared<OffsetAscendIndexMapping>(offsets[mpi.rank], nOwned,
+                                                                     OffsetAscendIndexMapping::OwnedOnly{mpi.size});
+            Runtime::VersionTracker versions;
+            EntitySpace space(entityKind, anchor._mpi, nOwned, 0, anchor._identity, versions.Stamp(), global, ghosts, versions);
+            space._publishedMaps = true;
+            space._communication = anchor._communication;
+            numbering.emplace(std::move(space));
+        }
+
+        DNDS_LOCAL_OPERATOR void Emit()
+        {
+            const auto entityNumbering = numbering->ReadNumbering();
+            // Peer batches preserve entity/parent/slot order. The shared per-peer
+            // append and ownership numbering stay on the controller.
+            for (index entity = 0; entity < rows->nEntities; ++entity)
+            {
+                const auto output = oldToOwned[size_t(entity)];
+                if (output == UnInitIndex)
+                    continue;
+                const auto global = entityNumbering.LocalToGlobal(output);
+                for (auto parent : rows->entity2parent[size_t(entity)])
                 {
-                    const auto &slots = rows->parent2entity[size_t(parent)];
-                    for (size_t slot = 0; slot < slots.size(); ++slot)
-                        if (slots[slot] == entity)
-                        {
-                            auto &message = messages[size_t(parentOwner[size_t(parent)])];
-                            message.insert(message.end(), {parentGlobal[size_t(parent)], global, index(slot), periodic ? index(uint8_t(parentBits[size_t(parent)][slot])) : 0});
-                        }
+                    if (parent >= cone.NumOwned())
+                    {
+                        const auto &slots = rows->parent2entity[size_t(parent)];
+                        for (size_t slot = 0; slot < slots.size(); ++slot)
+                            if (slots[slot] == entity)
+                            {
+                                outgoing.push_back({parentOwner[size_t(parent)], parentGlobal[size_t(parent)], global,
+                                                    index(slot), periodic ? index(uint8_t(parentBits[size_t(parent)][slot])) : 0});
+                            }
+                    }
                 }
             }
         }
-        // One ragged batch per peer, owner-directed and direct typed MPI.
-        std::vector<int> sendCounts(size_t(mpi.size)), receiveCounts(size_t(mpi.size));
-        for (int peer = 0; peer < mpi.size; ++peer)
+
+        DNDS_LOCAL_OPERATOR void Resolve()
         {
-            DNDS_check_throw_info(messages[size_t(peer)].size() <= size_t(INT_MAX),
-                                  "interpolation owner message exceeds MPI count range");
-            sendCounts[size_t(peer)] = int(messages[size_t(peer)].size());
-        }
-        MPI_Alltoall(sendCounts.data(), 1, MPI_INT, receiveCounts.data(), 1, MPI_INT, mpi.comm);
-        std::vector<int> sendOffsets(size_t(mpi.size) + 1, 0), receiveOffsets(size_t(mpi.size) + 1, 0);
-        for (int peer = 0; peer < mpi.size; ++peer)
-        {
-            sendOffsets[size_t(peer + 1)] = sendOffsets[size_t(peer)] + sendCounts[size_t(peer)];
-            receiveOffsets[size_t(peer + 1)] = receiveOffsets[size_t(peer)] + receiveCounts[size_t(peer)];
-        }
-        std::vector<index> outgoing(size_t(sendOffsets.back())), incoming(size_t(receiveOffsets.back()));
-        for (int peer = 0; peer < mpi.size; ++peer)
-            std::copy(messages[size_t(peer)].begin(), messages[size_t(peer)].end(),
-                      outgoing.begin() + sendOffsets[size_t(peer)]);
-        MPI_Alltoallv(outgoing.data(), sendCounts.data(), sendOffsets.data(), DNDS_MPI_INDEX,
-                      incoming.data(), receiveCounts.data(), receiveOffsets.data(), DNDS_MPI_INDEX, mpi.comm);
-        auto &p2e = rows->parent2entity;
-        OMP::ForSetupRows(0, cone.NumOwned(), [&](index parent)
-                          {
+            const auto &entities = *numbering;
+            const auto entityNumbering = entities.ReadNumbering();
+            auto &p2e = rows->parent2entity;
+            OMP::ForSetupRows(0, cone.NumOwned(), [&](index parent)
+                              {
             for (auto &entity : p2e[size_t(parent)])
             {
                 const auto output = oldToOwned[size_t(entity)];
                 entity = output == UnInitIndex ? UnInitIndex : entityNumbering.LocalToGlobal(output);
             } });
-        setup.ValidateCollectively([&]
-                                   {
-            for (size_t peer = 0; peer < size_t(mpi.size); ++peer)
+            for (const auto &record : received)
             {
-                const auto first = receiveOffsets[peer], end = receiveOffsets[peer + 1];
-                DNDS_check_throw_info((end - first) % 4 == 0, "malformed interpolation owner message");
-                for (int slot = first; slot < end; slot += 4)
+                const auto parent = cone._source.GlobalToLocalPinned(record.parent);
+                const auto entity = record.global, sub = record.sub;
+                DNDS_check_throw_info(parent && *parent < cone.NumOwned() && entity >= 0 && entity < entities.NumGlobal() &&
+                                          entityNumbering.OwnerRow(entity).first == record.peer && sub >= 0 && size_t(sub) < p2e[size_t(*parent)].size(),
+                                      "interpolation owner message outside entity domain");
+                auto &destination = p2e[size_t(*parent)][size_t(sub)];
+                DNDS_check_throw_info(destination == UnInitIndex || destination == entity, "conflicting interpolation owners");
+                destination = entity;
+                if (periodic)
                 {
-                    const auto parent = cone._source.GlobalToLocalPinned(incoming[size_t(slot)]);
-                    const auto entity = incoming[size_t(slot + 1)], sub = incoming[size_t(slot + 2)];
-                    DNDS_check_throw_info(parent && *parent < cone.NumOwned() && entity >= 0 && entity < entities.NumGlobal() &&
-                                              entityNumbering.OwnerRow(entity).first == int(peer) && sub >= 0 && size_t(sub) < p2e[size_t(*parent)].size(),
-                                          "interpolation owner message outside entity domain");
-                    auto &destination = p2e[size_t(*parent)][size_t(sub)];
-                    DNDS_check_throw_info(destination == UnInitIndex || destination == entity, "conflicting interpolation owners");
-                    destination = entity;
-                    if (periodic)
-                    {
-                        // The generated entity keeps its OWNER's first-parent
-                        // frame. A peer's rank-local first parent can have a
-                        // different frame, so its pre-ownership XOR is not the
-                        // published parent->entity transform. Send/install the
-                        // owner's XOR with the entity ID (legacy triplets sent
-                        // only the ID and could leave wrong cross-rank flags).
-                        const auto bits = incoming[size_t(slot + 3)];
-                        DNDS_check_throw_info(bits >= 0 && bits <= 255, "invalid interpolation periodic frame bits");
-                        parentBits[size_t(*parent)][size_t(sub)] = NodePeriodicBits{uint8_t(bits)};
-                    }
+                    // The generated entity keeps its OWNER's first-parent
+                    // frame. A peer's rank-local first parent can have a
+                    // different frame, so its pre-ownership XOR is not the
+                    // published parent->entity transform. Send/install the
+                    // owner's XOR with the entity ID (legacy triplets sent
+                    // only the ID and could leave wrong cross-rank flags).
+                    const auto bits = record.bits;
+                    DNDS_check_throw_info(bits >= 0 && bits <= 255, "invalid interpolation periodic frame bits");
+                    parentBits[size_t(*parent)][size_t(sub)] = NodePeriodicBits{uint8_t(bits)};
                 }
             }
             for (index parent = 0; parent < cone.NumOwned(); ++parent)
                 for (auto entity : p2e[size_t(parent)])
-                    DNDS_check_throw_info(entity != UnInitIndex, "interpolation owner did not resolve an owned parent slot"); });
-        MeshAdjacency parentRelation({cone.Source().Kind(), entityKind}, cone.Source(), entities, BuildRows(p2e, 0, size_t(cone.NumOwned())));
-        // Complete appended parent rows from their owners, including entities
-        // seen only through ghost parents. An exposed row never carries a
-        // fabricated boundary sentinel for a merely unresolved remote entity.
-        EntityGhostMapping parentRoute(cone.Source());
-        parentRelation = parentRelation.WithGhostRows(parentRoute);
-        const auto publishIndices = [&](const auto &input, const auto &global)
+                    DNDS_check_throw_info(entity != UnInitIndex, "interpolation owner did not resolve an owned parent slot");
+
+            // A ghost parent's row may involve entities absent from this
+            // rank. Only the owner can supply the complete ordered row.
+            const auto &source = cone.Source();
+            const auto &map = *source._ghostMap;
+            route.incoming.assign(map.ghostStart.begin(), map.ghostStart.end());
+            route.sendOffsets.assign(map.pushIndexStarts.begin(), map.pushIndexStarts.end());
+            const auto first = source._global->ROffsets()[mpi.rank];
+            route.sendRows.reserve(map.pushingIndexGlobal.size());
+            for (auto global : map.pushingIndexGlobal)
+                route.sendRows.push_back(global - first);
+            route.Append(parentRows, BuildRows(p2e, 0, size_t(cone.NumOwned())), payloads);
+            if (periodic)
+                route.Append(images, BuildRows(parentBits, 0, size_t(cone.NumOwned())), payloads);
+        }
+
+        DNDS_LOCAL_OPERATOR void Finish()
         {
-            return Runtime::BuildArrayRows<index>(ownedEntities.size(), [&](size_t row)
-                                                  { return input[size_t(ownedEntities[row])].size(); }, [&](size_t row, auto output)
-                                                  {
+            const auto &entities = *numbering;
+            auto parentRelation = MeshAdjacency::WithGhostValues({cone.Source().Kind(), entityKind},
+                                                                 cone.Source(), entities, std::move(parentRows.owned), std::move(parentRows.ghost));
+            const auto publishIndices = [&](const auto &input, const auto &global)
+            {
+                return Runtime::BuildArrayRows<index>(ownedEntities.size(), [&](size_t row)
+                                                      { return input[size_t(ownedEntities[row])].size(); }, [&](size_t row, auto output)
+                                                      {
                 const auto &local = input[size_t(ownedEntities[row])];
                 std::transform(local.begin(), local.end(), output.begin(), [&](index i) { return global[size_t(i)]; }); }, {}, true);
-        };
-        auto entityNodes = publishIndices(rows->entity2node, nodeGlobal);
-        auto entityParents = publishIndices(rows->entity2parent, parentGlobal);
-        auto info = Runtime::BuildArrayRows<ElemInfo>(ownedEntities.size(), [](size_t)
-                                                      { return 1; }, [&](size_t row, auto output)
-                                                      { output[0] = rows->entityElemInfo[size_t(ownedEntities[row])]; }, {}, true);
-        NativeInterpolation result{entities, std::move(parentRelation), MeshAdjacency({entityKind, cone.Target().Kind()}, entities, cone.Target(), std::move(entityNodes)), MeshAdjacency({entityKind, cone.Source().Kind()}, entities, cone.Source(), std::move(entityParents)), {}, {}, {}, std::move(info)};
-        if (periodic)
-        {
-            result.parent2entityPbi.emplace(BuildRows(parentBits, 0, size_t(cone.NumOwned())));
-            const auto pbiSchema = Runtime::ElementSchema::For<NodePeriodicBits>();
-            result.parent2entityGhostPbi.emplace(parentRoute.TransferRows(cone.Source(), *result.parent2entityPbi, pbiSchema));
-            result.entity2nodePbi.emplace(Runtime::BuildArrayRows<NodePeriodicBits>(ownedEntities.size(), [&](size_t row)
-                                                                                    { return nodeBits[size_t(ownedEntities[row])].size(); }, [&](size_t row, auto output)
-                                                                                    {
+            };
+            auto entityNodes = publishIndices(rows->entity2node, nodeGlobal);
+            auto entityParents = publishIndices(rows->entity2parent, parentGlobal);
+            auto info = Runtime::BuildArrayRows<ElemInfo>(ownedEntities.size(), [](size_t)
+                                                          { return 1; }, [&](size_t row, auto output)
+                                                          { output[0] = rows->entityElemInfo[size_t(ownedEntities[row])]; }, {}, true);
+            NativeInterpolation value{entities, std::move(parentRelation), MeshAdjacency({entityKind, cone.Target().Kind()}, entities, cone.Target(), std::move(entityNodes)), MeshAdjacency({entityKind, cone.Source().Kind()}, entities, cone.Source(), std::move(entityParents)), {}, {}, {}, std::move(info)};
+            if (periodic)
+            {
+
+                value.parent2entityPbi.emplace(std::move(images.owned));
+                value.parent2entityGhostPbi.emplace(std::move(images.ghost));
+                value.entity2nodePbi.emplace(Runtime::BuildArrayRows<NodePeriodicBits>(ownedEntities.size(), [&](size_t row)
+                                                                                       { return nodeBits[size_t(ownedEntities[row])].size(); }, [&](size_t row, auto output)
+                                                                                       {
                 const auto &bits = nodeBits[size_t(ownedEntities[row])];
                 std::copy(bits.begin(), bits.end(), output.begin()); }, {}, true));
+            }
+
+            result.emplace(std::move(value));
         }
-        return result;
+    };
+
+    std::vector<std::optional<NativeInterpolation>> AdjacencyRegistry::InterpolateBatch(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<InterpolationInput>> &inputs)
+    {
+        Setup::MeshGroup<Interpolation> batch(control, context, inputs);
+        if (inputs.empty())
+            return {};
+        std::vector<index> local, counts;
+        MPI::LocalStage(control, [&]
+                        {
+            local.resize(inputs.size());
+            counts.resize(CheckedSize::Multiply(inputs.size(),size_t(control.size)));
+            for(auto *mesh:batch.members)
+            {
+                mesh->Enumerate();
+                local[mesh->slot]=mesh->nOwned;
+            } });
+        MPI::Allgather(local.data(), int(local.size()), DNDS_MPI_INDEX, counts.data(), int(local.size()), DNDS_MPI_INDEX, control.comm);
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto *mesh:batch.members)mesh->Number(counts,inputs.size()); });
+        using Owners = Setup::MeshPhase<&Interpolation::Emit, Setup::MeshRecords<Interpolation, Interpolation::Occurrence>>;
+        using Parents = Setup::MeshPhase<&Interpolation::Resolve, Setup::PayloadRound<index, NodePeriodicBits>, &Interpolation::Finish>;
+        Setup::RunMeshPhases<Owners, Parents>(batch);
+        std::vector<std::optional<NativeInterpolation>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for(auto *mesh:batch.members)results[mesh->slot].emplace(std::move(*mesh->result)); });
+        return results;
     }
+
+    NativeInterpolation AdjacencyRegistry::Interpolate(const MeshAdjacencyRead &cone, EntityKind entityKind,
+                                                       const SubEntityQueryPbi &query, const OwnershipResolverMulti &resolver,
+                                                       const RelationPeriodicBits *periodic)
+    {
+        auto result = InterpolateBatch(cone.MPI(), cone.Source().Communication(),
+                                       {InterpolationInput{cone, entityKind, query, resolver, periodic}});
+        return std::move(*result.front());
+    }
+
 }
 
 namespace DNDS::Geom

@@ -206,7 +206,10 @@ local work; distributed callers must agree on failures before entering their
 next MPI operation. This local proof does not replace rank-wide agreement for
 reusing an actual transferred payload or EntityGhostMapping.
 
-Construction closure also runs a compiled GhostSpec. When a complete owned
+Construction closure also runs a compiled GhostSpec. `BuildNativeCellClosures`
+accepts one ordered slot per mesh on the supplied control communicator.
+The single-mesh entry uses the same driver. Each mesh can select a different
+support recipe. When a complete owned
 Cell2Cell adjacency is available, the registry traverses that precomputed
 composition; otherwise it traverses Cell2Node and authoritative Node2Cell
 support (building the inverse if absent). The complete-graph recipe explicitly
@@ -217,6 +220,13 @@ Cell2Node adjacency needed by construction while preserving all discovered
 entity mappings. Traversal supports remain registered and validated. The
 default overload still publishes every registered adjacency; an explicit empty
 payload list builds mappings only. Selection must agree across ranks.
+
+The construction and final assembly drivers request the detached sender
+lists from `AdjacencyRegistry::PublishBatch`. Both use the same lists for
+cell types and periodic images, preserving peer and incidence order. The
+typed transfer provider posts all required columns before waiting for
+completion. The lists live only through setup. Standalone `BuildGhosted`
+continues to export reusable per-family transfer mappings.
 
 Specializations are allowed inside the DSL, tree evaluator, adjacency and
 EntityGhostMapping facilities. Those facilities remain responsible for
@@ -577,6 +587,15 @@ rank metadata, not global-sized lookup vectors. Reader-only serial input and
 explicit wall/smoothing surface datasets are separate scaling limits.
 
 ## Physical faces, edges and periodicity
+
+`AdjacencyRegistry::InterpolateBatch` requires a complete parent closure.
+The query callbacks enumerate local incidences and resolve ownership.
+They must perform no communication. The driver gathers one count per
+slot and rank, then reconstructs offsets in each mesh's communicator
+order. The first transfer carries the parent ID, generated entity ID,
+incidence slot and owner's periodic transform. The second transfers
+completed parent rows and periodic images to the parent ghosts. The
+single-mesh `Interpolate` entry runs the same two phases.
 
 Physical FaceCells has two ordered incidence slots. A self-periodic face may
 contain the same cell twice in different slots; a mathematical inverse retains

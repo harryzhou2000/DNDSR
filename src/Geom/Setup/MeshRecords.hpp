@@ -13,15 +13,23 @@ namespace DNDS::Geom::Setup
     {
         int peer;
         index key, value;
+        static constexpr int width = 2;
+        void Pack(index *dst) const
+        {
+            dst[0] = key;
+            dst[1] = value;
+        }
+        static MeshRecord Unpack(int peer, const index *src) { return {peer, src[0], src[1]}; }
     };
 
     /// One count discovery and one transient Runtime transfer for a whole
     /// batch of inverse incidences or row requests. A rank with no outgoing
     /// rows can still receive. No global entity table is materialized.
-    template <class Lane>
+    template <class Lane, class Record = MeshRecord>
     class MeshRecords
     {
         using Batch = MeshGroup<Lane>;
+        static constexpr int columns = 1 + Record::width;
         Batch &_batch;
         Runtime::Array<index> _incoming;
         Runtime::TransferOperation _pending;
@@ -46,9 +54,9 @@ namespace DNDS::Geom::Setup
                 size_t count = 0;
                 for (auto *lane : batch.members)
                     count = CheckedSize::Add(count, lane->outgoing.size());
-                source = Runtime::Array<index>(Runtime::RowLayout::Dense(count, 3));
+                source = Runtime::Array<index>(Runtime::RowLayout::Dense(count, columns));
                 auto write = source.Write();
-                auto values = write.View<Runtime::FixedRows<3, 3>>();
+                auto values = write.View<Runtime::FixedRows<columns, columns>>();
                 index row = 0;
                 for (auto *lane : batch.members)
                 {
@@ -56,8 +64,7 @@ namespace DNDS::Geom::Setup
                     {
                         destinations.at(lane->controlRanks.at(entry.peer)).push_back(row);
                         values(row, 0) = index(lane->slot);
-                        values(row, 1) = entry.key;
-                        values(row, 2) = entry.value;
+                        entry.Pack(values.Row(row)+1);
                         ++row;
                     }
                     lane->outgoing.clear();
@@ -83,13 +90,13 @@ namespace DNDS::Geom::Setup
             MPI::LocalStage(_batch.control, [&]
                             {
                 const auto read = _incoming.Read();
-                const auto rows = read.View<Runtime::FixedRows<3, 3>>();
+                const auto rows = read.View<Runtime::FixedRows<columns, columns>>();
                 for (int r = 0; r < _batch.control.size; ++r)
                     for (index i = _offsets[r]; i < _offsets[r+1]; ++i)
                     {
                         auto &lane = _batch.slots.at(size_t(rows(i, 0)));
                         DNDS_check_throw_info(lane && lane->memberRanks[r] >= 0, "mesh record outside membership");
-                        lane->received.push_back({lane->memberRanks[r], rows(i, 1), rows(i, 2)});
+                        lane->received.push_back(Record::Unpack(lane->memberRanks[r],rows.Row(i)+1));
                     } });
         }
     };

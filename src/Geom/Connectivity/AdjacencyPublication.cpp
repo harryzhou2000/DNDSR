@@ -247,7 +247,11 @@ namespace DNDS::Geom
                         {
             result.resize(inputs.size());
             for (auto *mesh : batch.members)
-                result[mesh->slot] = std::move(mesh->result); });
+            {
+                result[mesh->slot] = std::move(mesh->result);
+                if (auto *lists = inputs[mesh->slot]->pushLists)
+                    *lists = std::move(mesh->routes);
+            } });
         return result;
     }
 
