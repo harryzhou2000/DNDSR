@@ -139,3 +139,12 @@ destructors are linked where Clang exposes them. It does not yet infer callback
 registration, all destructor execution, privileged ownership or an inverse inventory of
 unrecognized effects. Analyze each CPU/CUDA host configuration separately and reconcile
 commands, parse failures and missing TUs before accepting results.
+
+Use `--annotated-only --additional-root=BindCorrection::lambda@` to include
+the local callback bodies under that method alongside annotated roots.
+Repeat `--additional-root` to select other qualified names. The final
+`--root-filter` also applies to these explicit selections. Lexical lambda
+names include their source line and column. Capture initializers execute
+in the enclosing scope. The conservative callback edge keeps an enclosing
+root responsible for reviewing the body, even when the registration site
+is opaque. A callback edge does not establish invocation or timing.

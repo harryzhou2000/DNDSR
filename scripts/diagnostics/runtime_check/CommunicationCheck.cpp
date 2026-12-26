@@ -19,6 +19,7 @@ using namespace clang::tooling;
 static llvm::cl::OptionCategory category("communication inventory");
 static llvm::cl::opt<bool> fail("fail-on-findings", llvm::cl::desc("Return 1 for reachable effects or unknown calls"), llvm::cl::cat(category));
 static llvm::cl::opt<bool> annotatedOnly("annotated-only", llvm::cl::desc("Seed only explicitly annotated local operators"), llvm::cl::cat(category));
+static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::desc("Also seed functions or lexical lambda names containing this string"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
 struct Edge
 {
@@ -37,10 +38,20 @@ struct Node
 static std::map<std::string, Node> graph;
 static std::string identity(const FunctionDecl *f)
 {
+    std::string prefix;
+    if (const auto *method = dyn_cast<CXXMethodDecl>(f); method && method->getParent()->isLambda())
+    {
+        // Clang may assign the same USR to two call operators of the
+        // same signature in one function. Keep each lexical producer.
+        const auto &sm = f->getASTContext().getSourceManager();
+        const auto loc = method->getParent()->getLocation();
+        prefix = sm.getExpansionLoc(loc).printToString(sm) + "/" +
+                 sm.getSpellingLoc(loc).printToString(sm) + "/";
+    }
     llvm::SmallString<256> s;
     if (!index::generateUSRForDecl(f->getCanonicalDecl(), s))
-        return s.str().str();
-    return f->getQualifiedNameAsString() + "@" + std::to_string(f->getLocation().getRawEncoding());
+        return prefix + s.str().str();
+    return prefix + f->getQualifiedNameAsString() + "@" + std::to_string(f->getLocation().getRawEncoding());
 }
 static std::string location(SourceLocation loc, const SourceManager &sm)
 {
@@ -116,7 +127,8 @@ public:
         auto prev = current;
         current = f;
         auto &node = graph[identity(f)];
-        node.name = f->getQualifiedNameAsString();
+        if (node.name.empty())
+            node.name = f->getQualifiedNameAsString();
         node.location = location(f->getLocation(), ctx.getSourceManager());
         bool annotated = false;
         for (auto *a : f->specific_attrs<AnnotateAttr>())
@@ -124,7 +136,9 @@ public:
                 annotated = true;
         std::string file = node.location;
         bool defaultRoot = file.find("/Cauchy/") != std::string::npos && (file.find("Operators") != std::string::npos || file.find("Discretization/") != std::string::npos);
-        bool root = (annotated || (!annotatedOnly && defaultRoot)) && (filter.empty() || node.name.find(filter) != std::string::npos);
+        const bool requested = std::any_of(additionalRoots.begin(), additionalRoots.end(), [&](const auto &pattern)
+                                           { return !pattern.empty() && node.name.find(pattern) != std::string::npos; });
+        bool root = (annotated || requested || (!annotatedOnly && defaultRoot)) && (filter.empty() || node.name.find(filter) != std::string::npos);
         node.root |= root;
         if (root)
         {
@@ -239,11 +253,29 @@ public:
         }
         return true;
     }
-    bool VisitLambdaExpr(LambdaExpr *e)
+    bool TraverseLambdaExpr(LambdaExpr *e)
     {
-        if (current)
-            graph[identity(current)].unknown.push_back({"", location(e->getBeginLoc(), ctx.getSourceManager()), "lambda callback/execution requires review"});
-        return true;
+        if (!current || !e || !e->getCallOperator())
+            return RecursiveASTVisitor<Visitor>::TraverseLambdaExpr(e);
+        auto &owner = graph[identity(current)];
+        const auto site = location(e->getBeginLoc(), ctx.getSourceManager());
+        auto *op = e->getCallOperator();
+        auto id = identity(op);
+        const auto &sm = ctx.getSourceManager();
+        auto start = sm.getExpansionLoc(e->getBeginLoc());
+        auto &body = graph[id];
+        body.name = owner.name + "::lambda@" + std::to_string(sm.getSpellingLineNumber(start)) +
+                    ":" + std::to_string(sm.getSpellingColumnNumber(start));
+        // The body may escape through an unparsed registration site. A
+        // conservative edge preserves findings for enclosing roots, while
+        // the lexical name also permits targeted callback-only inventories.
+        owner.calls.push_back({id, site, "possible callback: " + body.name});
+        owner.unknown.push_back({"", site, "lambda callback/execution requires review"});
+        for (auto *init : e->capture_inits())
+            if (init && !TraverseStmt(init))
+                return false;
+        return withFunction(op, [&]
+                            { return TraverseStmt(e->getBody()); });
     }
 };
 // Headers contribute the same definitions in many TUs. Collapse identical

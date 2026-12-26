@@ -10,7 +10,10 @@ def run(*args):
 r = run('--fail-on-findings')
 assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
 assert 'EFFECT ' + b + ':2:' in r.stdout and 'MPI_Allreduce' in r.stdout, r.stdout
-assert 'via ' + a + ':5:' in r.stdout, r.stdout
+# A combined inventory reports one shortest witness per callee. Several
+# roots reach remote(), so check the precise route in its own invocation.
+direct = run('--fail-on-findings', '--root-filter=forbidden')
+assert direct.returncode == 1 and 'via ' + a + ':5:' in direct.stdout, direct.stdout
 assert 'UNKNOWN ' + a + ':6:' in r.stdout, r.stdout
 assert 'implicit destructor: Guard' in r.stdout, r.stdout
 r = run('--fail-on-findings', '--root-filter=instance')
@@ -20,6 +23,17 @@ assert r.returncode == 0, (r.stdout, r.stderr)
 assert 'EFFECT ' not in r.stdout and 'UNKNOWN ' not in r.stdout, r.stdout
 r = run()
 assert r.returncode == 0, (r.stdout, r.stderr)
+r = run('--annotated-only', '--additional-root=register_callback::lambda@',
+        '--root-filter=register_callback', '--fail-on-findings')
+assert r.returncode == 1 and 'register_callback::lambda@11:' in r.stdout, (r.stdout, r.stderr)
+assert 'MPI_Allreduce' in r.stdout and 'EFFECT ' + b in r.stdout, r.stdout
+r = run('--annotated-only', '--additional-root=same_signature::lambda@',
+        '--root-filter=same_signature', '--fail-on-findings')
+assert r.returncode == 1 and r.stdout.count('ROOT ') == 2, (r.stdout, r.stderr)
+assert 'EFFECT ' + b in r.stdout, r.stdout
+for owner in ('outer', 'captured'):
+    r = run('--annotated-only', '--root-filter=' + owner, '--fail-on-findings')
+    assert r.returncode == 1 and 'EFFECT ' + b in r.stdout, (owner, r.stdout, r.stderr)
 types = str(pathlib.Path(root) / 'types.cpp')
 impl = str(pathlib.Path(root) / 'types_impl.cpp')
 def types_run(*args):
