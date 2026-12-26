@@ -39,6 +39,15 @@ controller coordinates the pressure datum and initial state checks before
 publishing the candidate domains. Distributed FV binding, Cartesian refinement
 and parallel archive access still have group-specific setup calls.
 
+Before allocating solver state, `AdmitDomainActivity` checks for at least
+one active row in every overset domain and verifies fitted RANS wall data
+on every member. It combines the per-slot decisions on the control group.
+Standalone Cartesian ACM still checks connected pressure components.
+The solver reports RANS cell-center and first-layer distance minima from
+the time-policy reduction. A rank with no reporting callback contributes
+its local values too. Constructing or redistributing an FV plan by itself
+does not produce a global wall-distance report.
+
 | Mode | Geometry and state during a step | Execution |
 |---|---|---|
 | Single unstructured or [static Cartesian](CartesianDomain.md) | Fixed topology. A Cartesian solid mask can disable rows. Static forcing uses a relaxation source. | CPU or supported single-domain CUDA profile |

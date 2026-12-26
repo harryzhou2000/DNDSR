@@ -38,6 +38,16 @@ namespace DNDS::Cauchy
                       std::shared_ptr<Runtime::CommunicationWorker> worker = {});
         DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
             : name(std::move(domainName)), equation(std::move(physics)), finiteVolume(std::move(spatial)) {}
+
+    private:
+        // Only Domain can consume the controller's prior activity check.
+        friend class Domain;
+        struct ActivityChecked
+        {
+        };
+        DomainProblem(ActivityChecked, std::string name, PreparedDomainGeometry geometry,
+                      const DomainSettings &, const TimeSettings &, EquationSystem,
+                      Diagnostics::SetupProgress, std::shared_ptr<Runtime::CommunicationWorker>);
     };
 
     /// Restart-relevant mutable numerical state. Every member either appears

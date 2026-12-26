@@ -576,7 +576,30 @@ TEST_CASE("ACM wall-bounded first implicit correction transports the velocity an
         C::TimeSettings time;
         time.method = "bdf1";
         auto mesh = CFVTest::CartesianHexes(mpi, 3);
-        C::Domain domain("wall", mesh, settings, time);
+        std::string center, layer;
+        DNDS::Diagnostics::SetupProgress progress;
+        if (mpi.rank == 0)
+            progress = DNDS::Diagnostics::SetupProgress([&](const auto &event)
+                                                        {
+                if(event.state!=DNDS::Diagnostics::SetupProgressState::Starting) return;
+                if(event.phase=="FV/wall-center-distance") center=event.detail;
+                if(event.phase=="FV/first-layer-distance") layer=event.detail; });
+        C::Domain domain("wall", mesh, settings, time, progress);
+        const auto &wall = domain.Discretization().Metrics().WallDistance().value();
+        double minimum[]{wall.LocalMinimumCellCenterDistance(), wall.LocalMinimumFirstLayerDistance()};
+        MPI_Allreduce(MPI_IN_PLACE, minimum, 2, MPI_DOUBLE, MPI_MIN, mpi.comm);
+        if (mpi.rank == 0)
+        {
+            CHECK(center.find(fmt::format("global min {:.9e}", minimum[0])) != std::string::npos);
+            // A first-layer mask is retained only for resolved omega or
+            // explicitly replaced quadrature samples.
+            const bool sampled = resolved || settings.numerics.firstLayerCenterWallDistance;
+            CHECK(std::isfinite(minimum[1]) == sampled);
+            if (sampled)
+                CHECK(layer.find(fmt::format("global min {:.9e}", minimum[1])) != std::string::npos);
+            else
+                CHECK(layer.empty());
+        }
         REQUIRE(domain.Advance(1e-4).accepted);
         auto read = domain.Dofs().ReadOwned();
         const auto flow = read.Block("flow"), rans = read.Block("rans");

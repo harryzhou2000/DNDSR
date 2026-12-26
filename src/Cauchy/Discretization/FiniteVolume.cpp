@@ -40,6 +40,14 @@
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
+    namespace
+    {
+        PreparedDomainGeometry AdmitStandaloneFV(PreparedDomainGeometry geometry, bool checks)
+        {
+            R::CommunicationDetail::AgreePolicy(geometry.Communicator(), checks);
+            return geometry;
+        }
+    }
     FiniteVolume::FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress)
         : FiniteVolume(PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL,
@@ -47,7 +55,7 @@ namespace DNDS::Cauchy
                        settings, equation, std::move(progress), {}) {}
     FiniteVolume::FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress)
-        : FiniteVolume(std::move(geometry), settings, equation, std::move(progress), {}) {}
+        : FiniteVolume(AdmitStandaloneFV(std::move(geometry), settings.implicit.collectiveChecks), settings, equation, std::move(progress), {}) {}
     FiniteVolume FiniteVolume::WithImmersedStage(PreparedDomainGeometry geometry) const
     {
         DNDS_check_throw_info(geometry.Immersed() && geometry.Immersed() == PreparedGeometry().Immersed() &&
@@ -92,9 +100,9 @@ namespace DNDS::Cauchy
                                std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
                                const FiniteVolume *source, CFV::DerivedDataTransfer *transfer)
     {
-        // Agree the actual selection before optional stages can diverge. The
-        // metric plan retains this immutable policy for subsequent operators.
-        R::CommunicationDetail::AgreePolicy(geometry.Communicator(), settings.implicit.collectiveChecks);
+        // Public FV constructors admit the policy as a single group. Domain
+        // construction admits every slot together. Stages and redistribution
+        // inherit the immutable settings of an already admitted plan.
         R::CommunicationDetail::LocalStage(geometry.Communicator(), settings.implicit.collectiveChecks, [&]
                                            {
             geometry.Validate();
@@ -173,20 +181,6 @@ namespace DNDS::Cauchy
         // needs its own worker for the lifetime of this prepared plan.
         if (settings.execution.communicationExecution == "worker")
             data->communicationWorker = worker ? std::move(worker) : std::make_shared<Runtime::CommunicationWorker>();
-        if (equation.HasRANS())
-        {
-            auto setupStage = progress.Stage("FV/RANS-geometry");
-            real minimum[]{data->metrics.WallDistance()->LocalMinimumCellCenterDistance(),
-                           data->metrics.WallDistance()->LocalMinimumFirstLayerDistance()};
-            MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<real>{minimum, 2}, data->metrics.Communicator());
-            auto wallDistanceReport = progress.Stage("FV/wall-center-distance", fmt::format("global min {:.9e}; quadrature samples use {}", minimum[0],
-                                                                                            settings.numerics.cellCenterWallDistanceForQuadrature ? "cell center" : "quadrature policy"));
-            if (std::isfinite(minimum[1]))
-            {
-                auto firstLayerReport = progress.Stage("FV/first-layer-distance",
-                                                       fmt::format("{} global min {:.9e}", settings.numerics.firstLayerWallDistanceMethod, minimum[1]));
-            }
-        }
         const bool limitedVR = settings.numerics.limiter == "LVR" && settings.numerics.limitedVR.Active();
         {
             auto setupStage = progress.Stage("FV/stencil");

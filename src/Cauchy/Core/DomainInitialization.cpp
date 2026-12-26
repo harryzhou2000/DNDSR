@@ -1,5 +1,7 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Input/StateInput.hpp"
+#include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
+#include "Cauchy/Discretization/WallDistanceSamples.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Cauchy/Core/Simulation.hpp"
@@ -58,6 +60,8 @@ namespace DNDS::Cauchy
             std::optional<PendingSetup> result;
             MPI::LocalStage(MPIInfo(geometry.Communicator()), [&]
                             { result.emplace(Resolve(name, settings, geometry)); });
+            AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
+                                                                    result->inputs.settings.implicit.collectiveChecks}});
             return std::move(result.value());
         }
     };
@@ -71,7 +75,7 @@ namespace DNDS::Cauchy
 
     Domain::Domain(PendingSetup setup, std::string name, PreparedDomainGeometry geometry, const TimeSettings &time,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : _problem(std::move(name), std::move(geometry), setup.inputs.settings, time,
+        : _problem(DomainProblem::ActivityChecked{}, std::move(name), std::move(geometry), setup.inputs.settings, time,
                    std::move(setup.resources.equation), progress, rank ? rank->PayloadWorker(setup.inputs.settings.execution) : nullptr),
           _state(_problem, setup.inputs.settings, setup.resources.workers,
                  setup.inputs.initialConservative, progress),
@@ -100,6 +104,7 @@ namespace DNDS::Cauchy
         const auto members = placement.LocalDomains();
         std::vector<std::unique_ptr<Domain>> domains;
         std::vector<std::optional<Domain::PendingSetup>> prepared;
+        std::vector<DomainActivityInput> activity;
         std::vector<Input> local;
         std::vector<index> membership;
         bool gauges = false;
@@ -112,6 +117,7 @@ namespace DNDS::Cauchy
                                   (progress.empty() || progress.size()==n),"invalid domain construction slots");
             domains.resize(n);
             prepared.resize(n);
+            activity.resize(n);
             local.reserve(members.size());
             for (const auto &definition:config.Domains())
             {
@@ -124,8 +130,11 @@ namespace DNDS::Cauchy
                 const auto &domain=config.Domains()[id];
                 if(!progress.empty()) DNDS_check_throw_info(progress[id],"missing domain setup observer");
                 prepared[id].emplace(Domain::PendingSetup::Resolve(domain.placement.name,domain.settings,sources[id].value()));
+                activity[id]={&sources[id].value(),prepared[id]->resources.equation.HasRANS(),
+                              prepared[id]->inputs.settings.implicit.collectiveChecks};
                 if(timings) timings->at(id).domainSetup=MPI_Wtime()-started;
             } }, "another rank rejected domain physics or initial data");
+        AdmitDomainActivity(MPIInfo(control->Communicator()), activity);
         // The FV and linear setup providers retain group-specific plans.
         // Their construction must finish before the initial gauge reduction.
         Geom::Setup::PrepareGroups(control, members, [&](index id)
@@ -157,8 +166,9 @@ namespace DNDS::Cauchy
         const auto &lane = rank.Compute();
         // A standalone caller may supply rank-dependent policy values.
         // Pack each domain into a separate minimum/negative-minimum slot.
-        constexpr index width = 16;
-        std::vector<real> bounds(membership.size() * width, std::numeric_limits<real>::max());
+        constexpr index policyWidth = 16;
+        constexpr index width = policyWidth + 2;
+        std::vector<real> bounds(membership.size() * width, std::numeric_limits<real>::infinity());
         control->LocalStage([&]
                             {
             for(auto &input:local)
@@ -171,16 +181,44 @@ namespace DNDS::Cauchy
                 d._timePP=policy;
                 d._timeCompressionPower=settings.implicit.positivity.compressionPower;
                 auto *dst=bounds.data()+width*input.slot;
-                for(real x : {real(policy.enabled),policy.relax,policy.scale,policy.increaseLimit,
-                              real(d._timeCompressionPower),real(time.steady),real(MayNeedDatum(settings)),real(nccl)})
+                const std::array<real,policyWidth/2> controls{real(policy.enabled),policy.relax,policy.scale,policy.increaseLimit,
+                              real(d._timeCompressionPower),real(time.steady),real(MayNeedDatum(settings)),real(nccl)};
+                for(real x : controls)
                 {
                     *dst++=x;
                     *dst++=-x;
                 }
+                if(d.Discretization().Equation().HasRANS())
+                {
+                    const auto &distances=d.Discretization().Metrics().WallDistance().value();
+                    dst[0]=distances.LocalMinimumCellCenterDistance();
+                    dst[1]=distances.LocalMinimumFirstLayerDistance();
+                }
             } }, "local time setup failed on another rank");
         NumericalReductions(control).Reduce<Runtime::Reduction::Min>(SpanView<real>{bounds.data(), index(bounds.size())});
-        for (size_t j = 0; j < bounds.size(); j += 2)
-            DNDS_check_throw_info(bounds[j] == -bounds[j + 1], "physical timestep policy differs between domain ranks");
+        for (size_t slot = 0; slot < membership.size(); ++slot)
+            for (size_t j = slot * width; j < slot * width + policyWidth; j += 2)
+                DNDS_check_throw_info(bounds[j] == -bounds[j + 1], "physical timestep policy differs between domain ranks");
+
+        // These diagnostics share the policy reduction. No collective is
+        // conditional on a logger or on local ownership of wall cells.
+        for (const auto &input : local)
+        {
+            const auto &fv = input.domain.Discretization();
+            if (!input.progress || !fv.Equation().HasRANS())
+                continue;
+            const auto &settings = fv.Settings();
+            const auto *minimum = bounds.data() + input.slot * width + policyWidth;
+            auto setupStage = input.progress.Stage("FV/RANS-geometry");
+            auto wallDistanceReport = input.progress.Stage("FV/wall-center-distance", fmt::format(
+                                                                                          "global min {:.9e}, quadrature samples use {}", minimum[0],
+                                                                                          settings.numerics.cellCenterWallDistanceForQuadrature ? "cell center" : "quadrature policy"));
+            if (std::isfinite(minimum[1]))
+            {
+                auto report = input.progress.Stage("FV/first-layer-distance", fmt::format("{} global min {:.9e}",
+                                                                                          settings.numerics.firstLayerWallDistanceMethod, minimum[1]));
+            }
+        }
 
         std::vector<Datum> data;
         std::optional<PackedSums> sums;

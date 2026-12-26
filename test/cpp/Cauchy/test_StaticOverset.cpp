@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "StaticOversetFixture.hpp"
 #include "Cauchy/Geometry/BackgroundConstruction.hpp"
+#include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
@@ -377,6 +378,20 @@ TEST_CASE("Static overset matches a three-dimensional shell across split Cartesi
     const auto &bg = simulation.GetDomain(0).Discretization();
     const auto &fg = simulation.GetDomain(1).Discretization();
     const auto &activity = *fg.PreparedGeometry().Activity();
+    std::vector<C::DomainActivityInput> admission{{&bg.PreparedGeometry()}, {&fg.PreparedGeometry()}};
+    CHECK_NOTHROW(C::AdmitDomainActivity(mpi, admission));
+    const C::PreparedDomainGeometry independent(fg.PreparedGeometry().UnstructuredOwner());
+    if (mpi.rank == 0)
+        admission[1].source = mpi.size == 1 ? nullptr : &independent;
+    CHECK_THROWS(C::AdmitDomainActivity(mpi, admission));
+    admission[1].source = &fg.PreparedGeometry();
+    if (mpi.size > 1)
+    {
+        admission[1].collectiveChecks = mpi.rank != 0;
+        CHECK_THROWS(C::AdmitDomainActivity(mpi, admission));
+        admission[1].collectiveChecks = true;
+    }
+    CHECK_NOTHROW(C::AdmitDomainActivity(mpi, admission));
     CHECK(activity.NumActiveOwned() == fg.Metrics().NumCell());
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(activity.NumReceivers(), mpi.comm) == 54);
     CHECK(bg.Metrics().CartesianNumbering().Leaves().NumGlobal() > 512);
