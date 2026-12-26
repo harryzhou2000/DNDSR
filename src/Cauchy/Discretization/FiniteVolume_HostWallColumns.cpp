@@ -117,7 +117,7 @@ namespace DNDS::Cauchy
         const auto wall = hostWallColumns;
         const bool pure = wall->controls.PureEquilibrium();
         const auto &mean = state.PhysicalField(0).Owned();
-        const auto *grad = &WallGradient(pure, mean);
+        const auto &grad = WallGradient(pure, mean);
         const auto &tables = *wall->tables;
         if (tables.tasks.RowCount())
             R::SubmitArrays(engine, stream, [wall, pure](auto, auto tasks, auto points, auto means, auto gradient, auto output)
@@ -127,7 +127,7 @@ namespace DNDS::Cauchy
                     if (pure)
                         WallModel::WriteStation(output, i, 0, WallModel::ReduceEquilibrium(wall->gas, task.wall, task.begin, task.end, points, means));
                     else
-                        WallModel::WriteMixed(output, i, WallModel::ReduceMixed(wall->controls, wall->gas, task.wall, task.begin, task.end, points, means, gradient)); }); }, R::ReadAs<R::FixedRows<1>>(tables.tasks), R::ReadAs<R::FixedRows<1>>(tables.cells), R::ReadAs<R::UniformTableRows>(mean), R::ReadAs<R::UniformTableRows>(*grad), R::WriteAs<R::UniformTableRows>(wall->send));
+                        WallModel::WriteMixed(output, i, WallModel::ReduceMixed(wall->controls, wall->gas, task.wall, task.begin, task.end, points, means, gradient)); }); }, R::ReadAs<R::FixedRows<1>>(tables.tasks), R::ReadAs<R::FixedRows<1>>(tables.cells), R::ReadAs<R::UniformTableRows>(mean), R::ReadAs<R::UniformTableRows>(grad), R::WriteAs<R::UniformTableRows>(wall->send));
     }
 
     void FiniteVolume::Workspace::SubmitHostWallColumns(R::EagerEngine &engine, const R::ExecutionStream &stream,
@@ -139,7 +139,7 @@ namespace DNDS::Cauchy
         const auto wall = hostWallColumns;
         const bool pure = wall->controls.PureEquilibrium();
         const auto &mean = state.PhysicalField(0).Owned();
-        const auto *grad = &WallGradient(pure, mean);
+        const auto &grad = WallGradient(pure, mean);
         if (wall->faces.empty())
             return;
         auto &lowCells = lowOrderResidual ? lowOrderResidual->PhysicalField(0).Owned() : wall->unusedLow;
@@ -199,6 +199,6 @@ namespace DNDS::Cauchy
                         for (int q = 0; q < f.count; ++q)
                             force(f.boundaryBegin + q, j - 1) -= delta * (metric.GetFaceWeight(f.quadratureBegin + q) / f.area);
                 }
-            } }, R::ReadAs<R::UniformTableRows>(mean), R::ReadAs<R::UniformTableRows>(*grad), R::ReadAs<R::UniformTableRows>(wall->receive), R::ReadWriteAs<R::UniformTableRows>(faceValues), R::ReadWriteAs<R::UniformTableRows>(lowFaces), R::ReadWriteAs<R::UniformTableRows>(residual.PhysicalField(0).Owned()), R::ReadWriteAs<R::UniformTableRows>(lowCells), R::ReadWriteAs<R::FixedRows<3>>(boundaryMomentumFlux));
+            } }, R::ReadAs<R::UniformTableRows>(mean), R::ReadAs<R::UniformTableRows>(grad), R::ReadAs<R::UniformTableRows>(wall->receive), R::ReadWriteAs<R::UniformTableRows>(faceValues), R::ReadWriteAs<R::UniformTableRows>(lowFaces), R::ReadWriteAs<R::UniformTableRows>(residual.PhysicalField(0).Owned()), R::ReadWriteAs<R::UniformTableRows>(lowCells), R::ReadWriteAs<R::FixedRows<3>>(boundaryMomentumFlux));
     }
 }

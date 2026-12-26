@@ -417,6 +417,10 @@ rate when the terminal observation has published it. DITR retains its intermedia
 three rates and method parameters. Its next iteration rebuilds the residual
 scratch. The reader also accepts schema 2 archives with their full payload.
 Exact resume requires matching mathematical method parameters.
+All control ranks reuse the saved transient step duration, including any
+reduction made during retry. Physical step selection and output-time
+snapping resume after that attempt. No new CFL or positivity limit is
+evaluated for the restored attempt. An ordinary retry can halve its duration.
 
 `--restart <checkpoint.h5> --restart-mode meansOnly` starts a fresh solve
 directly from stored cell means. Internal steady checkpoints supply the active

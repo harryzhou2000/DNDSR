@@ -19,14 +19,14 @@ namespace DNDS::Geom::MeshTransitionDetail
                         {
             reads.resize(2 * slots);
             inputs.resize(reads.size());
-            for (auto *mesh : batch.members)
+            for (const auto mesh : batch.members)
                 for (size_t j = 0; j < 2; ++j)
                 {
-                    const auto i = 2 * mesh->slot + j;
-                    if (mesh->NeedsSupport(targets[j]))
+                    const auto i = 2 * mesh.get().slot + j;
+                    if (mesh.get().NeedsSupport(targets[j]))
                     {
-                        reads[i].emplace(mesh->ReadCone(j ? MeshRelation::BoundaryNodes : MeshRelation::CellNodes));
-                        inputs[i].emplace(AdjacencyRegistry::InverseInput{*reads[i], mesh->mpi});
+                        reads[i].emplace(mesh.get().ReadCone(j ? MeshRelation::BoundaryNodes : MeshRelation::CellNodes));
+                        inputs[i].emplace(AdjacencyRegistry::InverseInput{*reads[i], mesh.get().mpi});
                         required = 1;
                     }
                 } });
@@ -35,9 +35,9 @@ namespace DNDS::Geom::MeshTransitionDetail
         auto support = AdjacencyRegistry::InverseBatch(batch.control, batch.context, inputs);
         MPI::LocalStage(batch.control, [&]
                         {
-            for (auto *mesh : batch.members)
+            for (const auto mesh : batch.members)
                 for (size_t j = 0; j < 2; ++j)
-                    if (auto &rows = support[2 * mesh->slot + j])
-                        mesh->InstallSupport(targets[j], rows->Owned()); });
+                    if (auto &rows = support[2 * mesh.get().slot + j])
+                        mesh.get().InstallSupport(targets[j], rows->Owned()); });
     }
 }

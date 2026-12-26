@@ -320,6 +320,9 @@ namespace DNDS::Cauchy
         void UpdateImplicitSettings(const ImplicitSettings &settings);
         LinearWork Work() const;
         const NonlinearSolveState &State() const;
+        /// Check the solver's normalized component selection without changing
+        /// the live cursor. Exact restarts call this before publishing means.
+        void ValidateRestoreState(const NonlinearSolveState &state) const;
         void RestoreState(const NonlinearSolveState &state);
         /// Bind the shared live setup to an outer nonlinear policy such as
         /// pMG, applying the same new-attempt versus resume semantics as Solve.

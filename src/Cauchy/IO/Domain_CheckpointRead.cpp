@@ -7,7 +7,7 @@
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Geom/Setup/IdRowBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Setup/PartitionRows.hpp"
+#include "Geom/Setup/PartitionOrder.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Cauchy/Core/Domain.hpp"
@@ -317,33 +317,7 @@ namespace DNDS::Cauchy
                 requests.at(2 * slot + 1).emplace(Geom::Setup::IdRowInput{context, archivedLeafIds ? *archivedLeafIds : ids, targetLeafIds, true});
         }
 
-        struct Order
-        {
-            std::vector<index> sendOffsets, send, receiveOffsets, receive;
-            void Assign(const Runtime::RowTransferPlan &plan)
-            {
-                const auto flatten = [](const auto &peers, auto &offsets, auto &rows)
-                {
-                    offsets.push_back(0);
-                    for (const auto &peer : peers)
-                    {
-                        rows.insert(rows.end(), peer.begin(), peer.end());
-                        offsets.push_back(index(rows.size()));
-                    }
-                };
-                flatten(plan.SendRows(), sendOffsets, send);
-                flatten(plan.ReceiveRows(), receiveOffsets, receive);
-                // Dense legacy archives may discard source rows for holes.
-                DNDS_check_throw_info(!plan.HasCollisions() && index(receive.size()) == plan.DestinationRows(),
-                                      "checkpoint route does not cover the requested rows");
-            }
-            template <class T>
-            Geom::Setup::PartitionColumn<T> Column(const Runtime::Array<T> &source, Runtime::Array<T> &output) const
-            {
-                return {source, &output, &sendOffsets, &send, &receiveOffsets, {}, &receive};
-            }
-        };
-        Order cells, leaves;
+        Geom::Setup::PartitionOrder cells, leaves;
         std::tuple<std::vector<Geom::Setup::PartitionColumn<index>>, std::vector<Geom::Setup::PartitionColumn<real>>> payloads;
         Runtime::Array<index> mappedTopology, mappedActivity, mappedLeaves;
         Runtime::Array<real> mappedCoordinates, mappedStatistics;
@@ -649,8 +623,8 @@ namespace DNDS::Cauchy
 
         // File providers own their internal group protocols. Drain every
         // scheduled membership after rejection.
-        Geom::Setup::PrepareGroups(mpi, batch.members, [&](Reader *r)
-                                   { r->ReadFile(meansOnly); }, "another domain rejected its checkpoint file");
+        Geom::Setup::PrepareGroups(mpi, batch.members, [&](Reader &r)
+                                   { r.ReadFile(meansOnly); }, "another domain rejected its checkpoint file");
         std::vector<uint64_t> hashes;
         // Nonmembers contribute zero. A failed warm check is local to its
         // own slot. Pressure slots carry the expected member count, and the
@@ -662,18 +636,18 @@ namespace DNDS::Cauchy
                         {
             hashes.resize(2 * count);
             policy.resize(middleSlot + 2);
-            for (auto *r : batch.members)
+            for (Reader &r : batch.members)
             {
-                const auto i = r->slot;
-                r->Validate(paths[i], resolved, mode);
-                hashes[2 * i] = r->envelope.localHashes[0];
-                hashes[2 * i + 1] = r->envelope.localHashes[1];
-                policy[i] = !r->CompatibleWarm();
-                r->PrepareGauge(meansOnly);
-                policy[count + i] = r->observe ? r->mpi.size : 0;
-                if (r->state.timeStepper)
-                    policy[middleSlot] |= DomainInitialization::RequiresMiddle(*r->state.timeStepper, r->fv.Settings());
-                policy.back() |= r->fv.Settings().execution.nonlinearReduction == "nccl";
+                const auto i = r.slot;
+                r.Validate(paths[i], resolved, mode);
+                hashes[2 * i] = r.envelope.localHashes[0];
+                hashes[2 * i + 1] = r.envelope.localHashes[1];
+                policy[i] = !r.CompatibleWarm();
+                r.PrepareGauge(meansOnly);
+                policy[count + i] = r.observe ? r.mpi.size : 0;
+                if (r.state.timeStepper)
+                    policy[middleSlot] |= DomainInitialization::RequiresMiddle(*r.state.timeStepper, r.fv.Settings());
+                policy.back() |= r.fv.Settings().execution.nonlinearReduction == "nccl";
             } }, "another domain rejected its checkpoint schema");
         MPI::AllreduceInPlace<MPI::Reduction::BitXor>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{policy.data(), policy.size()}, mpi.comm);
@@ -681,16 +655,16 @@ namespace DNDS::Cauchy
         MPI::LocalStage(mpi, [&]
                         {
             directories.resize(2 * count);
-            for (const auto *r : batch.members)
+            for (const Reader &r : batch.members)
             {
-                r->ValidateHashes({hashes[2 * r->slot], hashes[2 * r->slot + 1]});
-                r->DescribeRoutes(directories);
+                r.ValidateHashes({hashes[2 * r.slot], hashes[2 * r.slot + 1]});
+                r.DescribeRoutes(directories);
             } });
         auto routes = Geom::Setup::BuildIdRows(mpi, control, directories);
-        for (auto *r : batch.members)
+        for (Reader &r : batch.members)
         {
-            r->route = std::move(routes[2 * r->slot]);
-            r->leafRoute = std::move(routes[2 * r->slot + 1]);
+            r.route = std::move(routes[2 * r.slot]);
+            r.leafRoute = std::move(routes[2 * r.slot + 1]);
         }
 
         // Activity, face statistics and old mesh records have variable width.
@@ -704,8 +678,8 @@ namespace DNDS::Cauchy
         MPI::LocalStage(mpi, [&]
                         {
             requests.resize(count);
-            for (auto *r : batch.members)
-                r->PrepareFields(requests[r->slot], !policy[r->slot]); });
+            for (Reader &r : batch.members)
+                r.PrepareFields(requests[r.slot], !policy[r.slot]); });
         ExchangeFieldRound(*control, rank, Runtime::FixedBindingBatch::Prepare(mpi, requests));
 
         std::optional<PackedSums> sums;
@@ -725,11 +699,11 @@ namespace DNDS::Cauchy
         std::vector<PackedSums::Contribution> contributions;
         MPI::LocalStage(mpi, [&]
                         {
-            for (auto *r : batch.members)
+            for (Reader &r : batch.members)
             {
-                r->FinishFields(rank);
-                if (r->observe)
-                    contributions.push_back({r->slot, r->integral->Local()});
+                r.FinishFields(rank);
+                if (r.observe)
+                    contributions.push_back({r.slot, r.integral->Local()});
             } });
         if (gauges)
             PackedSums::CombineBatch(*control, sums ? &*sums : nullptr, rank, contributions);
@@ -738,12 +712,12 @@ namespace DNDS::Cauchy
         MPI::LocalStage(mpi, [&]
                         {
             result.resize(count);
-            for (auto *r : batch.members)
+            for (Reader &r : batch.members)
             {
-                r->Finish(rank, sums ? &*sums : nullptr);
-                auto &input = *r->checkpoint;
-                if (input.stepper && DomainInitialization::RequiresMiddle(*input.stepper, r->fv.Settings()))
-                    stages.push_back({r->slot, r->domain, {}, nullptr,
+                r.Finish(rank, sums ? &*sums : nullptr);
+                auto &input = *r.checkpoint;
+                if (input.stepper && DomainInitialization::RequiresMiddle(*input.stepper, r.fv.Settings()))
+                    stages.push_back({r.slot, r.domain, {}, nullptr,
                                       DomainInitialization::DetachedMiddle{*input.stepper, input.middle}});
             } }, "another domain rejected its checkpoint values");
 
@@ -751,8 +725,8 @@ namespace DNDS::Cauchy
         // been admitted. The candidate owns both the stepper and its binding.
         if (policy[middleSlot])
             DomainInitialization::BindImplicit(control, rank, stages, count);
-        for (auto *r : batch.members)
-            result[r->slot] = std::move(r->checkpoint);
+        for (Reader &r : batch.members)
+            result[r.slot] = std::move(r.checkpoint);
         return result;
     }
 

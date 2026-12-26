@@ -7,6 +7,10 @@
 
 namespace DNDS::Geom
 {
+    namespace Cartesian
+    {
+        class CartesianCellNumbering;
+    }
     struct UnstructuredMesh;
     class LegacyFieldBridge;
     class MeshAdjacencyRead;
@@ -35,6 +39,7 @@ namespace DNDS::Geom
         friend struct NativeMeshOutput;
         friend struct NativeMeshSerialOutput;
         friend class AdjacencyRegistry;
+        friend class Cartesian::CartesianCellNumbering;
         friend class RelationPeriodicBits;
 
         EntityKind _kind{};

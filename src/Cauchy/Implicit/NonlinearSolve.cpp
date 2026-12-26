@@ -39,6 +39,7 @@ namespace DNDS::Cauchy
         index consecutiveReady = 0;
         int nextCoupledStage = 0;
         bool localConverged = false, localTerminal = false, held = false, skipNextPseudoGrowth = false;
+        bool groupedObservation = false;
         std::pair<index, real> reconstructionPositivity{0, 1};
         Phase phase = Phase::Idle;
         std::optional<NonlinearProgress> progress;
@@ -249,7 +250,8 @@ namespace DNDS::Cauchy
                               "nonlinear residual submission is out of order");
         auto &data = *_data;
         const NonlinearDetail::PhaseTimer timer(data.problem.control.profile, NonlinearProfile::Residual);
-        DNDS_check_throw_info(data.problem.evaluate, "this observation needs the simulation coordinator");
+        DNDS_check_throw_info(data.problem.evaluate && (!data.groupedObservation || data.problem.localEvaluation),
+                              "this observation needs the simulation coordinator");
         data.problem.evaluate();
         if (data.problem.control.profile)
             ++data.problem.control.profile->residualEvaluations;
@@ -279,7 +281,7 @@ namespace DNDS::Cauchy
                 if (!data.report.reconstructionUpdateMeasured)
                     data.report.reconstructionRelativeUpdate = 0;
                 const auto &preceding = data.problem.control.precedingStageResidualMax;
-                data.convergence.Observe(data.report.residual, preceding.empty() ? nullptr : &preceding);
+                data.convergence.Observe(data.report.residual, preceding.empty() ? nullptr : OptionalRef<const std::vector<real>>(preceding));
                 data.report.initialResidual = data.convergence.Initial();
                 data.report.referenceResidual = data.convergence.Reference();
                 data.report.residualTargetRatio = data.convergence.TargetRatio();
@@ -510,6 +512,23 @@ namespace DNDS::Cauchy
         return *_data->policy;
     }
 
+    bool NonlinearSolveGroup::CanObserve() const
+    {
+        const bool standalone = !communication && !rankLinear && !independentLinear && domains.size() == 1;
+        for (const NonlinearSession &domain : domains)
+        {
+            const auto &p = domain._data->problem;
+            if (spatial)
+            {
+                if (!p.produceNorms)
+                    return false;
+            }
+            else if (!p.evaluate || (!standalone && !p.localEvaluation))
+                return false;
+        }
+        return true;
+    }
+
     index NonlinearSolveGroup::BeginIteration()
     {
         std::exception_ptr failure;
@@ -519,6 +538,7 @@ namespace DNDS::Cauchy
             {
                 auto &domain = reference.get();
                 domain.BeginIteration();
+                domain._data->groupedObservation = spatial || communication || rankLinear || independentLinear || domains.size() != 1;
                 DNDS_check_throw_info(_iteration == domain.Iteration(),
                                       "colocated domains entered different nonlinear iterations");
             }
@@ -586,8 +606,11 @@ namespace DNDS::Cauchy
             spatial->CombineResiduals(contributions, failure);
         }
         else
+        {
+            DNDS_check_throw_info(CanObserve(), "standalone residual callback requires a single session");
             for (auto domain : domains)
                 domain.get().SubmitObservation();
+        }
         const auto observe = [&]
         {
             for (auto domain : domains)
@@ -802,7 +825,7 @@ namespace DNDS::Cauchy
         // unambiguous, including control ranks with no local domain. This is
         // required algorithmic ordering, independent of optional diagnostics.
         index bounds[]{1, 1, std::numeric_limits<index>::max(),
-                       std::numeric_limits<index>::max(), index(!group.HasLocalHistory())};
+                       std::numeric_limits<index>::max(), index(!group.HasLocalHistory()), index(group.CanObserve())};
         for (auto reference : group.domains)
         {
             const auto &session = reference.get();
@@ -815,7 +838,8 @@ namespace DNDS::Cauchy
             bounds[3] = std::min(bounds[3], -session.NextIteration());
         }
         if (group.communication)
-            (group.reductions ? *group.reductions : NumericalReductions(group.communication->Communicator())).Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 5});
+            (group.reductions ? *group.reductions : NumericalReductions(group.communication->Communicator())).Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 6});
+        DNDS_check_throw_info(bounds[5], "coordinated residuals require a spatial batch or local reports");
         group._measureHistory = group.spatial && !bounds[4];
         DNDS_check_throw_info((bounds[0] || bounds[1]) &&
                                   bounds[2] != std::numeric_limits<index>::max() &&
@@ -826,7 +850,7 @@ namespace DNDS::Cauchy
             policy.Solve(group);
     }
 
-    NonlinearIterationReport SolveNonlinear(NonlinearSession &session, SpatialBatch *observations)
+    NonlinearIterationReport SolveNonlinear(NonlinearSession &session, OptionalRef<SpatialBatch> observations)
     {
         NonlinearSolveGroup group;
         group.spatial = observations;

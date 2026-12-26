@@ -74,6 +74,14 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(false, "CUDA reconstruction restore is not compiled");
 #endif
             }
+            void CheckHistory(const R::Array<real>::ReadLease &history, const CFV::LimitedVRSettings &settings)
+            {
+                const auto values = history.View<R::UniformTableRows>();
+                DNDS_check_throw_info(values.Width() == settings.HistoryWidth(), "LVR history width differs");
+                Check({values, 0, 2}, true, {settings.alphaMax, settings.contactAlphaMax});
+                if (values.Width() == 3)
+                    Check({values, 2, 1}, true, {settings.weakAlphaMax, 0});
+            }
             void Check(EquationBlockArrayView<const real> values, bool capped = false, std::array<real, 2> caps = {})
             {
                 values.ValidateDevice(execution.context.device);
@@ -163,11 +171,37 @@ namespace DNDS::Cauchy
         restore.Commit();
         destination.PublishFinalized();
     }
+    void FiniteVolume::ValidateLocalReconstructionState(const ReconstructionState &state, const EquationDofs &warm,
+                                                        const EquationDofs &finalized, OptionalRef<const Runtime::Array<real>> history,
+                                                        const R::ExecutionStream &stream) const
+    {
+        DNDS_check_throw_info(state.owner == _data && state.coefficients && bool(history) == bool(state.limitedVRHistory),
+                              "exact reconstruction storage differs from the active plan");
+        RestoreExecution run(stream, Device(), true);
+        RestoreValidation validation(run, Metrics().NumCell(), std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(run.context)));
+        const auto check = [&](const EquationDofs &values)
+        {
+            state.WarmValues().RequireCompatible(values);
+            const auto read = values.ReadOwned(run.context);
+            for (index i = 0; i < values.BlockNumber(); ++i)
+                validation.Check(read.Block(i).owned);
+        };
+        check(warm);
+        if (state.distinctFinalized)
+            check(finalized);
+        if (history)
+        {
+            DNDS_check_throw_info(!history->Layout().IsVariable() && history->RowCount() == Metrics().NumCell(),
+                                  "exact LVR history shape differs");
+            validation.CheckHistory(history->Read(run.context), _data->settings.numerics.limitedVR);
+        }
+    }
     void FiniteVolume::RestoreReconstructionState(ReconstructionState &state,
                                                   const EquationDofs &warm, const EquationDofs &finalized,
-                                                  OptionalRef<const Runtime::Array<real>> limitedVRHistory, std::optional<R::ExecutionStream> stream) const
+                                                  OptionalRef<const Runtime::Array<real>> limitedVRHistory, std::optional<R::ExecutionStream> stream,
+                                                  bool collectiveChecks) const
     {
-        auto restore = ReserveReconstructionRestoreImpl(state, warm, limitedVRHistory, {}, true,
+        auto restore = ReserveReconstructionRestoreImpl(state, warm, limitedVRHistory, {}, collectiveChecks,
                                                         OptionalRef<const EquationDofs>(finalized), stream);
         restore.Commit();
         state.newLimitedVRStage = !limitedVRHistory;
@@ -295,12 +329,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!Algebra::Detail::Overlaps(historyInput->Storage(), state.limitedVRHistory->Storage()),
                                           "LVR history aliases its destination");
                     reservation->historySource.emplace(historyInput->Read(context));
-                    const auto values = reservation->historySource->View<R::UniformTableRows>();
-                    const std::array<real, 2> caps{_data->settings.numerics.limitedVR.alphaMax,
-                                                   _data->settings.numerics.limitedVR.contactAlphaMax};
-                    validation.Check({values, 0, 2}, true, caps);
-                    if (values.Width() == 3)
-                        validation.Check({values, 2, 1}, true, {_data->settings.numerics.limitedVR.weakAlphaMax, 0});
+                    validation.CheckHistory(*reservation->historySource, _data->settings.numerics.limitedVR);
                 }
                 std::vector<EquationBlockArrayView<const real>> inputRows, fluxInputRows;
                 std::vector<EquationBlockArrayView<real>> outputRows, fluxOutputRows;

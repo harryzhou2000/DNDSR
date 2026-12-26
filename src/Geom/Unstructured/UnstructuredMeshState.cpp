@@ -220,7 +220,7 @@ namespace DNDS::Geom
                                           relation.rows.ghost.RowCount() == size_t(source->second.NumGhost()),
                                       "named relation rows differ from canonical source space");
                 auto read = MeshAdjacencyRead(key, source->second, target->second, relation.state,
-                                              relation.rows.owned, &relation.rows.ghost);
+                                              relation.rows.owned, std::cref(relation.rows.ghost));
                 // A legacy descriptor names one fixed facade definition. A named
                 // copy may use different storage/index encoding, but may not change
                 // ordered slots or absent sentinels behind that same exact key.
@@ -235,7 +235,7 @@ namespace DNDS::Geom
                             relation.rows.ghost.SharedStorage() == fixed.ghost.SharedStorage())
                             break; // Exact retained layout/value aliases already checked above.
                         auto fixedRead = MeshAdjacencyRead(key, source->second, target->second, Adj_PointToLocal,
-                                                           fixed.owned, &fixed.ghost);
+                                                           fixed.owned, std::cref(fixed.ghost));
                         DNDS_check_throw_info(read.RowCount() == fixedRead.RowCount(),
                                               "named relation duplicates a facade definition with different source rows");
                         for (index row = 0; row < read.RowCount(); ++row)
@@ -296,25 +296,25 @@ namespace DNDS::Geom
             published.resize(inputs.size());
             identities.resize(inputs.size());
             audits.resize(CheckedSize::Multiply(inputs.size(), families));
-            for (auto *mesh : batch.members)
+            for (Publication &mesh : batch.members)
             {
-                auto &state = *mesh->result;
+                auto &state = *mesh.result;
                 if (state._audit.persistentIdentity)
                     for (const auto &[kind, values] : state._originalIds)
-                        audits[mesh->slot * families + size_t(kind)].emplace(
-                            AuditInput{mesh->mpi, state._spaces.at(kind).identity, values, state._audit.globalOwnedIds});
-                identities[mesh->slot].emplace(MeshIdentityInput{mesh->mpi, std::move(mesh->requestedIdentity),
-                                                               std::move(mesh->localMaxima)});
+                        audits[mesh.slot * families + size_t(kind)].emplace(
+                            AuditInput{mesh.mpi, state._spaces.at(kind).identity, values, state._audit.globalOwnedIds});
+                identities[mesh.slot].emplace(MeshIdentityInput{mesh.mpi, std::move(mesh.requestedIdentity),
+                                                               std::move(mesh.localMaxima)});
             } });
         AuditIds(control, context, audits);
         auto prepared = PrepareMeshIdentities(control, std::move(identities));
         MPI::LocalStage(control, [&]
                         {
-            for (auto *mesh : batch.members)
+            for (Publication &mesh : batch.members)
             {
-                mesh->result->_meshIdentity = std::move(prepared[mesh->slot]);
-                mesh->result->BindPreparedEpoch(mesh->result->_versions);
-                published[mesh->slot] = std::move(mesh->result);
+                mesh.result->_meshIdentity = std::move(prepared[mesh.slot]);
+                mesh.result->BindPreparedEpoch(mesh.result->_versions);
+                published[mesh.slot] = std::move(mesh.result);
             } });
         return published;
     }
@@ -538,11 +538,11 @@ namespace DNDS::Geom
             DNDS_check_throw_info(pair.owned.RowCount() == size_t(NumOwned(EntityKind::Node)) &&
                                       pair.ghost.RowCount() == size_t(NumGhost(EntityKind::Node)),
                                   "native geometry replacement changes node extent");
-            for (const auto *array : {&pair.owned, &pair.ghost})
+            for (const auto array : {std::cref(pair.owned), std::cref(pair.ghost)})
             {
-                DNDS_check_throw_info(array->GetDevice() == Runtime::Device::Host(), "native geometry requires host buffers");
-                auto read = array->Read();
-                for (size_t row = 0; row < array->RowCount(); ++row)
+                DNDS_check_throw_info(array.get().GetDevice() == Runtime::Device::Host(), "native geometry requires host buffers");
+                auto read = array.get().Read();
+                for (size_t row = 0; row < array.get().RowCount(); ++row)
                 {
                     DNDS_check_throw_info(read.View().RowSize(row) == 3, "native geometry row requires three components");
                     for (size_t component = 0; component < 3; ++component)
@@ -595,7 +595,7 @@ namespace DNDS::Geom
         DNDS_check_throw_info(found != _namedRelations.end(), "named relation definition is not published");
         const auto &relation = found->second.data;
         return MeshAdjacencyRead(key, Entities(key.from), Entities(key.to), relation.state,
-                                 relation.rows.owned, &relation.rows.ghost);
+                                 relation.rows.owned, std::cref(relation.rows.ghost));
     }
 
     std::vector<AdjacencyDescriptor> UnstructuredMeshState::RelationKeys() const

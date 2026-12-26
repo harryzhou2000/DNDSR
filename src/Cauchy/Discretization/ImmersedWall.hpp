@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "ImmersedDiagnostics.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
@@ -22,7 +24,7 @@ namespace DNDS::Cauchy
         std::optional<CFV::ImmersedExtension> extension;
         real viscosity = 0;
 
-        std::vector<CFV::ImmersedValue> Extend(const Runtime::Array<real> &means, Runtime::Array<real> *rate) const;
+        std::vector<CFV::ImmersedValue> Extend(const Runtime::Array<real> &means, OptionalRef<Runtime::Array<real>> rate) const;
         void WriteMeans(Runtime::Array<real> &means, const std::vector<CFV::ImmersedValue> &values) const;
     };
 
@@ -96,7 +98,7 @@ namespace DNDS::Cauchy
                                            const Sample &sample, real begin, real dt, real end,
                                            const TimeSettings &time, ImmersedUpdate &update) const;
         ImmersedLoads Measure(const PreparedDomainGeometry &geometry, const Array &state, real time,
-                              std::optional<index> body = {}, std::vector<ImmersedSiteObservation> *rows = nullptr) const;
+                              std::optional<index> body = {}, OptionalRef<std::vector<ImmersedSiteObservation>> rows = {}) const;
     };
 
     /// Frozen geometry and donor scratch. The caller may retain the returned

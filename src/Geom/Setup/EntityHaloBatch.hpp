@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+#include "DNDS/Core/PointerAnnotations.hpp"
 #include "Geom/Access/EntitySpace.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 
@@ -13,6 +15,7 @@ namespace DNDS::Geom::Setup
     struct EntityHaloRows
     {
         const EntitySpace &space;
+        DNDS_RAW_POINTER(abi, "MPI group handle for the halo")
         MPI_Comm domain;
         size_t columns = 0;
         std::vector<std::array<T, width>> values;
@@ -29,19 +32,22 @@ namespace DNDS::Geom::Setup
     {
         struct Input
         {
-            const EntitySpace *space;
+            OptionalRef<const EntitySpace> space{};
+            DNDS_RAW_POINTER(abi, "MPI group handle for route admission")
             MPI_Comm domain;
             size_t columns;
             bool needsContext = false;
-            const std::vector<index> *requested = nullptr;
+            OptionalRef<const std::vector<index>> requested = {};
         };
         static Runtime::RowTransferPlan Route(const std::shared_ptr<Runtime::CommunicationContext> &control,
                                               std::vector<Input> &inputs, bool optionalSlots = false);
 
     public:
+        /// Present members lend their numbering until Compile returns.
         struct Space
         {
-            const EntitySpace *space = nullptr;
+            OptionalRef<const EntitySpace> space{};
+            DNDS_RAW_POINTER(abi, "MPI group handle for compiled numbering")
             MPI_Comm domain = MPI_COMM_NULL;
         };
 
@@ -51,19 +57,21 @@ namespace DNDS::Geom::Setup
         static Runtime::RowTransferPlan Compile(const std::shared_ptr<Runtime::CommunicationContext> &control,
                                                 const std::vector<Space> &sets);
 
-        /// Ordered sparse pulls on independent numberings. A null space
+        /// Ordered sparse pulls on independent numberings. An empty space borrow
         /// denotes an absent membership or a slot unused in this round.
         /// Supply every owned row even on members with no requests.
         struct IndexLookup
         {
-            const EntitySpace *space = nullptr;
+            OptionalRef<const EntitySpace> space{};
+            DNDS_RAW_POINTER(abi, "MPI group handle for sparse lookup")
             MPI_Comm domain = MPI_COMM_NULL;
-            const std::vector<index> *values = nullptr;
-            const std::vector<index> *requested = nullptr;
+            OptionalRef<const std::vector<index>> values = {};
+            OptionalRef<const std::vector<index>> requested = {};
         };
 
         /// Transport belongs to the coordinator. Local builders retain no
         /// requests. BeginLookup copies the inputs into one Runtime transfer.
+        /// Caller-owned numbering and rows are borrowed only until it returns.
         /// Wait returns replies in slot order, then in requested row order.
         class LookupOperation
         {
@@ -99,7 +107,7 @@ namespace DNDS::Geom::Setup
                 {
                     if (!slot)
                     {
-                        inputs.push_back({nullptr, MPI_COMM_NULL, 0});
+                        inputs.push_back({{}, MPI_COMM_NULL, 0});
                         continue;
                     }
                     slot->space.Validate();
@@ -107,7 +115,7 @@ namespace DNDS::Geom::Setup
                                           slot->values.size() == size_t(slot->space.NumOwned()) &&
                                           slot->columns <= width && (slot->columns || slot->values.empty()),
                                           "entity halo slot shape mismatch");
-                    inputs.push_back({&slot->space, slot->domain, slot->columns});
+                    inputs.push_back({std::cref(slot->space), slot->domain, slot->columns});
                 } });
             auto route = Route(control, inputs);
             Runtime::Array<T> source;

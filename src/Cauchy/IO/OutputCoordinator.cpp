@@ -768,6 +768,7 @@ namespace DNDS::Cauchy
             std::string token;
             std::vector<index> writers;
             std::vector<real> observed;
+            std::vector<std::string> prefixes;
             std::vector<Json> manifests;
             MPI::LocalStage(mpi, [&]
                             {
@@ -798,8 +799,10 @@ namespace DNDS::Cauchy
             MPI::LocalStage(mpi, [&]
                             {
                 manifests.resize(size_t(domains));
+                prefixes.resize(size_t(domains));
                 for (auto id : writers)
                 {
+                    prefixes[id] = plan.VisualizationPrefix(id, token);
                     if (simulation.Placement().DomainRank(id) != 0)
                         continue;
                     logger->Info(fmt::format("Writing {} D{}{}",
@@ -808,7 +811,7 @@ namespace DNDS::Cauchy
                                              : checkpoint                  ? "checkpoint"
                                                                            : "visualization",
                                              id, token));
-                    const auto prefix = plan.VisualizationPrefix(id, token);
+                    const auto &prefix = prefixes[id];
                     Json artifacts = Json::array();
                     if (checkpoint)
                         artifacts.push_back({{"kind", "checkpoint"},
@@ -853,20 +856,19 @@ namespace DNDS::Cauchy
             else
             {
                 OutputStaging staging;
-                std::vector<std::optional<PreparedVisualization>> snapshots;
                 if (visualization)
-                    snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging, true);
-                Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
-                                           {
-                    auto &domain = simulation.GetDomain(id);
-                    const auto &context = domain.Discretization().Metrics().Communication();
-                    const auto prefix = plan.VisualizationPrefix(id, token);
-                    if (visualization)
-                        snapshots[id]->Write(prefix, context);
-                    if (wall)
-                        domain.CaptureImmersedWall(true, sequence).Write(prefix, context, ImmersedOutputSettings(output));
-                    if (checkpoint)
-                        domain.WriteInternalCheckpoint(plan.InternalCheckpointPath(id, token), currentConfigJson, Cursor(id), controller); }, "another domain could not write its internal output");
+                {
+                    auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging, true);
+                    PreparedVisualization::WriteBatch(simulation.Placement(), snapshots, prefixes);
+                }
+                if (wall || checkpoint)
+                    Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
+                                               {
+                        auto &domain = simulation.GetDomain(id);
+                        if (wall)
+                            domain.CaptureImmersedWall(true, sequence).Write(prefixes[id], domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output));
+                        if (checkpoint)
+                            domain.WriteInternalCheckpoint(plan.InternalCheckpointPath(id, token), currentConfigJson, Cursor(id), controller); }, "another domain could not write its internal output");
                 MPI::LocalStage(mpi, [&]
                                 {
                     for (auto id : writers)
@@ -895,7 +897,7 @@ namespace DNDS::Cauchy
 
         bool Record(real dt, index retries,
                     const std::vector<PhysicalStepLimit> &limits,
-                    bool useLimits, bool printConsole, bool forceHistory, AcceptedObservation *observation = nullptr)
+                    bool useLimits, bool printConsole, bool forceHistory, OptionalRef<AcceptedObservation> observation = {})
         {
             int allReached = 1;
             std::optional<MovingStepProgress> motion;
@@ -1025,7 +1027,7 @@ namespace DNDS::Cauchy
         }
 
         void WriteSnapshot(const std::string &token, bool checkpoint, bool visualization,
-                           AcceptedObservation *observation = nullptr)
+                           OptionalRef<AcceptedObservation> observation = {})
         {
             // Live and final snapshots are independent observation events.
             // Scheduled snapshots consume the endpoint prepared with history.
@@ -1065,14 +1067,9 @@ namespace DNDS::Cauchy
                 {
                     OutputStaging staging;
                     auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging);
-                    // A recoverable rejection by the first file group must
-                    // not strand peers in a later, overlapping membership.
-                    Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
-                                               {
-                        const auto &context = simulation.GetDomain(id).Discretization().Metrics().Communication();
-                        snapshots[id]->Write(prefixes[id], context);
-                        if (wall)
-                            wall->Write(prefixes[id], context, ImmersedOutputSettings(output)); }, "another domain could not write its visualization");
+                    PreparedVisualization::WriteBatch(simulation.Placement(), snapshots, prefixes);
+                    if (wall)
+                        wall->Write(prefixes[0], simulation.Placement().Context(0), ImmersedOutputSettings(output));
                 }
             }
             // A missing observation vetoes only its own slot. Nonmembers are
@@ -1182,14 +1179,14 @@ namespace DNDS::Cauchy
             const bool reached =
                 Record(dt, retries, limits, useLimits,
                        printConsole || (output.consoleInterval > 0 && (checkpoint || visualization)),
-                       false, &observation);
+                       false, std::ref(observation));
             MaybeReportAllocations();
             if (checkpoint || visualization)
             {
                 const auto token = checkpointTimeDue || visualizationTimeDue
                                        ? OutputPlan::TimeToken(simulation.Time())
                                        : OutputPlan::StepToken(simulation.Step());
-                WriteSnapshot(token, checkpoint, visualization, &observation);
+                WriteSnapshot(token, checkpoint, visualization, std::ref(observation));
             }
             return reached;
         }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/PackedSums.hpp"
 #include "Cauchy/Discretization/SpatialPublication.hpp"
@@ -47,13 +49,13 @@ namespace DNDS::Cauchy
         const FiniteVolume &plan;
         EquationDofs state;
         AuxiliaryValues &values;
-        const std::vector<Runtime::TransferBinding> *means;
-        MeanGradients *gradients;
+        OptionalRef<const std::vector<Runtime::TransferBinding>> means;
+        OptionalRef<MeanGradients> gradients;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
         AuxiliaryInputs inputs;
         real time;
-        FiniteVolume::ReconstructionState *reconstruction = nullptr;
-        const QueuedEvaluationDependency *dependency = nullptr;
+        OptionalRef<FiniteVolume::ReconstructionState> reconstruction;
+        OptionalRef<const QueuedEvaluationDependency> dependency;
     };
     struct MeanResidual
     {
@@ -135,7 +137,7 @@ namespace DNDS::Cauchy
         static void Run(Admission checks, Runtime::EagerEngine &engine,
                         const Runtime::ExecutionStream &compute, const Runtime::ExecutionStream &communication,
                         const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly,
-                        SpatialBatch *batch = nullptr, bool asynchronous = false, const std::vector<index> *explicitSlots = nullptr);
+                        OptionalRef<SpatialBatch> batch = {}, bool asynchronous = false, OptionalRef<const std::vector<index>> explicitSlots = {});
 
     public:
         /// Sampling refreshes the means and finalized coefficients without

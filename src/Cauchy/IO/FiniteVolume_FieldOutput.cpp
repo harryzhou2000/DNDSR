@@ -7,6 +7,9 @@
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Serializer/HDF5Compression.hpp"
+#include "Geom/Setup/MeshCounts.hpp"
+#include "Geom/Setup/IdRowBatch.hpp"
+#include "Geom/Setup/PartitionOrder.hpp"
 #include <unordered_map>
 
 namespace DNDS::Cauchy
@@ -49,156 +52,244 @@ namespace DNDS::Cauchy
         return cache;
     }
 
-    std::shared_ptr<const BoundaryOutputGeometry> FiniteVolume::Data::PrepareBoundaryOutput() const
+    /// Cold visualization geometry is independent of statistical sampling.
+    /// Keep all artifacts detached until every frame and row route succeeds.
+    struct FiniteVolume::BoundaryPreparation : Geom::Setup::MeshMember
     {
-        metrics.Validate();
-        std::lock_guard<std::mutex> lock(boundaryOutputMutex.mutex);
-        if (boundaryOutputGeometry && boundaryOutputGeometry->HasFileLayout())
-            return boundaryOutputGeometry;
-        const auto publish = [&](BoundaryOutputGeometry plan)
+        using Layout = Geom::NativeMeshOutput;
+        const Data &data;
+        bool active;
+        std::shared_ptr<BoundaryOutputGeometry> plan = std::make_shared<BoundaryOutputGeometry>();
+        std::shared_ptr<Layout> patches = std::make_shared<Layout>();
+        R::Array<index> numerical, physical;
+        R::Array<real> normals;
+        Geom::Setup::PartitionOrder order;
+        std::tuple<std::vector<Geom::Setup::PartitionColumn<real>>> payloads;
+        std::vector<int> flags;
+        std::shared_ptr<const Geom::UnstructuredMeshState> retained;
+
+        explicit BoundaryPreparation(const FiniteVolume &fv)
+            : MeshMember(MPIInfo(fv.Metrics().Communicator())), data(*fv._data),
+              active(data.geometry.IsCartesian() || data.geometry.Activity()), flags(data.zoneIds.size() + 1)
         {
-            if (boundaryOutputGeometry)
-                plan.deviceRows = boundaryOutputGeometry->deviceRows;
-            boundaryOutputGeometry = std::make_shared<const BoundaryOutputGeometry>(std::move(plan));
-            return boundaryOutputGeometry;
-        };
-        if (geometry.IsCartesian() || geometry.Activity())
+            data.metrics.Validate();
+        }
+
+        std::string Describe() const
+        {
+            return Json{data.geometry.IsCartesian(), active, data.zoneIds}.dump();
+        }
+
+        auto Names() const
         {
             std::vector<std::pair<int, std::string>> names;
-            for (const auto zone : zoneIds)
-            {
-                const auto begin = names.size();
-                for (const auto &[name, id] : settings.mesh.boundaryIds)
-                    if (zone == id)
-                        names.emplace_back(zone, name);
-                if (names.size() == begin)
-                    names.emplace_back(zone, "");
-            }
-            return publish(BoundaryOutputGeometry::FromActiveFaces(geometry, boundaryOutputRows, std::move(names)));
+            for (size_t k = 0; k < data.zoneIds.size(); ++k)
+                if (active || flags[k + 1])
+                {
+                    const int zone = data.zoneIds[k];
+                    const auto begin = names.size();
+                    for (const auto &[name, id] : data.settings.mesh.boundaryIds)
+                        if (zone == id)
+                            names.emplace_back(zone, name);
+                    if (names.size() == begin)
+                        names.emplace_back(zone, "");
+                }
+            return names;
         }
-        const auto &mesh = geometry.UnstructuredOwner();
-        auto extracted = mesh->ExtractBoundary();
-        const MPIInfo mpi(metrics.Communicator());
-        R::Array<BoundaryOutputRow> rows;
-        std::unordered_map<index, index> byFace;
-        std::vector<R::RowRequest> requests;
-        std::vector<int> zones;
-        std::vector<int> used(zoneIds.size(), 0);
-        bool remote = false;
-        index globalFaces = 0;
-        MPI::LocalStage(mpi, [&]
-                        {
-            const auto volumeState = mesh->CurrentNativeState();
-            const auto identifiers = volumeState->ReadOriginalEntityIds(Geom::EntityKind::Bnd);
-            DNDS_check_throw_info(identifiers, "volume mesh lacks persistent boundary IDs");
-            auto native = volumeState->Snapshot(R::Device::Host()).AcquireRead();
-            const auto source = native.HostView();
-            const auto faceSpace = volumeState->Entities(Geom::EntityKind::Face);
-            // Face, boundary record and FV parent ownership can all differ
-            // after a recut. Only the parent cell owner has the flux row.
-            // The current global face number identifies that row even when
-            // its face is a ghost there. No global-size array is allocated.
-            const auto faceNumbers = faceSpace.ReadNumbering();
-            const auto parents = Geom::MeshAdjacencyRead::Current(*mesh, Geom::Adj::Bnd2Cell, mesh->CurrentNativeRequirements());
-            globalFaces = faceSpace.NumGlobal();
-            byFace.reserve(boundaryOutputRows.size());
-            for (index row = 0; row < index(boundaryOutputRows.size()); ++row)
-                DNDS_check_throw_info(byFace.emplace(faceNumbers.LocalToGlobal(boundaryOutputRows[row].face), row).second,
-                                      "duplicate numerical boundary face");
-            std::unordered_map<index, index> sourceRows;
-            sourceRows.reserve(mesh->NumBnd());
-            for (index iBnd = 0; iBnd < mesh->NumBnd(); ++iBnd)
-                sourceRows.emplace(identifiers->View()(iBnd, 0), iBnd);
-            const auto extractedState = extracted->CurrentNativeState();
-            const auto &provenance = extractedState->Provenance();
-            DNDS_check_throw_info(provenance, "boundary output requires extraction ancestry");
-            const auto ancestry = provenance->sourceIds.at(Geom::EntityKind::Cell).Read();
-            const auto ids = ancestry.View<R::FixedRows<1>>();
-            requests.reserve(ids.RowCount());
-            zones.reserve(ids.RowCount());
-            for (index iRow = 0; iRow < ids.RowCount(); ++iRow)
-            {
-                const index sourceBnd = sourceRows.at(ids(iRow, 0));
-                const auto faces = source.BoundaryFaces(sourceBnd);
-                DNDS_check_throw_info(faces.size() == 1 && faces[0] >= 0 && faces[0] < faceSpace.NumLocal(),
-                                      "boundary output requires the physical face in the mesh closure");
-                const auto global = faceNumbers.LocalToGlobal(faces[0]);
-                const int owner = parents.Target().Owner(parents.ReadEntry(sourceBnd, 0).global);
-                const int zone = source.GetBndZone(sourceBnd);
-                requests.push_back({owner, global, iRow});
-                remote = remote || owner != mpi.rank;
-                zones.push_back(zone);
-                used.at(zoneSlots.at(zone)) = 1;
-            } });
-        const bool routeRequired = MPI::AllreduceValue<MPI::Reduction::Max>(int(remote), mpi.comm) != 0;
-        std::optional<R::RowTransferPlan> route;
-        if (routeRequired)
+
+        /// A boundary, its geometric face and its owning numerical cell can
+        /// live on three different ranks. Join by the current global face ID.
+        DNDS_LOCAL_OPERATOR void DescribeFaces(std::vector<std::optional<Layout::Input>> &layouts)
         {
-            auto context = metrics.Communication();
-            R::RowTransferPlan discovery(context, globalFaces, extracted->NumCell(), requests);
-            std::vector<std::vector<index>> send;
-            MPI::LocalStage(mpi, [&]
-                            {
-                send = discovery.SendRows();
-                for (auto &peer : send)
-                    for (auto &face : peer)
-                    {
-                        auto found = byFace.find(face);
-                        DNDS_check_throw_info(found != byFace.end(), "missing numerical boundary face on the parent owner");
-                        face = found->second;
-                    } });
-            route = R::RowTransferPlan::Known(context, index(boundaryOutputRows.size()), extracted->NumCell(),
-                                              std::move(send), discovery.ReceiveRows());
+            if (!data.geometry.IsCartesian())
+            {
+                retained = data.geometry.UnstructuredOwner()->CurrentNativeState();
+                layouts[2 * slot].emplace(Layout::Input{*retained, mpi});
+            }
+            if (active)
+            {
+                *plan = BoundaryOutputGeometry::FromActiveFaces(*patches, data.geometry, data.boundaryOutputRows, Names());
+                return;
+            }
+            layouts[2 * slot + 1].emplace(Layout::Input{*retained, mpi, true});
+            const auto access = retained->Snapshot(R::Device::Host()).AcquireRead();
+            const auto view = access.HostView();
+            const auto space = retained->Entities(Geom::EntityKind::Face);
+            const auto faces = space.ReadNumbering();
+            const auto &rows = data.boundaryOutputRows;
+            numerical = R::Array<index>(R::RowLayout::Dense(index(rows.size()), 1));
+            auto write = numerical.Write();
+            std::unordered_map<index, index> lookup;
+            lookup.reserve(rows.size());
+            for (size_t i = 0; i < rows.size(); ++i)
+            {
+                const auto id = faces.LocalToGlobal(rows[i].face);
+                DNDS_check_throw_info(lookup.emplace(id, index(i)).second, "duplicate numerical boundary face");
+                write.View()(i, 0) = id;
+            }
+            std::vector<index> file;
+            auto zones = std::make_shared<std::vector<int>>();
+            for (index bnd = 0; bnd < view.NumBnd(); ++bnd)
+            {
+                const int zone = view.GetBndZone(bnd);
+                if (Geom::FaceIDIsPeriodic(zone))
+                    continue;
+                const auto adjacent = view.BoundaryFaces(bnd);
+                DNDS_check_throw_info(adjacent.size() == 1 && adjacent[0] >= 0 && adjacent[0] < space.NumLocal(),
+                                      "boundary output needs the face in its source closure");
+                const auto id = faces.LocalToGlobal(adjacent[0]);
+                file.push_back(id);
+                zones->push_back(zone);
+                flags.at(1 + data.zoneSlots.at(zone)) = 1;
+                const auto found = lookup.find(id);
+                if (found == lookup.end())
+                    flags[0] = 1;
+                else
+                {
+                    DNDS_check_throw_info(rows.at(found->second).zone == zone, "boundary zone differs from FV parent");
+                    plan->fileToFV.push_back(found->second);
+                }
+            }
+            flags[0] |= rows.size() != file.size();
+            physical = R::Array<index>(R::RowLayout::Dense(index(file.size()), 1));
+            auto ids = physical.Write();
+            for (size_t i = 0; i < file.size(); ++i)
+                ids.View()(i, 0) = file[i];
+            plan->zones = std::move(zones);
         }
-        R::Array<real> normals;
-        std::vector<index> fileToFV;
-        MPI::LocalStage(mpi, [&]
+
+        DNDS_LOCAL_OPERATOR void PrepareFields(std::vector<std::optional<Layout>> &layouts,
+                                               const Geom::Setup::MeshCounts<2> &counts,
+                                               std::vector<std::optional<Geom::Setup::IdRowInput>> &routes)
+        {
+            if (auto &volume = layouts[2 * slot])
+                plan->volume = std::make_shared<const Layout>(std::move(*volume));
+            if (active)
+            {
+                const auto [base, total] = counts.Prefix(*this);
+                patches->nodeOffset = base[0];
+                patches->cellOffset = base[1];
+                patches->globalNodes = patches->globalConnectivity = total[0];
+                patches->globalCells = total[1];
+                for (auto &value : patches->connectivity)
+                    value += base[0];
+                for (auto &value : patches->offsets)
+                    value += base[0];
+            }
+            else
+            {
+                *patches = std::move(layouts[2 * slot + 1].value());
+                DNDS_check_throw_info(patches->types.size() == plan->zones->size(), "boundary file rows changed");
+                if (flags[0])
+                {
+                    routes[slot].emplace(Geom::Setup::IdRowInput{data.metrics.Communication(), numerical, physical, true});
+                    plan->fileToFV.clear();
+                }
+                else if (std::is_sorted(plan->fileToFV.begin(), plan->fileToFV.end()))
+                    plan->fileToFV.clear();
+                const auto &rows = data.boundaryOutputRows;
+                plan->rows = SampleRows(rows, false);
+                normals = R::Array<real>(R::RowLayout::Dense(index(rows.size()), 3));
+                auto write = normals.Write();
+                const auto values = write.View<R::FixedRows<3>>();
+                for (size_t i = 0; i < rows.size(); ++i)
+                {
+                    const auto &row = rows[plan->fileToFV.empty() ? i : plan->fileToFV.at(i)];
+                    DNDS_check_throw_info(row.cell >= 0 && row.cell < data.metrics.NumCell(), "boundary parent is not owned");
+                    for (int d = 0; d < 3; ++d)
+                        values(i, d) = row.area * row.normal[d];
+                }
+                plan->names = std::make_shared<const std::vector<std::pair<int, std::string>>>(Names());
+            }
+            plan->patches = patches;
+        }
+
+        DNDS_LOCAL_OPERATOR void Route(const std::vector<std::optional<R::RowTransferPlan>> &routes)
+        {
+            if (active)
+                return;
+            if (!routes[slot])
+            {
+                plan->normals = std::move(normals);
+                return;
+            }
+            plan->route = routes[slot];
+            order.Assign(*plan->route, true);
+            std::get<0>(payloads).push_back(order.Column(normals, plan->normals));
+        }
+    };
+
+    void FiniteVolume::PrepareBoundaryObservations(const std::shared_ptr<R::CommunicationContext> &context,
+                                                   const std::vector<OptionalRef<const FiniteVolume>> &slots)
+    {
+        using Member = BoundaryPreparation;
+        const MPIInfo control(context->Communicator());
+        auto cold = slots;
+        int any = 0;
+        MPI::LocalStage(control, [&]
                         {
-            const index count = index(boundaryOutputRows.size());
-            DNDS_check_throw_info(route || count == extracted->NumCell(), "inconsistent local boundary counts");
-            rows = boundaryOutputGeometry ? boundaryOutputGeometry->rows : SampleRows(boundaryOutputRows, false);
-            normals = R::Array<real>(R::RowLayout::Dense(count, 3));
-            auto writeNormals = normals.Write();
-            const auto normalOutput = writeNormals.View<R::FixedRows<3>>();
-            if (!route)
-                fileToFV.resize(size_t(count));
-            bool permuted = false;
-            for (index iRow = 0; iRow < count; ++iRow)
+            for(auto &slot:cold)
+                if(slot)
+                {
+                    const auto &data=*slot->_data;
+                    data.metrics.Validate();
+                    std::lock_guard<std::mutex> lock(data.boundaryOutputMutex.mutex);
+                    if(data.boundaryOutputGeometry && data.boundaryOutputGeometry->HasFileLayout())
+                        slot.Reset();
+                    else
+                        any=1;
+                } });
+        if (!MPI::AllreduceValue<MPI::Reduction::Max>(any, control.comm))
+            return;
+        Geom::Setup::MeshGroup<Member> batch(control, context, cold);
+        std::vector<std::optional<Member::Layout::Input>> layouts;
+        std::vector<std::optional<Geom::Setup::IdRowInput>> routes;
+        MPI::LocalStage(control, [&]
+                        {
+            layouts.resize(CheckedSize::Multiply(slots.size(),size_t(2)));
+            routes.resize(slots.size());
+            for(Member &m : batch.members)
+                m.DescribeFaces(layouts); });
+        auto geometry = Member::Layout::BuildBatch(control, context, layouts);
+        Geom::Setup::MeshCounts<2> counts(batch, [](const Member &m)
+                                          { return std::array<index, 2>{index(m.patches->pointSourceRows.size()), index(m.patches->types.size())}; });
+        // Zone widths vary by slot. Agree the sparse participation metadata
+        // first, then reduce the flags and remote-owner decisions together.
+        auto widths = batch.Maxima([](const Member &m)
+                                   { return CheckedSize::Cast<int>(m.flags.size()); });
+        std::vector<int> offsets, flags;
+        MPI::LocalStage(control, [&]
+                        {
+            offsets.push_back(0);
+            for (auto width:widths)
+                offsets.push_back(CheckedSize::Add(offsets.back(),width));
+            flags.resize(offsets.back());
+            for(Member &m : batch.members)
+                std::copy(m.flags.begin(),m.flags.end(),flags.begin()+offsets[m.slot]); });
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{flags.data(), flags.size()}, control.comm);
+        MPI::LocalStage(control, [&]
+                        {
+            for(Member &m : batch.members)
             {
-                const index sample = route ? iRow : byFace.at(requests[iRow].sourceRow);
-                const auto &row = boundaryOutputRows.at(sample);
-                DNDS_check_throw_info(row.cell < metrics.NumCell() && (route || row.zone == zones[iRow]),
-                                      "boundary output ancestry and face routing disagree");
-                if (!route)
-                    fileToFV[iRow] = sample;
-                permuted |= sample != iRow;
-                for (int d = 0; d < 3; ++d)
-                    normalOutput(iRow, d) = row.normal[d] * row.area;
-            }
-            if (!permuted)
-                fileToFV.clear(); });
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{used.data(), used.size()}, mpi.comm);
-        std::vector<std::pair<int, std::string>> names;
-        for (index iZone = 0; iZone < index(used.size()); ++iZone)
-            if (used[iZone])
-            {
-                const auto zone = zoneIds[iZone];
-                const auto begin = names.size();
-                for (const auto &[name, id] : settings.mesh.boundaryIds)
-                    if (zone == id)
-                        names.emplace_back(zone, name);
-                if (names.size() == begin)
-                    names.emplace_back(zone, "");
-            }
-        BoundaryOutputGeometry geometry;
-        geometry.mesh = std::move(extracted);
-        geometry.rows = std::move(rows);
-        geometry.route = std::move(route);
-        geometry.zones = std::make_shared<const std::vector<int>>(std::move(zones));
-        geometry.names = std::make_shared<const std::vector<std::pair<int, std::string>>>(std::move(names));
-        geometry.fileToFV = std::move(fileToFV);
-        geometry.normals = geometry.InFileOrder(std::move(normals), metrics.Communication());
-        return publish(std::move(geometry));
+                std::copy_n(flags.begin()+offsets[m.slot],m.flags.size(),m.flags.begin());
+                m.PrepareFields(geometry,counts,routes);
+            } });
+        std::vector<std::optional<R::RowTransferPlan>> plans(slots.size());
+        bool remote = false;
+        for (size_t i = 0; i < widths.size(); ++i)
+            remote |= widths[i] && flags[offsets[i]];
+        if (remote)
+            plans = Geom::Setup::BuildIdRows(control, context, routes);
+        using Normals = Geom::Setup::MeshPhase<&Member::Route, Geom::Setup::PayloadRound<real>>;
+        Geom::Setup::RunMeshPhases<Normals>(batch, plans);
+        for (Member &m : batch.members)
+        {
+            auto &data = m.data;
+            std::lock_guard<std::mutex> lock(data.boundaryOutputMutex.mutex);
+            if (data.boundaryOutputGeometry)
+                m.plan->deviceRows = data.boundaryOutputGeometry->deviceRows;
+            data.boundaryOutputGeometry = std::move(m.plan);
+        }
     }
 
     void FiniteVolume::WriteVisualization(const EquationDofs &state, const ReconstructionState &reconstruction, const Workspace &workspace,
@@ -238,13 +329,14 @@ namespace DNDS::Cauchy
 
     std::shared_ptr<const BoundaryOutputGeometry> FiniteVolume::PrepareBoundaryObservation() const
     {
-        return _data->PrepareBoundaryOutput();
+        PrepareBoundaryObservations(Metrics().Communication(), {std::cref(*this)});
+        return _data->boundaryOutputGeometry;
     }
 
     void FiniteVolume::CaptureHostFields(const EquationDofs &state, const Workspace &workspace, bool capture,
                                          const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
                                          R::EagerEngine &engine, const R::ExecutionStream &stream, OutputStaging &staging,
-                                         R::Array<real> *hostFields, std::optional<R::Array<real>> &boundaryFluxes) const
+                                         OptionalRef<R::Array<real>> hostFields, std::optional<R::Array<real>> &boundaryFluxes) const
     {
         const auto &equation = _data->equation;
         const auto &boundary = _data->boundaryOutputGeometry;
@@ -332,7 +424,7 @@ namespace DNDS::Cauchy
         std::sort(sorted.begin(), sorted.end());
         DNDS_check_throw_info(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "ambiguous equation output field names");
 
-        CaptureHostFields(state, workspace, capture, workers, engine, stream, staging, &hostFields, boundaryFluxes);
+        CaptureHostFields(state, workspace, capture, workers, engine, stream, staging, std::ref(hostFields), boundaryFluxes);
         // Programmatic writes can request compression independently of the output configuration.
         auto chunkRows = _data->settings.visualizationChunkSize;
         const bool bitshuffleLZ4 = _data->settings.visualizationBitshuffleLZ4;

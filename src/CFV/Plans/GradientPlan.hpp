@@ -82,6 +82,7 @@ namespace DNDS::CFV
     /// No legacy VR owner or boundary callback is used.
     class GradientPlan
     {
+        friend class Detail::CartesianOperatorPreparation;
         struct Data
         {
             struct Stored

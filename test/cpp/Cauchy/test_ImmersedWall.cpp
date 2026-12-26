@@ -1083,7 +1083,7 @@ TEST_CASE("IBM observation agrees body order and reduces two load rows together"
         const auto right = simulation.MeasureImmersedLoads(6);
         std::vector<C::ImmersedSiteObservation> rows;
         const int before = loadSums;
-        const auto results = C::HistoryBatch::ObserveImmersed(domain, {6, 19}, &rows);
+        const auto results = C::HistoryBatch::ObserveImmersed(domain, {6, 19}, std::ref(rows));
         REQUIRE(results.size() == 2);
         CHECK(loadSums == before + 1);
         size_t slot = 0;
@@ -1486,7 +1486,7 @@ TEST_CASE("physical wall output reintegrates a moved projected ACM observation")
     const auto &wall = *geometry.Immersed();
     const auto context = fv.Metrics().Communication();
     std::vector<C::ImmersedSiteObservation> rows;
-    const auto loads = wall.Measure(geometry, domain.Dofs().CoupledField().Owned(), simulation.Time(), {}, &rows);
+    const auto loads = wall.Measure(geometry, domain.Dofs().CoupledField().Owned(), simulation.Time(), {}, std::ref(rows));
     const auto stages = wall.At(simulation.Time(), context);
     std::vector<DNDS::Geom::Cartesian::PhysicalWallCell> cells;
     for (size_t b = 0; b < wall.bodies.size(); ++b)

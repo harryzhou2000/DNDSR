@@ -30,8 +30,8 @@ namespace DNDS::CFV::Detail
         {
             data->metrics.ValidateField(mean, components);
             data->metrics.ValidateField(input, data->n * components);
-            for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost()})
-                DNDS_check_throw_info(array->GetDevice() == data->metrics.Device(), "Cartesian reconstruction input device mismatch");
+            for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(input.Owned()), std::cref(input.Ghost())})
+                DNDS_check_throw_info(array.GetDevice() == data->metrics.Device(), "Cartesian reconstruction input device mismatch");
         }
         void CheckStream(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine, const R::ExecutionStream &stream)
         {
@@ -184,13 +184,13 @@ namespace DNDS::CFV::Detail
         void SubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                          const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                          ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                         const FVField *target, const R::Array<real> *alpha, ReconstructionDeviceKernel kernel)
+                         OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha, ReconstructionDeviceKernel kernel)
         {
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), region);
             auto view = retained->view;
             view.components = work.components;
             view.kernel = kernel;
-            view.limited = target != nullptr;
+            view.limited = bool(target);
             using Operand = R::ArrayOperand<real, false>;
             std::vector<Operand> inputs{R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values)};
             if (region != ReconstructionRegion::Core)
@@ -357,7 +357,7 @@ namespace DNDS::CFV::Detail
                               const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                               ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
                               ReconstructionRegion region, ReconstructionDeviceKernel kernel,
-                              const FVField *target, const R::Array<real> *alpha)
+                              OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha)
     {
         CheckStream(data, engine, stream);
         DNDS_check_throw_info(CartesianSupportsKernel(data, kernel), "Cartesian reconstruction selector is incompatible with prepared storage, device or build");
@@ -375,15 +375,15 @@ namespace DNDS::CFV::Detail
         data->workPartition->Validate();
         DNDS_check_throw_info(boundary.plan == data->identity, "Cartesian boundary values belong to another plan");
         CheckShape(boundary.values, data->Cartesian()->boundaryFaces.RowCount() * data->Cartesian()->nq, work.components, data->metrics.Device());
-        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(), &boundary.values})
-            Disjoint(work.temporary.Owned(), *array);
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(input.Owned()), std::cref(input.Ghost()), std::cref(boundary.values)})
+            Disjoint(work.temporary.Owned(), array);
         if (target)
         {
             data->metrics.ValidateField(*target, data->n * work.components);
             DNDS_check_throw_info(target->Device() == data->metrics.Device(), "Cartesian penalty target device mismatch");
             CheckShape(*alpha, data->metrics.NumCell(), 1, data->metrics.Device());
-            for (const auto *array : {&target->Owned(), &target->Ghost(), alpha})
-                Disjoint(work.temporary.Owned(), *array);
+            for (const R::Array<real> &array : {std::cref(target->Owned()), std::cref(target->Ghost()), std::cref(*alpha)})
+                Disjoint(work.temporary.Owned(), array);
         }
         if (data->metrics.Dimension() == 2)
             SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region, target, alpha, kernel);
@@ -439,8 +439,8 @@ namespace DNDS::CFV::Detail
         CheckShape(cells, cells.RowCount(), 1, device);
         CheckShape(points, cells.RowCount(), 3, device);
         CheckShape(values, cells.RowCount(), components, device);
-        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &coefficients.Owned(), &coefficients.Ghost(), &points})
-            Disjoint(values, *array);
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(coefficients.Owned()), std::cref(coefficients.Ghost()), std::cref(points)})
+            Disjoint(values, array);
         R::Array<int> status(R::RowLayout::Dense(1, 1), device);
         R::EagerEngine engine;
         const auto stream = device == R::Device::Host() ? engine.CreateCPUStream() : engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));

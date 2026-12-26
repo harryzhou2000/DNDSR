@@ -261,7 +261,6 @@ namespace DNDS::Cauchy
     void FiniteVolume::LimitedVRWorkspace::Merge(const Pass &p)
     {
         const auto &metrics = p.metrics;
-        auto *gates = &seeds;
         const auto temporal = p.Temporal();
         auto &previous = p.previous;
         const auto merge = [&](int column)
@@ -275,7 +274,7 @@ namespace DNDS::Cauchy
                                                              else
                                                                  CUDA::MergeLVRBase(context, cells, base, AoS(gates), column);
 #endif
-                                                         }); }, R::ReadAs<R::FixedRows<2>>(base), R::ReadWriteAs<R::UniformTableRows>(gates->Owned()));
+                                                         }); }, R::ReadAs<R::FixedRows<2>>(base), R::ReadWriteAs<R::UniformTableRows>(seeds.Owned()));
         };
         if (!p.pressureLayers)
             merge(0);
@@ -291,7 +290,7 @@ namespace DNDS::Cauchy
                                                              else
                                                                  CUDA::PublishLVRPenalty(context, cells, AoS(gates), AoS(history), penalty, temporal);
 #endif
-                                                         }); }, R::ReadAs<R::UniformTableRows>(gates->Owned()), R::ReadWriteAs<R::UniformTableRows>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
+                                                         }); }, R::ReadAs<R::UniformTableRows>(seeds.Owned()), R::ReadWriteAs<R::UniformTableRows>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
     }
 
     void FiniteVolume::LimitedVRWorkspace::Propagate(const Pass &p, int layer, CFV::ReconstructionRegion region)
@@ -299,23 +298,26 @@ namespace DNDS::Cauchy
         const auto &geometry = *p.data.limitedVRGeometry;
         const auto &settings = p.seedSettings;
         auto &previous = p.previous;
-        auto *gates = layer % 2 ? &temporary : &seeds;
-        auto *scratch = layer % 2 ? &seeds : &temporary;
+        const auto &gates = layer % 2 ? temporary : seeds;
+        auto &scratch = layer % 2 ? seeds : temporary;
         const bool correction = layer < p.CorrectionLayers();
         const bool excludeBoundary = correction;
         const bool saturated = !correction && settings.saturatedOnly;
         const std::array<bool, 4> active{!correction || layer < p.pressureLayers, layer < p.contactLayers, false, layer < p.weakLayers};
         const unsigned mergeMask = unsigned(layer + 1 == p.pressureLayers) | (unsigned(layer + 1 == p.contactLayers) << 1);
+        OptionalRef<const R::Array<real>> mergeBase;
+        if (mergeMask)
+            mergeBase.Emplace(base);
         const bool publish = layer + 1 == p.Layers();
         const auto temporal = p.Temporal();
         const std::array<real, 4> caps{settings.alphaMax, settings.contactAlphaMax, 1, settings.weakAlphaMax};
         if (publish)
-            geometry.gates.PublishNeighborMaximum(p.compute, *gates, active,
-                                                  excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask,
+            geometry.gates.PublishNeighborMaximum(p.compute, gates, active,
+                                                  excludeBoundary, saturated, caps, region, mergeBase, mergeMask,
                                                   previous, alpha, temporal);
         else
-            geometry.gates.NeighborMaximum(p.compute, *gates, *scratch, active,
-                                           excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask);
+            geometry.gates.NeighborMaximum(p.compute, gates, scratch, active,
+                                           excludeBoundary, saturated, caps, region, mergeBase, mergeMask);
     }
 
     NumericalStatus FiniteVolume::LimitedVRWorkspace::Status(const Pass &p) const

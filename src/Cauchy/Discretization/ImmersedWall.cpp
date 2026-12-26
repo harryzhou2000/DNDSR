@@ -235,7 +235,7 @@ namespace DNDS::Cauchy
     }
 
     ImmersedLoads ImmersedWall::Measure(const PreparedDomainGeometry &geometry, const Runtime::Array<real> &state, real time, std::optional<index> body,
-                                        std::vector<ImmersedSiteObservation> *rows) const
+                                        OptionalRef<std::vector<ImmersedSiteObservation>> rows) const
     {
         return Cartesian<ImmersedLoads>(geometry, [&](const auto &source)
                                         {

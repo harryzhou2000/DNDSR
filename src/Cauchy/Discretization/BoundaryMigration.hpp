@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Boundary/BoundaryInputs.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include <algorithm>
@@ -29,7 +31,7 @@ namespace DNDS::Cauchy::Detail
         const std::vector<BoundaryInputs> &inputs;
         CFV::DerivedDataTransfer &transfer;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
-        const BoundaryPacketRoles *roles = nullptr;
+        OptionalRef<const BoundaryPacketRoles> roles = {};
         std::vector<BoundaryInputs> moved;
 
         /// Collective identity check and one ragged payload on the control
@@ -44,7 +46,7 @@ namespace DNDS::Cauchy::Detail
     /// bit of the integer generations, including values above 2^53.
     inline MPI::GroupDescription DescribeBoundaryPackets(const MPIInfo &group,
                                                          const std::vector<BoundaryInputs> &packets,
-                                                         const BoundaryPacketRoles *roles = nullptr)
+                                                         OptionalRef<const BoundaryPacketRoles> roles = {})
     {
         MPI::GroupDescription result{group.size, group.rank == 0, {}};
         const auto integer = [&](uint64_t value)
@@ -96,7 +98,7 @@ namespace DNDS::Cauchy::Detail
             integer(packet.QuadratureValues().PhysicalFieldNumber());
             for (index field = 0; field < packet.QuadratureValues().PhysicalFieldNumber(); ++field)
                 integer(packet.QuadratureValues().PhysicalField(field).Width());
-            integer(packet.InterfaceShield(true) != nullptr);
+            integer(packet.InterfaceShield(true).HasValue());
             const auto &origins = packet.InterfaceSources();
             integer(origins.size());
             for (const auto &source : origins)

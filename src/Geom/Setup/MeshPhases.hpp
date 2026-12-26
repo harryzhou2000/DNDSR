@@ -20,7 +20,7 @@ namespace DNDS::Geom::Setup
         // GCC can otherwise diagnose the implicit member-pointer adjustment
         // as type punning when optimizing a derived mesh lane.
         template <class Member, class Owner>
-        static Owner *Receiver(Member Owner::*);
+        static Owner &Receiver(Member Owner::*);
 
     public:
         template <class Batch, class... Args>
@@ -28,8 +28,8 @@ namespace DNDS::Geom::Setup
         {
             MPI::LocalStage(batch.control, [&]
                             {
-                for (auto *mesh : batch.members)
-                    (static_cast<decltype(Receiver(Prepare))>(mesh)->*Prepare)(args...); });
+                for (const auto mesh : batch.members)
+                    (static_cast<decltype(Receiver(Prepare))>(mesh.get()).*Prepare)(args...); });
             // No early return for an empty local membership. Other ranks
             // can still need this rank in a joint provider or agreement.
             auto pending = Provider::Submit(batch);
@@ -37,8 +37,8 @@ namespace DNDS::Geom::Setup
             if constexpr (!std::is_same_v<decltype(Complete), std::nullptr_t>)
                 MPI::LocalStage(batch.control, [&]
                                 {
-                    for (auto *mesh : batch.members)
-                        (static_cast<decltype(Receiver(Complete))>(mesh)->*Complete)(args...); });
+                    for (const auto mesh : batch.members)
+                        (static_cast<decltype(Receiver(Complete))>(mesh.get()).*Complete)(args...); });
         }
     };
 

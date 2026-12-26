@@ -28,7 +28,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(inputs.size()<=size_t(INT_MAX/Width),"too many numerical domains");
             flags.resize(inputs.size()*Width);
             for(size_t k=0;k<inputs.size();++k)
-                if(const auto *source=inputs[k].source)
+                if (const auto source = inputs[k].source)
                 {
                     source->Validate();
                     auto *slot=flags.data()+k*Width;
@@ -62,7 +62,7 @@ namespace DNDS::Cauchy
 
     void ValidateDomainGeometry(const FiniteVolume &finiteVolume, const EquationSystem &equation)
     {
-        AdmitDomainActivity(MPIInfo(finiteVolume.Metrics().Communicator()), {{&finiteVolume.PreparedGeometry(), equation.HasRANS(),
+        AdmitDomainActivity(MPIInfo(finiteVolume.Metrics().Communicator()), {{std::cref(finiteVolume.PreparedGeometry()), equation.HasRANS(),
                                                                               finiteVolume.Settings().implicit.collectiveChecks}});
         ValidateIndependentGeometry(finiteVolume, equation);
     }

@@ -236,11 +236,13 @@ namespace DNDS::Cauchy
                     _overset.stageGraphs += description.coupledStages;
                 }
                 NonlinearSolveGroup group;
-                group.spatial = _spatialBatch.get();
-                group.rankLinear = _rankLinear.get();
-                group.independentLinear = _independentLinear.get();
+                group.spatial.Emplace(*_spatialBatch);
+                if (_rankLinear)
+                    group.rankLinear.Emplace(*_rankLinear);
+                if (_independentLinear)
+                    group.independentLinear.Emplace(*_independentLinear);
                 group.communication = _placement.ControlContext();
-                group.reductions = &_controlReductions;
+                group.reductions.Emplace(_controlReductions);
                 group.policy = _updatePolicy;
                 group.ditrConfirmations = _config.Time().ditr.confirmations;
                 group.collectiveChecks = _nonlinearCollectiveChecks;
@@ -291,13 +293,12 @@ namespace DNDS::Cauchy
                 // nonlinear loop and orders interface/domain sweeps itself.
                 struct ActiveSessionsGuard
                 {
-                    std::vector<std::optional<NonlinearSession>> *&slot;
-                    ActiveSessionsGuard(std::vector<std::optional<NonlinearSession>> *&s,
-                                        std::vector<std::optional<NonlinearSession>> &target) : slot(s)
+                    OptionalRef<Sessions> &slot;
+                    ActiveSessionsGuard(OptionalRef<Sessions> &s, Sessions &target) : slot(s)
                     {
-                        slot = &target;
+                        slot.Emplace(target);
                     }
-                    ~ActiveSessionsGuard() { slot = nullptr; }
+                    ~ActiveSessionsGuard() { slot.Reset(); }
                 } activeGuard(_activeSessions, sessions);
                 SolveNonlinearGroup(group);
                 return group.Interrupted();
@@ -387,6 +388,9 @@ namespace DNDS::Cauchy
                 return {};
             };
             const auto result = prepareAndCommit();
+            // Rejection discards the saved cursor too. A retry starts a
+            // fresh step and is free to choose a shorter duration.
+            _resumedTrialDt.reset();
             if (!result)
             {
                 for (index iDomain = 0; iDomain < index(_domains.size()); ++iDomain)

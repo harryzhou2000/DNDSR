@@ -10,6 +10,7 @@
 #include "Geom/IO/SerialMeshBatch.hpp"
 #include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
 #include "Geom/Geometry/DetachedGeometry.hpp"
+#include "Geom/Geometry/WallDistanceBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include <sstream>
@@ -157,27 +158,27 @@ namespace DNDS::Cauchy
         if (!MPI::AllreduceValue<MPI::Reduction::Max>(int(!batch.members.empty()), control.comm))
             return std::vector<ssp<Geom::UnstructuredMesh>>(inputs.size());
         std::vector<Runtime::CommunicationPolicies::Setting> policies;
-        std::vector<Ingress *> archives;
+        std::vector<std::reference_wrapper<Ingress>> archives;
         MPI::LocalStage(control, [&]
                         {
             policies.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Ingress &mesh : batch.members)
             {
-                const auto &in=mesh->input;
-                policies[mesh->slot]={in.context,in.domain.settings.implicit.collectiveChecks};
+                const auto &in=mesh.input;
+                policies[mesh.slot]={in.context,in.domain.settings.implicit.collectiveChecks};
                 if(IsArchive(in.domain.settings.mesh.file)) archives.push_back(mesh);
             } });
         const auto contexts = Runtime::CommunicationPolicies::Prepare(control, policies);
         OMP::set_full_parallel_OMP();
         // Parallel HDF5 still owns the collective file protocol. No other
         // file provider or graph cut enters the archive loop.
-        Geom::Setup::PrepareGroups(control, archives, [&](auto *mesh)
+        Geom::Setup::PrepareGroups(control, archives, [&](Ingress &mesh)
                                    {
-            const auto &in=mesh->input;
+            const auto &in=mesh.input;
             const real started=MPI_Wtime();
-            auto data=ReadArchive(in,mesh->mpi,contexts[mesh->slot]);
+            auto data=ReadArchive(in,mesh.mpi,contexts[mesh.slot]);
             in.timings.meshIngress=MPI_Wtime()-started;
-            owned[mesh->slot].emplace(SolverInput(in.domain,mesh->mpi,std::move(data),in.progress)); }, "unstructured archive ingress failed on another group");
+            owned[mesh.slot].emplace(SolverInput(in.domain,mesh.mpi,std::move(data),in.progress)); }, "unstructured archive ingress failed on another group");
         if (MPI::AllreduceValue<MPI::Reduction::Max>(int(archives.size() != batch.members.size()), control.comm))
         {
             struct RestoreTeam
@@ -191,24 +192,24 @@ namespace DNDS::Cauchy
             MPI::LocalStage(control, [&]
                             {
                 files.resize(inputs.size());
-                for(auto *mesh:batch.members)
-                    if(!owned[mesh->slot])
+                for(Ingress &mesh : batch.members)
+                    if(!owned[mesh.slot])
                     {
-                        const auto &in=mesh->input;
+                        const auto &in=mesh.input;
                         reads.emplace_back(in.progress.Stage("mesh/read"));
-                        files[mesh->slot].emplace(ReaderInput(in.domain,mesh->mpi,contexts[mesh->slot],in.progress));
+                        files[mesh.slot].emplace(ReaderInput(in.domain,mesh.mpi,contexts[mesh.slot],in.progress));
                     } });
             auto data = Geom::ReadSerialMeshesOwned(control, context, std::move(files));
             OMP::set_full_parallel_OMP();
             const auto elapsed = MPI_Wtime() - started;
             MPI::LocalStage(control, [&]
                             {
-                for(auto *mesh:batch.members)
-                    if(auto &result=data[mesh->slot])
+                for(Ingress &mesh : batch.members)
+                    if(auto &result=data[mesh.slot])
                     {
-                        const auto &in=mesh->input;
+                        const auto &in=mesh.input;
                         in.timings.meshIngress=elapsed;
-                        owned[mesh->slot].emplace(SolverInput(in.domain,mesh->mpi,std::move(*result),in.progress));
+                        owned[mesh.slot].emplace(SolverInput(in.domain,mesh.mpi,std::move(*result),in.progress));
                     } });
         }
         {
@@ -218,14 +219,14 @@ namespace DNDS::Cauchy
             MPI::LocalStage(control, [&]
                             {
                 readers.resize(inputs.size());
-                for(auto *mesh:batch.members)
+                for(Ingress &mesh : batch.members)
                 {
-                    const auto &s=mesh->input.domain.settings.mesh;
+                    const auto &s=mesh.input.domain.settings.mesh;
                     if(IsArchive(s.file)) continue;
                     active=1;
-                    stages.emplace_back(mesh->input.progress.Stage("mesh/partition"));
-                    readers[mesh->slot].emplace(Geom::MeshDerivationInput{
-                        mesh->mpi,std::move(owned[mesh->slot]->owned),s.partition,s.elevation,s.bisect});
+                    stages.emplace_back(mesh.input.progress.Stage("mesh/partition"));
+                    readers[mesh.slot].emplace(Geom::MeshDerivationInput{
+                        mesh.mpi,std::move(owned[mesh.slot]->owned),s.partition,s.elevation,s.bisect});
                 } });
             if (MPI::AllreduceValue<MPI::Reduction::Max>(active, control.comm))
             {
@@ -234,11 +235,11 @@ namespace DNDS::Cauchy
                 const auto elapsed = MPI_Wtime() - started;
                 MPI::LocalStage(control, [&]
                                 {
-                    for(auto *mesh:batch.members)
-                        if(auto &part=partitions[mesh->slot])
+                    for(Ingress &mesh : batch.members)
+                        if(auto &part=partitions[mesh.slot])
                         {
-                            owned[mesh->slot]->owned=std::move(*part);
-                            mesh->input.timings.meshIngress+=elapsed;
+                            owned[mesh.slot]->owned=std::move(*part);
+                            mesh.input.timings.meshIngress+=elapsed;
                         } });
             }
         }
@@ -249,11 +250,11 @@ namespace DNDS::Cauchy
         MPI::LocalStage(control, [&]
                         {
             results.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Ingress &mesh : batch.members)
             {
                 const auto transform=MPI_Wtime();
-                results[mesh->slot]=mesh->Finish(std::move(states[mesh->slot]));
-                mesh->input.timings.meshPreparation=preparation+(MPI_Wtime()-transform);
+                results[mesh.slot]=mesh.Finish(std::move(states[mesh.slot]));
+                mesh.input.timings.meshPreparation=preparation+(MPI_Wtime()-transform);
             } });
         return results;
     }
@@ -396,40 +397,45 @@ namespace DNDS::Cauchy
                 return boundary.kind == "noSlipWall" ||
                        (input.settings.mesh.includeSlipWallDistance && boundary.kind == "slipWall");
             }
-            void Build() const
+            Geom::WallDistanceBatch::Input Request() const
             {
-                const auto &settings = input.settings;
                 Geom::UnstructuredMesh::WallDistOptions options;
-                options.search = settings.mesh.wallSearch;
-                options.wallDistExecution = settings.mesh.wallDistExecution;
-                input.mesh.BuildNodeWallDist([&](auto zone)
-                                             {
-                    const auto found=settings.boundaries.find(std::to_string(zone));
-                    return found!=settings.boundaries.end() && Selected(found->second); }, options);
+                options.search = input.settings.mesh.wallSearch;
+                options.wallDistExecution = input.settings.mesh.wallDistExecution;
+                return {input.mesh, [this](auto zone)
+                        {
+                            const auto &boundaries = input.settings.boundaries;
+                            const auto found = boundaries.find(std::to_string(zone));
+                            return found != boundaries.end() && Selected(found->second);
+                        },
+                        std::move(options)};
             }
         };
     }
 
-    void EnsureDomainWallDistances(const MPIInfo &control, const std::vector<std::optional<DomainWallInput>> &inputs)
+    void EnsureDomainWallDistances(const MPIInfo &control, const std::vector<std::optional<DomainWallInput>> &inputs,
+                                   std::shared_ptr<Runtime::CommunicationContext> context)
     {
-        Geom::Setup::MeshGroup<WallSource> batch(control, {}, inputs);
-        std::vector<WallSource *> builders;
+        Geom::Setup::MeshGroup<WallSource> batch(control, std::move(context), inputs);
+        std::vector<std::optional<Geom::WallDistanceBatch::Input>> builders;
+        std::vector<Diagnostics::SetupProgress::Scope> stages;
         MPI::LocalStage(control, [&]
                         {
-            for(auto *source:batch.members)
-                if(!source->available || source->input.settings.mesh.includeSlipWallDistance)
-                    builders.push_back(source);
+            builders.resize(inputs.size());
+            stages.reserve(batch.members.size());
+            for(const WallSource &source : batch.members)
+                if(!source.available || source.input.settings.mesh.includeSlipWallDistance)
+                {
+                    stages.push_back(source.input.progress.Stage("mesh/wall-distance",
+                        source.input.settings.mesh.includeSlipWallDistance ? "compute from no-slip and slip zones" : "compute from no-slip zones"));
+                    builders[source.slot].emplace(source.Request());
+                }
                 else
                 {
-                    auto used=source->input.progress.Stage("mesh/wall-distance","reuse published nodal vectors");
+                    auto used=source.input.progress.Stage("mesh/wall-distance","reuse published nodal vectors");
                 } });
-        // Fresh search still uses the mesh provider's dependent geometry
-        // and halo rounds. Never enter those through an FV constructor.
-        Geom::Setup::PrepareGroups(control, builders, [](const WallSource *source)
-                                   {
-            auto stage=source->input.progress.Stage("mesh/wall-distance",
-                source->input.settings.mesh.includeSlipWallDistance ? "compute from no-slip and slip zones" : "compute from no-slip zones");
-            source->Build(); }, "another group rejected wall-distance construction");
+        if (MPI::AllreduceValue<MPI::Reduction::Max>(int(!stages.empty()), control.comm))
+            Geom::WallDistanceBatch::Build(batch.Context(), builders);
     }
 
     ssp<Geom::UnstructuredMesh> EnsureDomainWallDistance(
@@ -517,7 +523,7 @@ namespace DNDS::Cauchy
                 for(auto id:placement.LocalDomains())
                     if(files[id] && config.Domains()[id].settings.mesh.partitionWallDistance)
                         walls[id].emplace(DomainWallInput{*files[id],config.Domains()[id].settings,{}}); });
-            EnsureDomainWallDistances(MPIInfo(control), walls);
+            EnsureDomainWallDistances(MPIInfo(placement.Control()), walls, placement.ControlContext());
         }
         for (const auto id : placement.LocalDomains())
         {

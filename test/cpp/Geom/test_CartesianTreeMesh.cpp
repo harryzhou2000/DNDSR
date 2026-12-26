@@ -927,6 +927,52 @@ TEST_CASE("Cartesian compact numbering and projected periodic faces preserve lea
     const auto unionNumbering = C::CartesianCellNumbering::Build(leaves.Cells(), all);
     CHECK(unionNumbering.IsIdentity());
     CHECK(unionNumbering.Cells().SameOrder(leaves.Cells()));
+
+    // One round contains both filters on a shared leaf order, an unused
+    // slot, the identity map and a member with no active cells anywhere.
+    using Numbering = C::CartesianCellNumbering;
+    std::vector<uint8_t> none(all.size());
+    std::vector<std::optional<Numbering::Input>> slots(5);
+    slots[0].emplace(firstFaces);
+    slots[2].emplace(leaves.Cells(), second);
+    slots[3].emplace(leaves.Cells(), all);
+    slots[4].emplace(leaves.Cells(), none);
+    auto invalid = first;
+    if (mpi.rank == 0)
+        invalid.push_back(1);
+    slots[0].emplace(leaves.Cells(), invalid);
+    CHECK_THROWS(Numbering::BuildBatch(mpi, slots, context));
+    slots[0].emplace(firstFaces);
+    const auto grouped = Numbering::BuildBatch(mpi, slots, context);
+    REQUIRE(grouped.size() == slots.size());
+    CHECK_FALSE(grouped[1]);
+    REQUIRE(grouped[0]);
+    REQUIRE(grouped[2]);
+    REQUIRE(grouped[3]);
+    REQUIRE(grouped[4]);
+    CHECK(grouped[3]->Cells().SameOrder(leaves.Cells()));
+    CHECK(grouped[4]->Cells().NumGlobal() == 0);
+    for (const auto &[slot, expected] : {std::pair{0, numbering}, std::pair{2, opposite}})
+    {
+        const auto &actual = *grouped[slot];
+        REQUIRE(actual.Cells().NumLocal() == expected.Cells().NumLocal());
+        for (I row = 0; row < expected.Cells().NumLocal(); ++row)
+        {
+            CHECK(actual.CellToLeaf(row) == expected.CellToLeaf(row));
+            CHECK(actual.Cells().LocalToGlobal(row) == expected.Cells().LocalToGlobal(row));
+        }
+        // Validate both directions against an independently discovered
+        // pull of exactly the selected remote compact rows.
+        const auto &cells = actual.Cells();
+        std::vector<I> wanted;
+        for (I row = cells.NumOwned(); row < cells.NumLocal(); ++row)
+            wanted.push_back(cells.LocalToGlobal(row));
+        const auto reference = cells.WithGhosts(std::move(wanted)).DescribeRowTransfer(*context);
+        const auto rows = cells.DescribeRowTransfer(*context);
+        CHECK(rows.send == reference.send);
+        CHECK(rows.receive == reference.receive);
+    }
+
     const auto identity = C::CartesianActiveSpace<2>::Build(leaves, unionNumbering);
     const auto identityRead = identity.AcquireRead();
     CHECK(identityRead.View().cellKeys.data == original.cellKeys.data);

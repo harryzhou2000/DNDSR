@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 namespace DNDS::Cauchy
 {
     struct DomainState;
@@ -18,7 +20,7 @@ namespace DNDS::Cauchy
         DomainExecution &execution;
         NonlinearSolver &solver;
         SpatialLease &lease;
-        const ImmersedStage *extension;
+        OptionalRef<const ImmersedStage> extension;
 
         void PublishLocal() const;
         /// Only the single moving IBM domain can submit this provider.

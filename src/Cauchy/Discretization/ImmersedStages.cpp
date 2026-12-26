@@ -218,7 +218,7 @@ namespace DNDS::Cauchy
         }
     }
 
-    std::vector<CFV::ImmersedValue> ImmersedStage::Extend(const Array &means, Array *rate) const
+    std::vector<CFV::ImmersedValue> ImmersedStage::Extend(const Array &means, OptionalRef<Array> rate) const
     {
         if (!extension)
             return {};
@@ -543,7 +543,7 @@ namespace DNDS::Cauchy
                             out.initialRate = copy(*out.initialRate);
                     });
                 const auto prior = Extension(space, atStart, *this, poses.front(), start, needed, numbering, update, true, !backwardEuler);
-                const auto history = prior.Extend(out.history, out.initialRate ? &*out.initialRate : nullptr);
+                const auto history = prior.Extend(out.history, out.initialRate ? OptionalRef<Array>(*out.initialRate) : nullptr);
                 prior.WriteMeans(out.history, history);
                 if (backwardEuler)
                     return out;

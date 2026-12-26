@@ -484,7 +484,7 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
             std::vector<G::AdjacencyDescriptor> keys;
             for (auto item : permutation)
                 keys.push_back(descriptors[item]);
-            auto reads = G::MeshAdjacencyRead::AcquireAliases(keys, cells, cells, state, owned, &ghost);
+            auto reads = G::MeshAdjacencyRead::AcquireAliases(keys, cells, cells, state, owned, std::cref(ghost));
             REQUIRE(reads.size() == keys.size());
             for (I iRead = 0; iRead < I(reads.size()); ++iRead)
             {
@@ -505,7 +505,7 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
         } while (std::next_permutation(permutation.begin(), permutation.end()));
         // No descriptor in this set proves both constraints: the factory must
         // scan any constraint not implied by the already validated basis.
-        auto independent = G::MeshAdjacencyRead::AcquireAliases({ordered, sorted, self}, cells, cells, state, owned, &ghost);
+        auto independent = G::MeshAdjacencyRead::AcquireAliases({ordered, sorted, self}, cells, cells, state, owned, std::cref(ghost));
         CHECK(independent.size() == 3);
     }
     auto owned = Rows<I>({expected(first), expected(first + 1), expected(first + 2)});
@@ -519,7 +519,7 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
     // Self-only passes; sorted-only must still scan and reject after weaker
     // scopes have been acquired. Failed acquisition must release every lease.
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered, sorted, self}, cells, cells,
-                                                      G::Adj_PointToGlobal, malformed, &ghost));
+                                                      G::Adj_PointToGlobal, malformed, std::cref(ghost)));
     CHECK_NOTHROW(malformed.Write());
     {
         auto write = malformed.Write();
@@ -527,25 +527,25 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
         write.View()(0, 1) = first;
     }
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered, self}, cells, cells,
-                                                      G::Adj_PointToGlobal, malformed, &ghost));
+                                                      G::Adj_PointToGlobal, malformed, std::cref(ghost)));
     {
         auto write = malformed.Write();
         write.View()(0, 0) = cells.NumGlobal();
     }
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered}, cells, cells,
-                                                      G::Adj_PointToGlobal, malformed, &ghost));
+                                                      G::Adj_PointToGlobal, malformed, std::cref(ghost)));
     CHECK_NOTHROW(malformed.Write());
     auto wrongFamily = ordered;
     wrongFamily.to = G::EntityKind::Node;
     wrongFamily.path.back() = G::EntityKind::Node;
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({strict, wrongFamily}, cells, cells,
-                                                      G::Adj_PointToGlobal, owned, &ghost));
+                                                      G::Adj_PointToGlobal, owned, std::cref(ghost)));
     CHECK_NOTHROW(owned.Write());
     if (!ghostIds.empty())
     {
         auto badGhost = Rows<I>({{0, 0}});
         CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered, sorted}, cells, cells,
-                                                          G::Adj_PointToGlobal, owned, &badGhost));
+                                                          G::Adj_PointToGlobal, owned, std::cref(badGhost)));
         CHECK_NOTHROW(badGhost.Write());
     }
     CHECK(G::MeshAdjacencyRead::AcquireAliases({}, cells, cells, G::Adj_PointToGlobal, owned).empty());
@@ -621,12 +621,12 @@ TEST_CASE("Adjacency self checks retain ghost-only source numbering on empty own
     key.semanticName = "validation.ghost-only";
     key.semanticVersion = 1;
     REQUIRE_NOTHROW(key.Validate());
-    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, &ghost));
+    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, std::cref(ghost)));
     auto &changed = mpi.rank == 0 ? owned : ghost;
     changed.Write().At(0, 0) = 0;
-    CHECK_THROWS(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, &ghost));
+    CHECK_THROWS(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, std::cref(ghost)));
     changed.Write().At(0, 0) = 1;
-    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, &ghost));
+    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, std::cref(ghost)));
 }
 
 TEST_CASE("Native 3D edge interpolation retains four-parent incidence and empty owners")

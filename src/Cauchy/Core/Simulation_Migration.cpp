@@ -41,7 +41,7 @@ namespace DNDS::Cauchy
         const auto control = _placement.ControlContext();
         std::vector<index> members;
         std::vector<std::optional<PreparedGeometryRedistribution::Request>> requests;
-        std::vector<CFV::DerivedDataTransfer *> transfers;
+        std::vector<OptionalRef<CFV::DerivedDataTransfer>> transfers;
         std::vector<std::unique_ptr<Domain>> candidates;
         std::vector<std::optional<NonlinearSession>> replacements;
         std::vector<std::vector<CFV::DerivedTransferRecord>> records;
@@ -72,7 +72,7 @@ namespace DNDS::Cauchy
                             {
             for (auto i : members)
             {
-                transfers[i] = &geometry->Transfer(i);
+                transfers[i].Emplace(geometry->Transfer(i));
                 const auto &domain = *_domains[i];
                 const auto &fv = domain.Discretization();
                 spatial[i].emplace(FiniteVolumePreparation::Redistribution{
@@ -89,7 +89,9 @@ namespace DNDS::Cauchy
         std::unique_ptr<InterfaceCoupling> interfaces;
         if (_interfaces)
             interfaces = std::make_unique<InterfaceCoupling>(_config, control, discrete, workers, std::vector<VolumeConnection>{}, 0, _rank);
-        DomainInitialization::Migrate(control, *_rank, _domains, candidates, transfers, _interfaces.get(), interfaces.get());
+        DomainInitialization::Migrate(control, *_rank, _domains, candidates, transfers,
+                                      _interfaces ? OptionalRef<const InterfaceCoupling>(*_interfaces) : nullptr,
+                                      interfaces ? OptionalRef(*interfaces) : nullptr);
         Geom::Setup::PrepareGroups(control, members, [&](index i)
                                    {
             if (sessions[i])

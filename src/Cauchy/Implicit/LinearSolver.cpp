@@ -296,8 +296,6 @@ namespace DNDS::Cauchy
                 if (prototype.Device() != R::Device::Host())
                     reductions = std::make_unique<A::LocalProductWorkspace>(index(prototype.Space().OwnedRows()), Ops::Width(prototype),
                                                                             settings.subspace + 1, prototype.Device());
-                if (reductions)
-                    productSums.resize(ProductPrefixes(settings));
                 if (settings.method == "gmres")
                     gmres = std::make_unique<GMRES>(prototype, settings.subspace, algebra);
                 else
@@ -716,9 +714,12 @@ namespace DNDS::Cauchy
 
         template <class Data>
         std::shared_ptr<Data> AllocateSolver(const std::shared_ptr<LinearProblemContext> &problem, const typename Data::Field &prototype,
-                                             const LinearSolveSettings &settings, const LinearExecution &execution)
+                                             const LinearSolveSettings &settings, const LinearExecution &execution,
+                                             bool coordinated = false)
         {
             auto data = std::make_shared<Data>(problem, prototype, settings, execution);
+            if (data->reductions && !coordinated)
+                data->productSums.resize(Data::ProductPrefixes(settings));
             data->inputs.reserve(size_t(settings.subspace) + 4);
             if (UsesILU(settings))
                 problem->PrepareILUStructure(settings.iluFill, settings.iluCoreFirst, {}, settings.iluOrdering);
@@ -790,6 +791,7 @@ namespace DNDS::Cauchy
     struct DofLinearSolver::Data : StateLinearSolverData<DofLinearOperations>
     {
         Runtime::SessionAccess session;
+        bool coordinated = false;
         using StateLinearSolverData::StateLinearSolverData;
     };
 
@@ -816,10 +818,10 @@ namespace DNDS::Cauchy
                     const bool nccl=in.execution.reductions && in.execution.reductions->UsesNCCL();
                     const auto policy=nlohmann::ordered_json{
                         MPI::ControlRanks(group.comm,group.size,control.comm), flags.integers,flags.tolerances,
-                        int(in.problem->DiagonalMode()),nccl}.dump();
+                        int(in.problem->DiagonalMode()),nccl,in.coordinated}.dump();
                     descriptions[k]={group.size,group.rank==0,EquationBindingDescriptor(in.prototype,policy)};
                     members.push_back(k);
-                    if(in.prototype.Device()!=R::Device::Host() &&
+                    if(!in.coordinated && in.prototype.Device()!=R::Device::Host() &&
                         (Data::ProductPrefixes(in.settings) || in.execution.collectiveChecks))
                         products.push_back(k);
                 } }, "another rank rejected independent linear controls");
@@ -841,7 +843,8 @@ namespace DNDS::Cauchy
             for(auto k:members)
             {
                 const auto &in=*inputs[k];
-                auto data=AllocateSolver<Data>(in.problem,in.prototype,in.settings,in.execution);
+                auto data=AllocateSolver<Data>(in.problem,in.prototype,in.settings,in.execution,in.coordinated);
+                data->coordinated=in.coordinated;
                 VisitSolverInputs(*data,[&](EquationDofs &field,const char *role)
                                   {
                     auto &operand=data->inputs.emplace_back(Data::Input{field.NumericAlias(),{}});
@@ -854,8 +857,9 @@ namespace DNDS::Cauchy
                 result[k].reset(new DofLinearSolver(std::move(data)));
             } }, "independent linear allocation failed on another rank");
 
-        // Resident CUDA product prefixes require provider-owned reduction
-        // protocols (MPI fold/publish or NCCL), separate from field halos.
+        // Standalone domains use resident product bindings. Coordinated
+        // solves retain local scratch but combine all ready prefixes through
+        // LinearRounds::products. Their finite checks join controller admission.
         if (schedule[3])
             Geom::Setup::PrepareGroups(control, products, [&](size_t k)
                                        { result[k]->_data->BindProducts(); }, "linear product binding failed on another group");
@@ -1066,6 +1070,7 @@ namespace DNDS::Cauchy
         const std::vector<real> &componentScales, OptionalRef<IterationChecks> checks)
     {
         DNDS_check_throw_info(_data, "linear solver was moved");
+        DNDS_check_throw_info(!_data->coordinated, "independent matrix requires its linear batch");
         return LinearBatch<Data>::Single(*_data, rhs, initialGuess, componentScales, checks);
     }
     static void UpdateSolveLimits(LinearSolveSettings &settings, index maxIterations, real relativeTolerance, real absoluteTolerance)

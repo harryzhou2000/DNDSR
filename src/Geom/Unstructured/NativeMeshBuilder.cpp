@@ -1,4 +1,5 @@
 #include "Geom/Unstructured/PrimaryMeshes.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "Geom/Setup/MeshPulls.hpp"
@@ -50,7 +51,7 @@ namespace DNDS::Geom
 
         void CheckCone(const Runtime::Array<index> &cone, const Runtime::Array<ElemInfo> &info,
                        const EntitySpace &source, const EntitySpace &nodes, int dimension, bool boundary,
-                       const Runtime::Array<NodePeriodicBits> *periodic = nullptr)
+                       OptionalRef<const Runtime::Array<NodePeriodicBits>> periodic = {})
         {
             CheckRows(cone, source.NumOwned());
             CheckRows(info, source.NumOwned(), 1);
@@ -238,9 +239,9 @@ namespace DNDS::Geom
         std::vector<index> ReferencedGhostNodes(const NativeMeshInput &input)
         {
             std::vector<index> ghosts;
-            for (const auto *array : {&input.cellNodes, &input.boundaryNodes})
+            for (const auto array : {std::cref(input.cellNodes), std::cref(input.boundaryNodes)})
             {
-                auto read = array->Read();
+                auto read = array.get().Read();
                 ghosts.reserve(ghosts.size() + read.View().RowCount() * 2);
                 for (size_t row = 0; row < read.View().RowCount(); ++row)
                     for (auto global : read.BorrowRow(row))
@@ -253,7 +254,7 @@ namespace DNDS::Geom
         }
 
         Runtime::Array<index> PadBoundaryCells(const MeshAdjacencyRead &relation,
-                                               const Runtime::Array<ElemInfo> *boundaryInfo = nullptr)
+                                               OptionalRef<const Runtime::Array<ElemInfo>> boundaryInfo = {})
         {
             Runtime::Array<index> rows(Runtime::RowLayout::Dense(size_t(relation.NumOwned()), 2));
             std::optional<Runtime::Array<ElemInfo>::ReadLease> info;
@@ -327,8 +328,8 @@ namespace DNDS::Geom
                 DNDS_check_throw_info(input.dimension != 1 || input.boundaries.NumGlobal() == 0,
                                       "native one-dimensional primary meshes require an empty boundary family; point elements are unsupported");
                 CheckRows(input.coordinates, input.nodes.NumOwned(), 3);
-                CheckCone(input.cellNodes, input.cellInfo, input.cells, input.nodes, input.dimension, false, input.cellNodesPbi ? &*input.cellNodesPbi : nullptr);
-                CheckCone(input.boundaryNodes, input.boundaryInfo, input.boundaries, input.nodes, input.dimension - 1, true, input.boundaryNodesPbi ? &*input.boundaryNodesPbi : nullptr);
+                CheckCone(input.cellNodes, input.cellInfo, input.cells, input.nodes, input.dimension, false, input.cellNodesPbi ? OptionalRef(*input.cellNodesPbi) : nullptr);
+                CheckCone(input.boundaryNodes, input.boundaryInfo, input.boundaries, input.nodes, input.dimension - 1, true, input.boundaryNodesPbi ? OptionalRef(*input.boundaryNodesPbi) : nullptr);
                 input.coordinates = UniformTable(std::move(input.coordinates), 3);
                 input.cellInfo = UniformTable(std::move(input.cellInfo), 1);
                 input.boundaryInfo = UniformTable(std::move(input.boundaryInfo), 1);
@@ -469,7 +470,7 @@ namespace DNDS::Geom
                     const auto kind = AdjacencyDescriptor::Composition(Adj::Bnd2Node, Adj::Cell2Node.Inverted(),
                                                                        RelationSelection::Exact, false, "geom.boundary.physical-frame-face", 1, RelationPeriodicPolicy::FrameMatched);
                     auto [exact, physical] = boundary.PeriodicBoundaryRelations(input, kind);
-                    boundaryCells = PadBoundaryCells(exact.Read(), &input.boundaryInfo);
+                    boundaryCells = PadBoundaryCells(exact.Read(), std::cref(input.boundaryInfo));
                     data.namedRelations.emplace(exact.Kind(), exact.Owned());
                     data.namedRelations.emplace(physical.Kind(), physical.Owned());
                     data.namedRelations.emplace(Adj::Bnd2Cell, *boundaryCells);
@@ -526,28 +527,28 @@ namespace DNDS::Geom
             MPI::LocalStage(control, [&]
                             {
                 cones.resize(CheckedSize::Multiply(inputs.size(), size_t(3)));
-                for (auto *mesh : batch.members)
+                for (Primary &mesh : batch.members)
                 {
-                    mesh->Prepare();
-                    for (size_t j=0; j<mesh->cones.size(); ++j)
-                        if (auto &read = mesh->cones[j])
-                            cones[mesh->slot * mesh->cones.size() + j].emplace(AdjacencyRegistry::InverseInput{*read, mesh->mpi});
+                    mesh.Prepare();
+                    for (size_t j=0; j<mesh.cones.size(); ++j)
+                        if (auto &read = mesh.cones[j])
+                            cones[mesh.slot * mesh.cones.size() + j].emplace(AdjacencyRegistry::InverseInput{*read, mesh.mpi});
                 } });
             auto inverses = AdjacencyRegistry::InverseBatch(control, batch.Context(), cones);
             std::vector<std::optional<AdjacencyRegistry::PublicationInput>> requests;
             MPI::LocalStage(control, [&]
                             {
                 requests.resize(inputs.size());
-                for (auto *mesh : batch.members)
+                for (Primary &mesh : batch.members)
                 {
-                    mesh->Support(inverses);
-                    requests[mesh->slot].emplace(AdjacencyRegistry::PublicationInput{mesh->registry, mesh->discovery});
+                    mesh.Support(inverses);
+                    requests[mesh.slot].emplace(AdjacencyRegistry::PublicationInput{mesh.registry, mesh.discovery});
                 } });
             auto temporary = AdjacencyRegistry::PublishBatch(control, batch.context, requests);
             MPI::LocalStage(control, [&]
                             {
-                for (auto *mesh : batch.members)
-                    mesh->Compose(temporary[mesh->slot]); });
+                for (Primary &mesh : batch.members)
+                    mesh.Compose(temporary[mesh.slot]); });
         }
         Setup::RunMeshPulls<&Primary::Request>(batch);
         std::vector<std::optional<MeshIdentityInput>> identities;
@@ -556,15 +557,15 @@ namespace DNDS::Geom
                         {
             identities.resize(inputs.size());
             output.resize(inputs.size());
-            for (auto *mesh : batch.members)
-                identities[mesh->slot].emplace(mesh->Finish()); });
+            for (Primary &mesh : batch.members)
+                identities[mesh.slot].emplace(mesh.Finish()); });
         auto namespaces = PrepareMeshIdentities(control, std::move(identities));
         MPI::LocalStage(control, [&]
                         {
-            for (auto *mesh : batch.members)
+            for (Primary &mesh : batch.members)
             {
-                mesh->data.identity = std::move(namespaces[mesh->slot]);
-                output[mesh->slot].emplace(std::move(mesh->data));
+                mesh.data.identity = std::move(namespaces[mesh.slot]);
+                output[mesh.slot].emplace(std::move(mesh.data));
             } });
         return output;
     }

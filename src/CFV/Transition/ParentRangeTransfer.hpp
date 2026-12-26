@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Core/IndexBounds.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <numeric>
 
@@ -18,11 +19,11 @@ namespace DNDS::CFV
         Runtime::RowTransferPlan _parents;
         std::vector<index> _source, _destination;
 
-        /// A null prefix denotes exactly one record per parent. Keep its
+        /// An absent prefix denotes exactly one record per parent. Keep its
         /// layout fixed-width so Runtime also skips the row length exchange.
         struct Ranges
         {
-            const std::vector<index> *offsets;
+            OptionalRef<const std::vector<index>> offsets;
             index operator[](index row) const { return offsets ? (*offsets)[row] : row; }
 
             Runtime::RowLayout Layout(const Runtime::RowLayout &physical, index rows, index width, bool &alias) const
@@ -114,7 +115,7 @@ namespace DNDS::CFV
         template <class T>
         void Copy(const Runtime::Array<T> &source, Runtime::Array<T> &destination, index width) const
         {
-            CopyImpl(_parents, {&_source}, {&_destination}, source, destination, width);
+            CopyImpl(_parents, {std::cref(_source)}, {std::cref(_destination)}, source, destination, width);
         }
 
         /// One row per parent. No unit prefixes, count payload or per-row
@@ -123,7 +124,7 @@ namespace DNDS::CFV
         static void CopyRows(const Runtime::RowTransferPlan &parents, const Runtime::Array<T> &source,
                              Runtime::Array<T> &destination, index width)
         {
-            CopyImpl(parents, {nullptr}, {nullptr}, source, destination, width);
+            CopyImpl(parents, {}, {}, source, destination, width);
         }
 
     private:

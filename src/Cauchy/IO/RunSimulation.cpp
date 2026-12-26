@@ -49,7 +49,7 @@ namespace DNDS::Cauchy
 
             real dt = simulation.SelectPhysicalStep(time, limits);
             std::optional<real> exactTarget;
-            if (!time.steady)
+            if (!time.steady && !simulation._resumedTrialDt)
             {
                 const auto adjusted = outputs.SnapStep(dt);
                 dt = adjusted.dt;

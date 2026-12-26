@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Discretization/FiniteVolumeReconstructionStateInternal.hpp"
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
@@ -528,7 +530,7 @@ namespace DNDS::Cauchy
         void SubmitDeviceRHS(R::EagerEngine &, const R::ExecutionStream &,
                              const EquationDofs &, EquationDofs &, CFV::ReconstructionRegion,
                              real time, OptionalRef<const AuxiliaryValues> auxiliary = {},
-                             OptionalRef<const R::Array<real>> incoming = {}, const R::Array<real> *shield = nullptr);
+                             OptionalRef<const R::Array<real>> incoming = {}, OptionalRef<const R::Array<real>> shield = {});
         struct RHSSubmission
         {
             NumericalStatus fluxStatus{}, sourceStatus{};
@@ -560,7 +562,7 @@ namespace DNDS::Cauchy
             OptionalRef<const AuxiliaryValues> auxiliary = {},
             OptionalRef<R::Array<real>> faceOutput = {},
             OptionalRef<const R::Array<real>> incoming = {},
-            const R::Array<real> *incomingShield = nullptr);
+            OptionalRef<const R::Array<real>> incomingShield = {});
         /// Publish one CPU region's diagnostics after successful execution.
         /// Empty CUDA records are harmless; CheckDeviceFluxStatus is the
         /// device segment's numerical-failure observation boundary.

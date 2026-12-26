@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "ImmersedDiagnostics.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
@@ -66,8 +68,8 @@ namespace DNDS::Cauchy
         /// Local output rows are appended in quadrature order.
         DNDS_LOCAL_OPERATOR ImmersedLoads MeasureLocal(
             const EquationSystem &, const std::map<std::string, BoundarySettings> &,
-            const CFV::DonorInputs &, std::optional<index>, const Runtime::Array<real> *stations,
-            Runtime::ExecutionContext, std::vector<ImmersedSiteObservation> *) const;
+            const CFV::DonorInputs &, std::optional<index>, OptionalRef<const Runtime::Array<real>> stations,
+            Runtime::ExecutionContext, OptionalRef<std::vector<ImmersedSiteObservation>>) const;
         void Pack(const FiniteVolume &, const std::map<index, ImmersedCurvature> &);
 
     public:
@@ -76,7 +78,7 @@ namespace DNDS::Cauchy
         const std::vector<ImmersedReceiver> &Sites() const { return _sites; }
         ImmersedLoads Measure(const FiniteVolume &, const CFV::DonorInputs &, std::optional<index>,
                               const ImmersedColumnWorkspace *columns, Runtime::ExecutionContext context,
-                              std::vector<ImmersedSiteObservation> *rows = nullptr) const;
+                              OptionalRef<std::vector<ImmersedSiteObservation>> rows = {}) const;
         static const ImmersedObservations &Of(const FiniteVolume &);
     };
 }

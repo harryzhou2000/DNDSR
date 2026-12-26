@@ -41,7 +41,7 @@ namespace DNDS::Cauchy
             // The method must not advance its cursor while either donor
             // table or the dependent momentum fit is outstanding.
             execution.Synchronize();
-            values = extension->Extend(means.CoupledField().Owned(), &rate.CoupledField().Owned()); });
+            values = extension->Extend(means.CoupledField().Owned(), std::ref(rate.CoupledField().Owned())); });
         // CompleteEquation verifies the state was unchanged by the rate
         // evaluator. Only the endpoint publishes the extended means.
         if (stage == 1)
@@ -49,7 +49,7 @@ namespace DNDS::Cauchy
     }
 
     StageCoordinator::StageCoordinator(Domain &d)
-        : _single(&d), _control(d.Discretization().Reductions()), _comm(d.Communicator()),
+        : _single(d), _control(d.Discretization().Reductions()), _comm(d.Communicator()),
           _ssprk(!d._state.timeStepper)
     {
         _standalone.emplace(*d._execution.Context().Rank(), d.Discretization(),
@@ -59,7 +59,7 @@ namespace DNDS::Cauchy
     StageCoordinator::StageCoordinator(const Slots &domains, const std::unique_ptr<SpatialBatch> &spatial,
                                        const NumericalReductions &control, MPI_Comm comm, int root,
                                        const TimeSettings &time)
-        : _domains(&domains), _batch(&spatial), _control(control), _comm(comm), _root(root),
+        : _domains(domains), _batch(spatial), _control(control), _comm(comm), _root(root),
           _ssprk(!time.steady && time.method == "ssprk3")
     {
         DNDS_check_throw_info(!domains.empty() && spatial, "missing physical stage batch");
@@ -75,7 +75,8 @@ namespace DNDS::Cauchy
 
     bool StageCoordinator::Pending() const
     {
-        int more = At(0) && At(0)->HasNextGroup();
+        const auto first = At(0);
+        int more = first && first->HasNextGroup();
         if (!_single)
             MPI_Bcast(&more, 1, MPI_INT, _root, _comm);
         return more;
@@ -103,9 +104,8 @@ namespace DNDS::Cauchy
         // All local time groups have the agreed shape. Geometry-dependent
         // stage providers can now bind changed storage. No solver is created
         // during a local domain visit or from a correction callback.
-        for (size_t i = 0; i < Size(); ++i)
-            if (auto *domain = At(i))
-                DomainInitialization::BindStage(*domain);
+        Visit([](size_t, Domain &domain)
+              { DomainInitialization::BindStage(domain); });
         // A DITR midpoint can copy a finalized polynomial. Its local
         // validation must finish for every slot before the next exchange.
         Spatial().AdmitLocal([&]
@@ -296,7 +296,7 @@ namespace DNDS::Cauchy
                 const auto &stage = domain._immersed->stages.at(domain._state.stageGroup->stage);
                 if (stage.extension)
                     // StoreSpatialRate already joined the terminal producer.
-                    stage.Extend(domain._state.trial.CoupledField().Owned(), &rates.front()->CoupledField().Owned());
+                    stage.Extend(domain._state.trial.CoupledField().Owned(), std::ref(rates.front()->CoupledField().Owned()));
             }
         }
         StepResult outcome;
@@ -313,7 +313,7 @@ namespace DNDS::Cauchy
         return Run(dt, trial, [](const DomainStageGroup &) {}, [&](auto &sessions, const DomainStageGroup &)
                    {
                        NonlinearSolveGroup group;
-                       group.spatial=&Spatial();
+                       group.spatial.Emplace(Spatial());
                        group.domains.emplace_back(*sessions.front());
                        if (adapt) group.policy=adapt(sessions.front()->Policy().Descriptor());
                        SolveNonlinearGroup(group);

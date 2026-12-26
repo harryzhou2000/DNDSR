@@ -366,24 +366,24 @@ namespace DNDS::Geom::TreeOverset
             nodes.resize(inputs.size());
             lengths.resize(inputs.size());
             queries.resize(2*inputs.size());
-            for(auto *m:batch.members)
+            for(Material &m : batch.members)
             {
-                DNDS_check_throw_info(m->dimension==dimension,"wrong material wall dimension");
-                m->Capture();
-                const auto k=m->slot;
-                lengths[k]=4*m->extent;
-                nodes[k]={&m->space,m->mpi.comm};
+                DNDS_check_throw_info(m.dimension==dimension,"wrong material wall dimension");
+                m.Capture();
+                const auto k=m.slot;
+                lengths[k]=4*m.extent;
+                nodes[k]={std::cref(m.space),m.mpi.comm};
                 needs[AnyWall]=1;
-                needs[Vectors]|=m->publish;
-                needs[SidecarOutput]|=!m->input.read && !m->input.archive.empty();
-                if(m->input.read || m->input.search.backend=="distributedBVH")
+                needs[Vectors]|=m.publish;
+                needs[SidecarOutput]|=!m.input.read && !m.input.archive.empty();
+                if(m.input.read || m.input.search.backend=="distributedBVH")
                 {
                     needs[GroupInput]=1;
                     continue;
                 }
                 needs[JointSearch]=1;
-                for(size_t i=0;i<m->sets.size();++i)
-                    queries[2*k+i].emplace(WallSearchDetail::PointSource{m->mpi,m->sets[i],m->points,m->input.execution});
+                for(size_t i=0;i<m.sets.size();++i)
+                    queries[2*k+i].emplace(WallSearchDetail::PointSource{m.mpi,m.sets[i],m.points,m.input.execution});
             } });
         MPI::AllreduceInPlace<MPI::Reduction::Max>(needs, mpi.comm);
         if (!needs[AnyWall])
@@ -391,20 +391,20 @@ namespace DNDS::Geom::TreeOverset
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{lengths.data(), lengths.size()}, mpi.comm);
         MPI::LocalStage(mpi, [&]
                         {
-            for(auto *m:batch.members)
+            for(Material &m : batch.members)
             {
-                m->length=lengths[m->slot];
-                DNDS_check_throw_info(std::isfinite(m->length) && m->length>0,"invalid fitted geometry extent");
+                m.length=lengths[m.slot];
+                DNDS_check_throw_info(std::isfinite(m.length) && m.length>0,"invalid fitted geometry extent");
             } });
         if (needs[GroupInput])
-            Setup::PrepareGroups(mpi, batch.members, [](Material *m)
+            Setup::PrepareGroups(mpi, batch.members, [](Material &m)
                                  {
-                if(m->input.read) ReadArchive(*m);
-                else if(m->input.search.backend=="distributedBVH")
+                if(m.input.read) ReadArchive(m);
+                else if(m.input.search.backend=="distributedBVH")
                 {
-                    auto values=SearchWallDistance(R::CommunicationContext::Duplicate(m->mpi.comm),m->sets,m->points,
-                                                   m->input.search,m->input.execution);
-                    for(size_t field=0;field<values.size();++field) m->Encode(values[field],field);
+                    auto values=SearchWallDistance(R::CommunicationContext::Duplicate(m.mpi.comm),m.sets,m.points,
+                                                   m.input.search,m.input.execution);
+                    for(size_t field=0;field<values.size();++field) m.Encode(values[field],field);
                 } }, "another fitted wall input failed");
         if (needs[JointSearch])
         {
@@ -412,10 +412,10 @@ namespace DNDS::Geom::TreeOverset
             auto values = WallSearchDetail::PointQueryBatch(control, dimension, queries, counters);
             MPI::LocalStage(mpi, [&]
                             {
-                for(auto *m:batch.members)
-                    for(size_t i=0;i<m->sets.size();++i)
-                        if(queries[2*m->slot+i])
-                            m->Encode(values[2*m->slot+i],i); });
+                for(Material &m : batch.members)
+                    for(size_t i=0;i<m.sets.size();++i)
+                        if(queries[2*m.slot+i])
+                            m.Encode(values[2*m.slot+i],i); });
         }
 
         const auto route = Setup::EntityHaloBatch::Compile(control, nodes);
@@ -426,10 +426,10 @@ namespace DNDS::Geom::TreeOverset
             send=Values(R::RowLayout::Dense(route.SourceRows(),width));
             auto write=send.Write();
             index cursor=0;
-            for(auto *m:batch.members)
+            for(Material &m : batch.members)
             {
-                m->Resolve();
-                m->Pack(write,cursor,width);
+                m.Resolve();
+                m.Pack(write,cursor,width);
             }
             DNDS_check_throw_info(cursor==index(send.RowCount()),"wrong material wall source size"); });
         const auto ghosts = Setup::Transfer(route, send);
@@ -437,16 +437,16 @@ namespace DNDS::Geom::TreeOverset
                         {
             index cursor=0;
             const auto read=ghosts.Read();
-            for(auto *m:batch.members)
+            for(Material &m : batch.members)
             {
-                m->Check(read,cursor);
-                results[m->slot].emplace(std::move(m->result));
+                m.Check(read,cursor);
+                results[m.slot].emplace(std::move(m.result));
             }
             DNDS_check_throw_info(cursor==index(ghosts.RowCount()),"wrong material wall ghost size"); });
         if (needs[SidecarOutput])
-            Setup::PrepareGroups(mpi, batch.members, [](Material *m)
+            Setup::PrepareGroups(mpi, batch.members, [](Material &m)
                                  {
-                if(!m->input.read && !m->input.archive.empty()) WriteArchive(*m); }, "another fitted wall archive write failed");
+                if(!m.input.read && !m.input.archive.empty()) WriteArchive(m); }, "another fitted wall archive write failed");
         return results;
     }
 

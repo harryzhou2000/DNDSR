@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "CartesianSolidTypes.hpp"
 #include "CartesianCellSpace.hpp"
 #include "RootQueryGeometry.hpp"
@@ -304,7 +305,7 @@ namespace DNDS::Geom::Cartesian
                                                   const std::vector<SolidCellRecord> &centers,
                                                   SolidGuardSettings settings = {})
         {
-            return PrepareImpl(std::move(space), {}, std::move(settings), &centers);
+            return PrepareImpl(std::move(space), {}, std::move(settings), std::cref(centers));
         }
 
         /// Publish existing whole-box certificates, including uncertain wall
@@ -313,12 +314,12 @@ namespace DNDS::Geom::Cartesian
                                                    const std::vector<SolidCellRecord> &records,
                                                    SolidGuardSettings settings = {})
         {
-            return PrepareImpl(std::move(space), {}, std::move(settings), &records, true);
+            return PrepareImpl(std::move(space), {}, std::move(settings), std::cref(records), true);
         }
 
     private:
         static CartesianSolidMask PrepareImpl(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
-                                              SolidGuardSettings settings, const std::vector<SolidCellRecord> *centers,
+                                              SolidGuardSettings settings, OptionalRef<const std::vector<SolidCellRecord>> centers,
                                               bool certifiedRows = false)
         {
             const auto &mesh = space.Mesh();

@@ -1,4 +1,5 @@
 #include "P1Queries.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "MappedP1Geometry.hpp"
 #include "P1VolumeCoverage.hpp"
 #include "P1BoundaryQueries.hpp"
@@ -127,7 +128,7 @@ namespace DNDS::Geom::ElementsGeometry
             if (polygon.empty() || polygon.back() != point)
                 polygon.push_back(point);
         }
-        Polygon ClipPolygon(const Polygon &input, const Plane &plane, Polygon *crossings = nullptr)
+        Polygon ClipPolygon(const Polygon &input, const Plane &plane, OptionalRef<Polygon> crossings = {})
         {
             Polygon output;
             if (input.empty())
@@ -201,7 +202,7 @@ namespace DNDS::Geom::ElementsGeometry
             result.faces.reserve(input.faces.size() + 1);
             for (const auto &face : input.faces)
             {
-                auto clipped = ClipPolygon(face, plane, dimension == 3 ? &crossings : nullptr);
+                auto clipped = ClipPolygon(face, plane, dimension == 3 ? OptionalRef(crossings) : nullptr);
                 if (!clipped.empty())
                     result.faces.push_back(std::move(clipped));
             }

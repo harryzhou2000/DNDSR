@@ -28,13 +28,13 @@ namespace DNDS::Geom::Setup
             index key, source, target;
             static constexpr int width = 3;
 
-            void Pack(index *row) const
+            void Pack(SpanView<index> row) const
             {
                 row[0] = key;
                 row[1] = source;
                 row[2] = target;
             }
-            static Record Unpack(int peer, const index *row)
+            static Record Unpack(int peer, SpanView<const index> row)
             {
                 return {peer, row[0], row[1], row[2]};
             }
@@ -149,11 +149,11 @@ namespace DNDS::Geom::Setup
                             {
                 groups.resize(inputs.size());
                 result.resize(inputs.size());
-                for (auto *lane : batch.members)
+                for (Lane &lane : batch.members)
                 {
-                    auto &group = groups[lane->slot];
-                    group.context = inputs[lane->slot]->context;
-                    group.rows.push_back(std::move(lane->rows));
+                    auto &group = groups[lane.slot];
+                    group.context = inputs[lane.slot]->context;
+                    group.rows.push_back(std::move(lane.rows));
                 } });
         }
         auto plans = Runtime::RowTransferPlan::KnownGroups(control, std::move(groups));

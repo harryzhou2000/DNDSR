@@ -513,11 +513,13 @@ namespace DNDS::Cauchy
                                      bool collectiveChecks = true) const;
         /// Exact checkpoint restore of both warm and finalized coefficient
         /// publications. Unlike RestoreReconstructionGuess this never infers or
-        /// recomputes limiter/PP output from the warm state.
+        /// recomputes limiter/PP output from the warm state. An exact restart controller
+        /// admits both stages before publication and passes collectiveChecks=false.
         void RestoreReconstructionState(ReconstructionState &state,
                                         const EquationDofs &warm, const EquationDofs &finalized,
                                         OptionalRef<const Runtime::Array<real>> limitedVRHistory = {},
-                                        std::optional<Runtime::ExecutionStream> stream = {}) const;
+                                        std::optional<Runtime::ExecutionStream> stream = {},
+                                        bool collectiveChecks = true) const;
         std::optional<Runtime::Array<real>> LimitedVRHistory(const ReconstructionState &state) const;
         std::optional<Runtime::Array<real>> LimitedVRAlpha(const Workspace &workspace) const;
         /// Local reset; caller coordinates failures and joins workspace work.
@@ -1042,13 +1044,18 @@ namespace DNDS::Cauchy
         static void TransferAdmittedBoundaryPackets(Detail::BoundaryPacketBatch &);
         /// Rank-local FV rows for accepted-step samples. No extraction or file ownership.
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundarySamples() const;
-        /// File provider. Resolves file ordering only for visualization consumers.
+        struct BoundaryPreparation;
+        /// Prepare all missing file layouts on the control group. Nonmember
+        /// slots are empty, including on ranks that own no numerical domain.
+        static void PrepareBoundaryObservations(const std::shared_ptr<Runtime::CommunicationContext> &,
+                                                const std::vector<OptionalRef<const FiniteVolume>> &);
+        /// Standalone one-slot entry to the same geometry preparation.
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryObservation() const;
         /// A null cell destination skips volume evaluation and transfer, including on CUDA.
         void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,
                                const std::optional<Physics::Chemistry::ChemicalWorkerPool> &,
                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
-                               Runtime::Array<real> *, std::optional<Runtime::Array<real>> &) const;
+                               OptionalRef<Runtime::Array<real>>, std::optional<Runtime::Array<real>> &) const;
         OptionalRef<const EquationDofs> LastSpatialResidual(const Workspace &) const;
         std::optional<real> LastBoundaryFluxTime(const Workspace &) const;
         void InvalidateSpatialObservation(Workspace &) const;
@@ -1123,6 +1130,12 @@ namespace DNDS::Cauchy
         void PrepareDeviceJacobian(const EquationDofs &, const AuxiliaryValues &, const Runtime::Array<real> &inversePseudoTime,
                                    LinearProblemContext &, JacobianPreparation, real time, const JacobianContext &) const;
         void MarkRestoredGuess(ReconstructionState &) const;
+        /// Check an unpublished exact stage against the endpoint layout. No
+        /// writers or MPI. A rejected sibling must leave even mutation epochs
+        /// unchanged. The caller admits all stages before reserving writers.
+        void ValidateLocalReconstructionState(const ReconstructionState &, const EquationDofs &warm,
+                                              const EquationDofs &finalized, OptionalRef<const Runtime::Array<real>> history,
+                                              const Runtime::ExecutionStream &) const;
         ReconstructionRestore ReserveReconstructionRestoreImpl(ReconstructionState &state, const EquationDofs &guess,
                                                                OptionalRef<const Runtime::Array<real>> limitedVRHistory,
                                                                std::shared_ptr<ReconstructionState> retained, bool collectiveChecks = true,

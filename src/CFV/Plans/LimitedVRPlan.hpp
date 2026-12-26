@@ -34,7 +34,7 @@ namespace DNDS::CFV
         void ValidateMaximumOutput(const FVField &input, const FVField &output) const;
         template <class Kernel, class... Writes>
         void QueueMaximum(const Runtime::LocalCompute &, const FVField &,
-                          ReconstructionRegion, const Runtime::Array<real> *, unsigned, Kernel, Writes &&...) const;
+                          ReconstructionRegion, OptionalRef<const Runtime::Array<real>>, unsigned, Kernel, Writes &&...) const;
 
     public:
         static LimitedVRPlan Prepare(FiniteVolumePlan metrics);
@@ -74,24 +74,24 @@ namespace DNDS::CFV
                              const FVField &input, FVField &output, std::array<bool, 4> active,
                              bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
                              ReconstructionRegion region = ReconstructionRegion::All,
-                             const Runtime::Array<real> *base = nullptr, unsigned mergeMask = 0) const;
+                             OptionalRef<const Runtime::Array<real>> base = {}, unsigned mergeMask = 0) const;
         void NeighborMaximum(const Runtime::LocalCompute &,
                              const FVField &input, FVField &output, std::array<bool, 4> active,
                              bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
                              ReconstructionRegion region = ReconstructionRegion::All,
-                             const Runtime::Array<real> *base = nullptr, unsigned mergeMask = 0) const;
+                             OptionalRef<const Runtime::Array<real>> base = {}, unsigned mergeMask = 0) const;
         /// Finish the last maximum directly into owned history and penalty.
         /// Input halo and work regions have the same contract as NeighborMaximum.
         void PublishNeighborMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                     const FVField &input, std::array<bool, 4> active,
                                     bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
-                                    ReconstructionRegion region, const Runtime::Array<real> *base,
+                                    ReconstructionRegion region, OptionalRef<const Runtime::Array<real>> base,
                                     unsigned mergeMask, Runtime::Array<real> &history,
                                     Runtime::Array<real> &penalty, LimitedVRTemporalUpdate update) const;
         void PublishNeighborMaximum(const Runtime::LocalCompute &,
                                     const FVField &input, std::array<bool, 4> active,
                                     bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
-                                    ReconstructionRegion region, const Runtime::Array<real> *base,
+                                    ReconstructionRegion region, OptionalRef<const Runtime::Array<real>> base,
                                     unsigned mergeMask, Runtime::Array<real> &history,
                                     Runtime::Array<real> &penalty, LimitedVRTemporalUpdate update) const;
     };

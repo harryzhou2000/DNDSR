@@ -450,8 +450,8 @@ namespace DNDS::CFV
                 domain.active = std::move(active);
                 domain.unchanged = std::move(unchanged);
                 for (auto &donor : domains)
-                    for (auto *items : {&donor.direct, &donor.sampled})
-                        for (auto &item : *items)
+                    for (const auto items : {std::ref(donor.direct), std::ref(donor.sampled)})
+                        for (auto &item : items.get())
                             if (item.domain == bg)
                                 item.row = translate(item.row); });
             domain.numericRoute.emplace(context, oldNumbering ? oldNumbering->Cells().NumOwned() : 0,
@@ -463,8 +463,8 @@ namespace DNDS::CFV
             for (const auto &domain : domains)
                 weights.emplace_back(domain.active.size(), 0);
             for (const auto &domain : domains)
-                for (const auto *list : {&domain.direct, &domain.sampled})
-                    for (const auto &item : *list)
+                for (const auto list : {std::cref(domain.direct), std::cref(domain.sampled)})
+                    for (const auto &item : list.get())
                     {
                         DNDS_check_throw_info(item.weight > 0, "transfer requires a positive integration rule");
                         weights.at(item.domain).at(item.row) += item.weight;

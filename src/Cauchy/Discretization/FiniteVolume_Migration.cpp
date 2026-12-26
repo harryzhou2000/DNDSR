@@ -297,14 +297,14 @@ namespace DNDS::Cauchy
             std::vector<size_t> sourceLengths, destinationLengths;
             joint.send.resize(batch.mpi.size);
             joint.receive.resize(batch.mpi.size);
-            for (auto *lane : lanes.members)
+            for (Detail::BoundaryPacketBatch::Member &lane : lanes.members)
             {
-                auto &results = lane->results;
-                const auto &destination = lane->group.destination;
-                const auto &source = lane->group.source;
-                const auto &inputs = lane->group.inputs;
-                const auto &workers = lane->group.workers;
-                if (lane->group.transfer.IsCartesian())
+                auto &results = lane.results;
+                const auto &destination = lane.group.destination;
+                const auto &source = lane.group.source;
+                const auto &inputs = lane.group.inputs;
+                const auto &workers = lane.group.workers;
+                if (lane.group.transfer.IsCartesian())
                 {
                     const auto noInterfaces = [](const FiniteVolume &owner)
                     {
@@ -330,8 +330,8 @@ namespace DNDS::Cauchy
                     const index n = q.Layout().Width();
                     DNDS_check_throw_info(c.Layout().Width() == n && nextQ.Layout().Width() == n && nextC.Layout().Width() == n,
                                           "interface migration changed packet width");
-                    lane->columns.push_back({q, c, nextQ, nextC, lane->width, n});
-                    lane->width = CheckedSize::Add(lane->width, n);
+                    lane.columns.push_back({q, c, nextQ, nextC, lane.width, n});
+                    lane.width = CheckedSize::Add(lane.width, n);
                 };
                 results.reserve(inputs.size());
                 for (const auto &input : inputs)
@@ -347,13 +347,13 @@ namespace DNDS::Cauchy
                     if (input._shields)
                         add(input._shields->quadrature, input._shields->centers, result._shields->quadrature, result._shields->centers);
                 }
-                lane->Append(joint, sourceLengths, destinationLengths);
+                lane.Append(joint, sourceLengths, destinationLengths);
             }
             packed = R::Array<real>(R::RowLayout::Ragged(sourceLengths));
             received = R::Array<real>(R::RowLayout::Ragged(destinationLengths));
             auto write = packed.Write();
-            for (const auto *lane : lanes.members)
-                lane->Pack(write.View()); }, "boundary packet preparation failed on another rank");
+            for (const Detail::BoundaryPacketBatch::Member &lane : lanes.members)
+                lane.Pack(write.View()); }, "boundary packet preparation failed on another rank");
 
         if (MPI::AllreduceValue<MPI::Reduction::Max>(needed, batch.mpi.comm))
         {
@@ -375,17 +375,17 @@ namespace DNDS::Cauchy
         MPI::LocalStage(batch.mpi, [&]
                         {
             auto read = received.Read();
-            for (auto *lane : lanes.members)
-                lane->Unpack(read.View());
-            for (auto *lane : lanes.members)
-                lane->Publish(); }, "boundary packet correspondence or publication failed on another rank");
+            for (Detail::BoundaryPacketBatch::Member &lane : lanes.members)
+                lane.Unpack(read.View());
+            for (Detail::BoundaryPacketBatch::Member &lane : lanes.members)
+                lane.Publish(); }, "boundary packet correspondence or publication failed on another rank");
         MPI::LocalStage(batch.mpi, [&]
                         {
-            for (auto *lane : lanes.members)
-                for (auto bytes : lane->records)
-                    lane->group.transfer.Record("Cauchy/interface/frozen", bytes, true); }, "boundary packet migration records failed on another rank");
-        for (auto *lane : lanes.members)
-            lane->group.moved = std::move(lane->results);
+            for (Detail::BoundaryPacketBatch::Member &lane : lanes.members)
+                for (auto bytes : lane.records)
+                    lane.group.transfer.Record("Cauchy/interface/frozen", bytes, true); }, "boundary packet migration records failed on another rank");
+        for (Detail::BoundaryPacketBatch::Member &lane : lanes.members)
+            lane.group.moved = std::move(lane.results);
     }
 
     void FiniteVolume::CollectReconstructionTransfer(FieldMigrationBatch &fields, size_t slot, ReconstructionState &destination,

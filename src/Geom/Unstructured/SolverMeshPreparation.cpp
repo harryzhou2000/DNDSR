@@ -75,20 +75,20 @@ namespace DNDS::Geom
             MPI::LocalStage(control, [&]
                             {
                 requests.resize(inputs.size());
-                for(auto *m:batch.members)
+                for(Derivation &m : batch.members)
                 {
-                    auto &in=m->input;
+                    auto &in=m.input;
                     const auto &o=in.partition;
                     NativePartitionOptions policy{o.metisType,o.metisUfactor,o.metisSeed,
                         o.edgeWeightMethod,std::max(o.metisNcuts,1),1};
-                    requests[m->slot].emplace(OwnedPartitionInput{in.owned,in.mpi,policy});
+                    requests[m.slot].emplace(OwnedPartitionInput{in.owned,in.mpi,policy});
                     rounds=std::max({rounds,in.bisect,in.elevation});
                 } });
             auto results = PartitionNativeMeshesOwned(control, batch.Context(), requests);
             MPI::LocalStage(control, [&]
                             {
-                for(auto *m:batch.members)
-                    m->input.owned=std::move(results[m->slot]->owned); });
+                for(Derivation &m : batch.members)
+                    m.input.owned=std::move(results[m.slot]->owned); });
         }
         rounds = MPI::AllreduceValue<MPI::Reduction::Max>(rounds, control.comm);
         const NativeMeshBuildOptions build{1, true};
@@ -96,21 +96,21 @@ namespace DNDS::Geom
         {
             auto elevate = batch.Maxima([&](const auto &m)
                                         { return int(m.NeedsElevation(i)); });
-            Setup::PrepareGroups(control, batch.members, [&](auto *m)
+            Setup::PrepareGroups(control, batch.members, [&](Derivation &m)
                                  {
-                auto &in=m->input;
-                if(elevate[m->slot])
+                auto &in=m.input;
+                if(elevate[m.slot])
                     in.owned=NativeMeshRefinement::ElevateOwned(in.owned,in.mpi,build,true).owned; }, "order elevation rejected in another mesh");
-            Setup::PrepareGroups(control, batch.members, [&](auto *m)
+            Setup::PrepareGroups(control, batch.members, [&](Derivation &m)
                                  {
-                auto &in=m->input;
+                auto &in=m.input;
                 if(i<in.bisect) in.owned=NativeMeshRefinement::BisectOwned(in.owned,in.mpi,build).owned; }, "bisection rejected in another mesh");
         }
         std::vector<std::optional<NativeOwnedMeshData>> results;
         MPI::LocalStage(control, [&]
                         {
             results.resize(inputs.size());
-            for(auto *m:batch.members) results[m->slot].emplace(std::move(m->input.owned)); });
+            for(Derivation &m : batch.members) results[m.slot].emplace(std::move(m.input.owned)); });
         return results;
     }
 
@@ -137,41 +137,41 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             requests.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Preparation &mesh : batch.members)
             {
-                auto &in=mesh->input;
+                auto &in=mesh.input;
                 const auto &o=in.options;
                 if(!o.reorderCells) continue;
                 reorder=1;
-                mesh->stage.emplace(o.progress.Stage("mesh/reorder"));
-                requests[mesh->slot].emplace(Move::OrderInput{in.owned,in.mpi,o.reorderParts,o.reorderPartsInner,o.coreFirst});
+                mesh.stage.emplace(o.progress.Stage("mesh/reorder"));
+                requests[mesh.slot].emplace(Move::OrderInput{in.owned,in.mpi,o.reorderParts,o.reorderPartsInner,o.coreFirst});
             } });
         if (MPI::AllreduceValue<MPI::Reduction::Max>(reorder, control.comm))
         {
             auto ordered = Move::ReorderOwnedCellsBatch(control, batch.Context(), requests);
             MPI::LocalStage(control, [&]
                             {
-                for(auto *mesh:batch.members)
-                    if(auto &result=ordered[mesh->slot])
-                        mesh->input.owned=std::move(result->owned); });
+                for(Preparation &mesh : batch.members)
+                    if(auto &result=ordered[mesh.slot])
+                        mesh.input.owned=std::move(result->owned); });
         }
         std::vector<std::optional<NativeMeshTopology::Input>> topology;
         MPI::LocalStage(control, [&]
                         {
             topology.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Preparation &mesh : batch.members)
             {
-                auto &in=mesh->input;
-                mesh->stage.emplace(in.options.progress.Stage("mesh/topology"));
-                topology[mesh->slot].emplace(NativeMeshTopology::Input{in.mpi,std::move(in.owned),true,in.options.buildEdges,{}});
+                auto &in=mesh.input;
+                mesh.stage.emplace(in.options.progress.Stage("mesh/topology"));
+                topology[mesh.slot].emplace(NativeMeshTopology::Input{in.mpi,std::move(in.owned),true,in.options.buildEdges,{}});
             } });
         auto constructed = NativeMeshTopology::BuildBatch(control, batch.Context(), std::move(topology));
         std::vector<std::optional<NativeMeshAssembler::Input>> ghosts;
         MPI::LocalStage(control, [&]
                         {
             ghosts.resize(inputs.size());
-            for(auto *mesh:batch.members)
-                ghosts[mesh->slot].emplace(mesh->Ghosts(std::move(constructed[mesh->slot].value()))); });
+            for(Preparation &mesh : batch.members)
+                ghosts[mesh.slot].emplace(mesh.Ghosts(std::move(constructed[mesh.slot].value()))); });
         return NativeMeshAssembler::BuildBatch(control, batch.context, std::move(ghosts));
     }
 

@@ -137,7 +137,7 @@ namespace DNDS::Cauchy
                                                              checkpoint.endpointHistory
                                                                  ? OptionalRef<const Runtime::Array<real>>(*checkpoint.endpointHistory)
                                                                  : OptionalRef<const Runtime::Array<real>>{},
-                                                             _execution.ComputeStream());
+                                                             _execution.ComputeStream(), false);
         if (checkpoint.ditr)
         {
             _execution.coupledSourceDerivative = std::move(checkpoint.coupledSourceDerivative);
@@ -153,7 +153,7 @@ namespace DNDS::Cauchy
                                                                  checkpoint.middleHistory
                                                                      ? OptionalRef<const Runtime::Array<real>>(*checkpoint.middleHistory)
                                                                      : OptionalRef<const Runtime::Array<real>>{},
-                                                                 _execution.ComputeStream());
+                                                                 _execution.ComputeStream(), false);
             *_state.coupledNonlinear = checkpoint.nonlinear;
         }
         else

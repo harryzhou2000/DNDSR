@@ -81,9 +81,11 @@ namespace DNDS::Geom::Setup
         }
 
         template <class T>
-        PartitionColumn<T> Column(const Runtime::Array<T> &values, Runtime::Array<T> &output) const
+        PartitionColumn<T> Column(const Runtime::Array<T> &values, Runtime::Array<T> &output) const &
         {
-            return {values, &output, &sendOffsets, &sendRows, &incoming};
+            return {values, output, sendOffsets, sendRows, incoming};
         }
+        template <class T>
+        PartitionColumn<T> Column(const Runtime::Array<T> &, Runtime::Array<T> &) const && = delete;
     };
 }

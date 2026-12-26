@@ -201,13 +201,13 @@ namespace DNDS::Geom
         struct EntityRemap
         {
             index first = 0;
-            const std::vector<index> *newGlobals = nullptr;
+            const std::vector<index> &newGlobals;
             std::vector<std::pair<index, index>> remote;
 
             index operator()(index global) const
             {
-                if (global >= first && global - first < index(newGlobals->size()))
-                    return (*newGlobals)[size_t(global - first)];
+                if (global >= first && global - first < index(newGlobals.size()))
+                    return newGlobals[size_t(global - first)];
                 const auto found = std::lower_bound(remote.begin(), remote.end(), global,
                                                     [](const auto &item, index target)
                                                     { return item.first < target; });
@@ -225,7 +225,7 @@ namespace DNDS::Geom
         // Builder-produced CellCells is a facade for the sorted node-star graph.
         // MeshEdit can detach its slots. Only an existing storage alias follows
         // the canonical sort, including after a collectively agreed row transfer.
-        bool SortRemappedNeighbors(const AdjacencyDescriptor &key, const RArray &rows, const RArray *canonical)
+        bool SortRemappedNeighbors(const AdjacencyDescriptor &key, const RArray &rows, OptionalRef<const RArray> canonical)
         {
             static const auto facade = FacadeKey(size_t(MeshRelation::CellCells));
             return key.order == RelationOrder::SortedUnique ||
@@ -403,7 +403,7 @@ namespace DNDS::Geom
                 permutation.localPartitionStarts.assign(size_t(nParts) + 1, 0);
             else
                 permutation = detail::ComputeCellPermutation(graph, rows, source.NumOwned(EntityKind::Cell), nParts, nPartsInner); });
-        auto result = BuildImpl(source, mpi, {}, ghostLayers, &permutation.cellOld2New);
+        auto result = BuildImpl(source, mpi, {}, ghostLayers, std::cref(permutation.cellOld2New));
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
                                         { result.state = result.state->WithLocalPartitions(std::move(permutation.localPartitionStarts)); });
         return result;
@@ -411,7 +411,7 @@ namespace DNDS::Geom
 
     NativeMeshTransitionResult NativeMeshTransition::BuildImpl(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                                const ReorderInput &input, int ghostLayers,
-                                                               const std::vector<index> *cellOld2New)
+                                                               OptionalRef<const std::vector<index>> cellOld2New)
     {
         Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.PreparationCommunication() || source.PreparationCommunication()->ChecksCollectivePreflight());
         auto moved = BuildOwnedImpl(NativeMeshAssembler::CaptureOwned(source, mpi), mpi, input, cellOld2New);
@@ -570,7 +570,7 @@ namespace DNDS::Geom
             {
                 const std::vector<std::vector<index>> unusedRows;
                 permutation = detail::ComputeCellPermutation(graph, unusedRows, cells.NumOwned(), nParts, nPartsInner,
-                                                             &hasRemote, coreFirst);
+                                                             std::cref(hasRemote), coreFirst);
             }
         }
 
@@ -629,9 +629,7 @@ namespace DNDS::Geom
         {
             const auto &cellOld2New = order.cellOld2New;
             const auto &oldCells = source.spaces.at(EntityKind::Cell);
-            EntityRemap remap;
-            remap.first = first;
-            remap.newGlobals = &newGlobalValues;
+            EntityRemap remap{first, newGlobalValues, {}};
             if (!remote.empty())
             {
                 auto read = remoteNewGlobals.Read();
@@ -657,7 +655,7 @@ namespace DNDS::Geom
             {
                 const bool sourceCell = key.from == EntityKind::Cell;
                 const bool targetCell = key.to == EntityKind::Cell;
-                const bool sorted = SortRemappedNeighbors(key, rows, canonical == source.namedRelations.end() ? nullptr : &canonical->second);
+                const bool sorted = SortRemappedNeighbors(key, rows, canonical == source.namedRelations.end() ? nullptr : OptionalRef(canonical->second));
                 const ReorderKey identity{reinterpret_cast<uintptr_t>(rows.SharedStorage().get()),
                                           sourceCell, targetCell, sorted};
                 auto found = reordered.find(identity);
@@ -747,10 +745,10 @@ namespace DNDS::Geom
         const NativeOwnedMeshData &source;
         MPIInfo mpi;
         const ReorderInput &input;
-        const std::vector<index> *cellOld2New;
+        OptionalRef<const std::vector<index>> cellOld2New;
         bool validateOwnedProvenance, serialOwned = false;
         OwnedMove(const NativeOwnedMeshData &source, MPIInfo mpi, const ReorderInput &input,
-                  const std::vector<index> *cellOld2New, bool validate)
+                  OptionalRef<const std::vector<index>> cellOld2New, bool validate)
             : source(source), mpi(mpi), input(input), cellOld2New(cellOld2New), validateOwnedProvenance(validate) {}
 
         NativeOwnedMeshTransitionResult result;
@@ -883,7 +881,7 @@ namespace DNDS::Geom
                     if (PayloadIdentity(candidate, payload) == identity)
                         aliases.push_back(candidate);
                 auto reads = MeshAdjacencyRead::AcquireAliases(aliases, oldSpaces.at(key.from), oldSpaces.at(key.to),
-                                                               values.state, values.rows.owned, &values.rows.ghost);
+                                                               values.state, values.rows.owned, std::cref(values.rows.ghost));
                 for (index iAlias = 0; iAlias < index(aliases.size()); ++iAlias)
                     inputReads.emplace(aliases[iAlias], std::make_unique<MeshAdjacencyRead>(std::move(reads[iAlias])));
                 found = inputReads.find(key);
@@ -901,7 +899,7 @@ namespace DNDS::Geom
             const auto &cone = original.at(FacadeKey(size_t(sourceSlot)));
             const auto &key = Bindings()[size_t(sourceSlot)];
             return MeshAdjacencyRead(key, oldSpaces.at(key.from), oldSpaces.at(key.to), cone.state,
-                                     cone.rows.owned, &cone.rows.ghost);
+                                     cone.rows.owned, std::cref(cone.rows.ghost));
         }
 
         DNDS_LOCAL_OPERATOR void InstallSupport(MeshRelation target, const RArray &rows)
@@ -923,7 +921,7 @@ namespace DNDS::Geom
                 // side relation; never change/truncate its coupled support.
                 const auto &physical = original.at(FacadeKey(size_t(MeshRelation::BoundaryCells)));
                 MeshAdjacencyRead read(Adj::Bnd2Cell, oldSpaces.at(EntityKind::Bnd), oldSpaces.at(EntityKind::Cell),
-                                       physical.state, physical.rows.owned, &physical.rows.ghost);
+                                       physical.state, physical.rows.owned, std::cref(physical.rows.ghost));
                 std::vector<std::vector<index>> sides(size_t(read.NumOwned()));
                 for (index boundary = 0; boundary < read.NumOwned(); ++boundary)
                 {
@@ -969,9 +967,7 @@ namespace DNDS::Geom
         void RequestRemote(EntityKind kind, const std::vector<index> &values, const MeshAdjacencyRead &read)
         {
             const auto &old = oldSpaces.at(kind);
-            auto &mapping = remap[kind];
-            mapping.first = (*old._global)(mpi.rank, 0);
-            mapping.newGlobals = &values;
+            const auto &mapping = remap.try_emplace(kind, EntityRemap{(*old._global)(mpi.rank, 0), values, {}}).first->second;
             if (serialOwned)
                 return;
             auto &keys = requested[kind];
@@ -1202,7 +1198,7 @@ namespace DNDS::Geom
                                                { return value; });
                 return;
             }
-            std::get<Columns<T>>(payloads).push_back({sourceRows, &destination, &partition.pushStart, &partition.pushIndex, &result.incoming.at(kind)});
+            std::get<Columns<T>>(payloads).push_back({sourceRows, destination, partition.pushStart, partition.pushIndex, result.incoming.at(kind)});
         }
 
         DNDS_LOCAL_OPERATOR void PrepareRelations()
@@ -1250,7 +1246,7 @@ namespace DNDS::Geom
                                                         ? std::nullopt
                                                         : std::optional<RArray>(foundCanonical->second);
             for (auto &[key, moved] : movedRelations)
-                if (SortRemappedNeighbors(key, moved, canonical ? &*canonical : nullptr))
+                if (SortRemappedNeighbors(key, moved, canonical ? OptionalRef(*canonical) : nullptr))
                 {
                     const auto storage = reinterpret_cast<uintptr_t>(moved.SharedStorage().get());
                     auto found = sortedPayloads.find(storage);
@@ -1337,7 +1333,7 @@ namespace DNDS::Geom
             const MPIInfo &control;
             std::shared_ptr<Runtime::CommunicationContext> context;
             size_t slots;
-            std::vector<OwnedMove *> members;
+            std::vector<std::reference_wrapper<OwnedMove>> members;
             const std::shared_ptr<Runtime::CommunicationContext> &Context()
             {
                 if (!context)
@@ -1359,12 +1355,12 @@ namespace DNDS::Geom
                 MPI::LocalStage(batch.control, [&]
                                 {
                     sets.resize(families * batch.slots);
-                    for (auto *mesh : batch.members)
+                    for (OwnedMove &mesh : batch.members)
                     {
-                        any |= mesh->CompactLookups();
-                        for (const auto &[kind, keys] : mesh->requested)
-                            sets[mesh->slot * families + size_t(kind)] = {
-                                &mesh->oldSpaces.at(kind), mesh->mpi.comm, mesh->remap.at(kind).newGlobals, &keys};
+                        any |= mesh.CompactLookups();
+                        for (const auto &[kind, keys] : mesh.requested)
+                            sets[mesh.slot * families + size_t(kind)] = {
+                                std::cref(mesh.oldSpaces.at(kind)), mesh.mpi.comm, std::cref(mesh.remap.at(kind).newGlobals), std::cref(keys)};
                     } });
                 if (MPI::AllreduceValue<MPI::Reduction::Max>(any, batch.control.comm))
                     request.pending.emplace(Setup::EntityHaloBatch::BeginLookup(batch.Context(), sets));
@@ -1375,8 +1371,8 @@ namespace DNDS::Geom
             {
                 if (!pending)
                 {
-                    for (auto *mesh : batch.members)
-                        mesh->requested.clear();
+                    for (OwnedMove &mesh : batch.members)
+                        mesh.requested.clear();
                     return;
                 }
                 auto values = pending->Wait();
@@ -1384,8 +1380,8 @@ namespace DNDS::Geom
                                 {
                     const auto reply = values.Read();
                     size_t cursor = 0;
-                    for (auto *mesh : batch.members)
-                        mesh->ConsumeLookups(reply, cursor);
+                    for (OwnedMove &mesh : batch.members)
+                        mesh.ConsumeLookups(reply, cursor);
                     DNDS_check_throw_info(cursor == size_t(values.RowCount()), "transition lookup reply count differs"); });
             }
         };
@@ -1395,8 +1391,8 @@ namespace DNDS::Geom
             static Counts::Round Submit(const Batch &batch)
             {
                 Counts::Round pending(batch.control, batch.members.size());
-                for (auto *mesh : batch.members)
-                    pending.Post(mesh->mpi.comm, mesh->counts);
+                for (OwnedMove &mesh : batch.members)
+                    pending.Post(mesh.mpi.comm, mesh.counts);
                 return pending;
             }
         };
@@ -1425,7 +1421,7 @@ namespace DNDS::Geom
                     m.Describe();
                     m.slot = k;
                     m.controlRanks = MPI::ControlRanks(m.mpi.comm,m.mpi.size,control.comm);
-                    batch.members.push_back(&m);
+                    batch.members.emplace_back(m);
                     m.schedule += !m.source.communication || m.source.communication->ChecksCollectivePreflight() ? "/checked" : "/local";
                     descriptions[k]={m.mpi.size,m.mpi.rank==0,std::move(m.schedule)};
                 } });
@@ -1499,14 +1495,14 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             sources.resize(inputs.size());
-            for(auto *m:batch.members)
+            for(Ordering &m : batch.members)
             {
-                if(m->NeedsClosure())
+                if(m.NeedsClosure())
                 {
-                    sources[m->slot].emplace(CellClosureInput{m->source,m->mpi});
+                    sources[m.slot].emplace(CellClosureInput{m.source,m.mpi});
                     needs[0]=1;
                 }
-                needs[m->primary?1:2]=1;
+                needs[m.primary?1:2]=1;
             } });
         MPI::AllreduceInPlace<MPI::Reduction::Max>(needs, control.comm);
         std::vector<std::unique_ptr<OwnedMove>> retained;
@@ -1517,11 +1513,11 @@ namespace DNDS::Geom
                             {
                 retained.resize(inputs.size());
                 const std::optional<NativeCellClosure> none;
-                for(auto *m:batch.members)
+                for(Ordering &m : batch.members)
                 {
-                    m->Compute(needs[0]?closures[m->slot]:none);
-                    if(!m->primary)
-                        retained[m->slot]=std::make_unique<OwnedMove>(m->source,m->mpi,placement,&m->order.cellOld2New,false);
+                    m.Compute(needs[0]?closures[m.slot]:none);
+                    if(!m.primary)
+                        retained[m.slot]=std::make_unique<OwnedMove>(m.source,m.mpi,placement,std::cref(m.order.cellOld2New),false);
                 } });
         }
         if (needs[1])
@@ -1532,18 +1528,18 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             results.resize(inputs.size());
-            for(auto *m:batch.members)
+            for(Ordering &m : batch.members)
             {
-                auto &result=results[m->slot].emplace(m->primary?m->Finish():std::move(retained[m->slot]->result));
+                auto &result=results[m.slot].emplace(m.primary?m.Finish():std::move(retained[m.slot]->result));
                 result.owned.namedRelations.erase(NativeSetupFacialCellNeighborsKey());
-                result.owned.localPartRanges=std::move(m->order.workers);
+                result.owned.localPartRanges=std::move(m.order.workers);
             } });
         return results;
     }
 
     NativeOwnedMeshTransitionResult NativeMeshTransition::BuildOwnedImpl(const NativeOwnedMeshData &source, const MPIInfo &mpi,
                                                                          const ReorderInput &input,
-                                                                         const std::vector<index> *cellOld2New,
+                                                                         OptionalRef<const std::vector<index>> cellOld2New,
                                                                          bool validateOwnedProvenance)
     {
         Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.communication || source.communication->ChecksCollectivePreflight());

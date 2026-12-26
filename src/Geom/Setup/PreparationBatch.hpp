@@ -23,12 +23,14 @@ namespace DNDS::Geom::Setup
         }
         /// Standalone mesh controllers may borrow an existing communicator
         /// without constructing a second Runtime communication context.
-        void Agree(const MPIInfo &control, const char *message) const
+        template <size_t N>
+        void Agree(const MPIInfo &control, const char (&message)[N]) const
         {
             MPI::LocalStage(control, [&]
                             { if(_failure) std::rethrow_exception(_failure); }, message);
         }
-        void Agree(const std::shared_ptr<Runtime::CommunicationContext> &coupling, const char *message) const
+        template <size_t N>
+        void Agree(const std::shared_ptr<Runtime::CommunicationContext> &coupling, const char (&message)[N]) const
         {
             coupling->LocalStage([&]
                                  { if(_failure) std::rethrow_exception(_failure); }, message);
@@ -40,9 +42,9 @@ namespace DNDS::Geom::Setup
     /// establish its own group outcome and must not use the enclosing
     /// communicator between slots. Continue a later overlapping membership
     /// even when an earlier provider rejected its candidate.
-    template <class Control, class Slots, class Prepare>
+    template <class Control, class Slots, class Prepare, size_t N>
     void PrepareGroups(const Control &control,
-                       const Slots &slots, Prepare &&prepare, const char *message)
+                       const Slots &slots, Prepare &&prepare, const char (&message)[N])
     {
         PreparationFailures failures;
         for (const auto &slot : slots)

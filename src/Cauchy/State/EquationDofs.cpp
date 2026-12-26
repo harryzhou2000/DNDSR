@@ -190,11 +190,11 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(_fields.Name(iField) == _definition->fields[iField], "equation DOF physical field ordering changed");
             const auto &field = _fields.Block(_fields.Name(iField));
             DNDS_check_throw_info(index(field.Width()) == _definition->widths[iField] && field.Device() == _definition->device, "equation DOF physical shape/device changed");
-            const std::array<const R::Array<real> *, 2> arrays{&field.Owned(), &field.Ghost()};
             for (int part = 0; part < 2; ++part)
             {
+                const auto &array = part == 0 ? field.Owned() : field.Ghost();
                 const auto &pin = _pins[iField][part];
-                DNDS_check_throw_info(arrays[part]->SharedStorage() == pin.storage && arrays[part]->Identity() == pin.identity && arrays[part]->ShapeVersion() == pin.shape,
+                DNDS_check_throw_info(array.SharedStorage() == pin.storage && array.Identity() == pin.identity && array.ShapeVersion() == pin.shape,
                                       "equation DOF storage/shape changed; bind the replacement explicitly");
             }
         }

@@ -66,7 +66,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         void SubmitEvaluation(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
                               const CellRegionRows &selected, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                              const FVField &mean, const R::Array<real> &boundary, FVField &raw, FVField *limited,
+                              const FVField &mean, const R::Array<real> &boundary, FVField &raw, OptionalRef<FVField> limited,
                               const GradientWorkspace &work, ReconstructionRegion region)
         {
             auto read = std::make_shared<Read<dim>>(std::move(data), metrics, stream.Context());
@@ -147,7 +147,7 @@ namespace DNDS::CFV::Detail
     }
     void SubmitCartesianGradient(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
                                  const CellRegionRows &selected, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                 const FVField &mean, const R::Array<real> &boundary, FVField &raw, FVField *limited,
+                                 const FVField &mean, const R::Array<real> &boundary, FVField &raw, OptionalRef<FVField> limited,
                                  const GradientWorkspace &work, ReconstructionRegion region)
     {
         if (metrics.Dimension() == 2)

@@ -115,7 +115,7 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry AdmitOne(PreparedDomainGeometry geometry, const EquationSystem &equation, const DomainSettings &settings,
                                         const Diagnostics::SetupProgress &progress)
         {
-            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, equation.HasRANS(), settings.implicit.collectiveChecks}}))
+            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{std::cref(geometry), equation.HasRANS(), settings.implicit.collectiveChecks}}))
                 EnsureDomainWallDistance(geometry.UnstructuredOwner(), settings, progress);
             return geometry;
         }

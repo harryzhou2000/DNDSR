@@ -475,13 +475,18 @@ TEST_CASE("Static overset matches a three-dimensional shell across split Cartesi
     const auto &bg = simulation.GetDomain(0).Discretization();
     const auto &fg = simulation.GetDomain(1).Discretization();
     const auto &activity = *fg.PreparedGeometry().Activity();
-    std::vector<C::DomainActivityInput> admission{{&bg.PreparedGeometry()}, {&fg.PreparedGeometry()}};
+    std::vector<C::DomainActivityInput> admission{{std::cref(bg.PreparedGeometry())}, {std::cref(fg.PreparedGeometry())}};
     CHECK_NOTHROW(C::AdmitDomainActivity(mpi, admission));
     const C::PreparedDomainGeometry independent(fg.PreparedGeometry().UnstructuredOwner());
     if (mpi.rank == 0)
-        admission[1].source = mpi.size == 1 ? nullptr : &independent;
+    {
+        if (mpi.size == 1)
+            admission[1].source.Reset();
+        else
+            admission[1].source.Emplace(independent);
+    }
     CHECK_THROWS(C::AdmitDomainActivity(mpi, admission));
-    admission[1].source = &fg.PreparedGeometry();
+    admission[1].source.Emplace(fg.PreparedGeometry());
     if (mpi.size > 1)
     {
         admission[1].collectiveChecks = mpi.rank != 0;

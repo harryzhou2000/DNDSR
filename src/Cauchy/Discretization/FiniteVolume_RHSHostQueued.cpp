@@ -80,7 +80,7 @@ namespace DNDS::Cauchy
         R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, EquationDofs &output,
         CFV::ReconstructionRegion region, real time, std::shared_ptr<PointEvaluator> evaluator,
         OptionalRef<const AuxiliaryValues> auxiliary, OptionalRef<R::Array<real>> faceOutput,
-        OptionalRef<const R::Array<real>> incoming, const R::Array<real> *incomingShield)
+        OptionalRef<const R::Array<real>> incoming, OptionalRef<const R::Array<real>> incomingShield)
     {
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() &&
                                   state.Device() == owner->metrics.Device() && std::isfinite(time),

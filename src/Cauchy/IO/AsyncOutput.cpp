@@ -21,7 +21,6 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<Runtime::CommunicationContext> communication;
             std::optional<PreparedCheckpoint> checkpoint;
-            std::optional<PreparedVisualization> visualization;
             std::shared_ptr<const PreparedImmersedWall> wall;
             Geom::VTKHDFSettings wallSettings;
             std::string checkpointPath, visualizationPrefix;
@@ -30,6 +29,11 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<Runtime::CommunicationContext> control;
             std::vector<DomainFiles> domains;
+            // Keep global slots for the worker transfer phase. A control-only
+            // writer has no files but still participates in this batch.
+            PreparedVisualization::Images snapshots;
+            PreparedVisualization::Contexts writers;
+            std::vector<std::string> prefixes;
             Json resolved, outputController, domainPaths, snapshotManifest, overset;
             std::string checkpointPath, temporaryManifest, snapshotPath;
             std::vector<std::pair<std::string, Json>> internalManifests;
@@ -40,12 +44,12 @@ namespace DNDS::Cauchy
             {
                 const OutputMeasurement writing("write_batch");
                 MPI::SolverFailureScope failureScope(control->Communicator());
+                if (!snapshots.empty())
+                    PreparedVisualization::WriteBatch(control, snapshots, prefixes, writers);
                 for (const auto &domain : domains)
                 {
                     if (domain.checkpoint)
                         domain.checkpoint->Write(domain.checkpointPath, resolved, direct ? outputController : Json());
-                    if (domain.visualization)
-                        domain.visualization->Write(domain.visualizationPrefix, domain.communication);
                     if (domain.wall)
                         domain.wall->Write(domain.visualizationPrefix, domain.communication, domain.wallSettings);
                 }
@@ -174,8 +178,9 @@ namespace DNDS::Cauchy
             }
             if (visualization)
             {
-                files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
-                files.visualization.emplace(domain.CaptureInternalVisualization(plan.Settings().hdfDeflateLevel, _data->staging));
+                batch->prefixes.push_back(plan.VisualizationPrefix(iDomain, token));
+                batch->writers.push_back(batch->control);
+                batch->snapshots.emplace_back(domain.CaptureInternalVisualization(plan.Settings().hdfDeflateLevel, _data->staging));
             }
             if (checkpoint)
             {
@@ -251,9 +256,12 @@ namespace DNDS::Cauchy
                     batch->domainPaths.push_back({{"name", placement.Group(iDomain).name},
                         {"file", (generation / ("domain" + std::to_string(iDomain) + ".h5")).generic_string()}});
             }
-            std::vector<std::optional<PreparedVisualization>> snapshots;
-            if(visualization)
-                snapshots=HistoryBatch::CaptureVisualization(simulation,plan.Settings().hdfDeflateLevel,_data->staging,internal);
+            if (visualization)
+            {
+                batch->snapshots = HistoryBatch::CaptureVisualization(simulation, plan.Settings().hdfDeflateLevel, _data->staging, internal);
+                batch->writers = _data->domains;
+                batch->prefixes.resize(batch->snapshots.size());
+            }
             for (index iDomain = 0; iDomain < placement.DomainNumber(); ++iDomain)
             {
                 if (!simulation.Local(iDomain)) continue;
@@ -272,11 +280,9 @@ namespace DNDS::Cauchy
                         : (archive.parent_path() / batch->domainPaths[iDomain]["file"].get<std::string>()).string();
                 }
                 if (visualization)
-                {
-                    files.visualization.emplace(std::move(*snapshots[iDomain]));
-                    files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
-                }
-                batch->domains.push_back(std::move(files));
+                    batch->prefixes[iDomain] = plan.VisualizationPrefix(iDomain, token);
+                if (files.checkpoint || files.wall)
+                    batch->domains.push_back(std::move(files));
             }
             // Only the immutable batch escapes. No reference to the Simulation,
             // Domain, OutputPlan, or this service is captured by the writer.

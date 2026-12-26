@@ -1,3 +1,4 @@
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <cstdlib>
@@ -307,7 +308,7 @@ namespace DNDS::Cauchy
             /// All coupling ranks sample every body, including ranks outside
             /// its mesh group. Admit both endpoints before any candidate search.
             std::vector<O::BodyMotion> Motion(const SimulationConfig &config, real begin, real end, real accepted,
-                                              std::vector<Geom::ElementsGeometry::RigidPose> *initial = nullptr) const
+                                              OptionalRef<std::vector<Geom::ElementsGeometry::RigidPose>> initial = {}) const
             {
                 std::vector<O::BodyMotion> result;
                 MotionControls controls;
@@ -972,7 +973,7 @@ namespace DNDS::Cauchy
                     {return resume->Join(owner->ids,overlay,group.backgroundMinActiveIntervals>0);}; });
             if (group.motionInterval > 0)
             {
-                stationary = owner->Motion(config, begin, end, time, &initial);
+                stationary = owner->Motion(config, begin, end, time, std::ref(initial));
                 for (size_t b = 0; b < bodies; ++b)
                     settings.margins.displacement[b] = group.foreground[b].displacement;
             }

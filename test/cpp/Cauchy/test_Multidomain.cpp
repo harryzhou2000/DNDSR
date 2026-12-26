@@ -7,6 +7,8 @@
 #include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
+#include "Cauchy/Implicit/NonlinearPreparation.hpp"
+#include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include <atomic>
 #include <chrono>
@@ -15,6 +17,7 @@
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
+#include "../CFV/CartesianFVFixture.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "CartesianFixture.hpp"
@@ -54,6 +57,13 @@ namespace
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
     MPI_Comm scaleControl = MPI_COMM_NULL;
     int scaleRounds = 0, scaleRoutes = 0, scaleGroupVotes = 0;
+    struct WallRounds
+    {
+        MPI_Comm control = MPI_COMM_NULL;
+        int counts = 0, patches = 0, joins = 0, blocking = 0;
+        bool pending = false;
+        bool Member(MPI_Comm comm) const { return control != MPI_COMM_NULL && comm != control; }
+    } wallRounds;
     std::atomic<bool> countingRefresh{false};
     std::atomic<int> refreshBroadcasts{0};
     std::atomic<bool> countingPlacement{false};
@@ -64,6 +74,8 @@ extern "C" int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, M
 {
     if (countingRefresh)
         ++refreshBroadcasts;
+    if (wallRounds.Member(comm))
+        ++wallRounds.blocking;
     return PMPI_Bcast(buffer, count, type, root, comm);
 }
 
@@ -86,6 +98,8 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
 #ifdef DNDS_COMMUNICATION_AUDIT
     ObserveReduction();
 #endif
+    if (wallRounds.Member(comm))
+        ++wallRounds.blocking;
     if (countingNorms)
         ++blockingNormVotes;
     if (scaleControl != MPI_COMM_NULL && comm != scaleControl)
@@ -111,6 +125,134 @@ extern "C" int MPI_Ialltoall(const void *in, int n, MPI_Datatype type, void *out
     if (scaleControl != MPI_COMM_NULL && comm != scaleControl && n == 1 && m == 1 && type == MPI_INT && result == MPI_INT)
         ++scaleRoutes;
     return PMPI_Ialltoall(in, n, type, out, m, result, comm, request);
+}
+
+extern "C" int MPI_Allgatherv(const void *in, int n, MPI_Datatype send, void *out, const int counts[],
+                              const int offsets[], MPI_Datatype receive, MPI_Comm comm)
+{
+    if (wallRounds.Member(comm))
+        ++wallRounds.blocking;
+    return PMPI_Allgatherv(in, n, send, out, counts, offsets, receive, comm);
+}
+
+extern "C" int MPI_Iallgather(const void *in, int n, MPI_Datatype send, void *out, int m, MPI_Datatype receive,
+                              MPI_Comm comm, MPI_Request *request)
+{
+    if (wallRounds.Member(comm))
+    {
+        ++wallRounds.counts;
+        wallRounds.pending = true;
+    }
+    return PMPI_Iallgather(in, n, send, out, m, receive, comm, request);
+}
+
+extern "C" int MPI_Iallgatherv(const void *in, int n, MPI_Datatype send, void *out, const int counts[],
+                               const int offsets[], MPI_Datatype receive, MPI_Comm comm, MPI_Request *request)
+{
+    if (wallRounds.Member(comm))
+    {
+        ++wallRounds.patches;
+        wallRounds.pending = true;
+    }
+    return PMPI_Iallgatherv(in, n, send, out, counts, offsets, receive, comm, request);
+}
+
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (wallRounds.pending)
+    {
+        ++wallRounds.joins;
+        wallRounds.pending = false;
+    }
+    return PMPI_Waitall(count, requests, statuses);
+}
+
+TEST_CASE("Fresh unstructured RANS walls gather by phase and publish all halos together")
+{
+    // Reversed overlap, singleton, previously built wall and control-only
+    // ranks exercise admission, payload ordering and empty selections.
+    std::vector<C::DomainRankGroup> groups{{"lower", {0}}, {"slip", {0}}, {"empty", {0}}, {"reuse", {0}}};
+    if (mpi.size > 1)
+    {
+        groups[0].ranks.push_back(1);
+        groups[1].ranks.insert(groups[1].ranks.begin(), 1);
+        groups[3].ranks = {1};
+    }
+    C::DomainPlacement placement(mpi.comm, groups);
+    const DNDS::MPIInfo control(placement.Control());
+    std::vector<C::DomainSettings> settings(groups.size());
+    std::vector<std::shared_ptr<DNDS::Geom::UnstructuredMesh>> meshes(groups.size());
+    std::vector<std::optional<C::DomainWallInput>> inputs(groups.size());
+    std::vector<R::VersionStamp> stamps(groups.size());
+    for (auto slot : placement.LocalDomains())
+    {
+        auto &mesh = meshes[slot];
+        mesh = CFVTest::CartesianHexes(DNDS::MPIInfo(placement.Context(slot)->Communicator()), 2, true);
+        auto &options = settings[slot];
+        options.boundaries.clear();
+        if (slot == 1 || slot == 3)
+            mesh->BuildNodeWallDist([](auto)
+                                    { return false; });
+        if (slot == 1)
+        {
+            options.mesh.includeSlipWallDistance = true;
+            options.boundaries["8"].kind = "slipWall";
+            options.mesh.wallSearch.backend = "legacyReplicated";
+            options.mesh.wallDistExecution = 1;
+        }
+        else if (slot != 2)
+            options.boundaries["8"].kind = "noSlipWall";
+        stamps[slot] = mesh->versions.Stamp();
+        inputs[slot].emplace(C::DomainWallInput{*mesh, options, {}});
+    }
+    // A member with a live borrow rejects the entire set, including meshes
+    // that have already staged their wall selections. A retry must be safe.
+    {
+        std::optional<DNDS::Geom::MeshReadAccess> read;
+        if (mpi.rank == 0)
+            read.emplace(meshes[1]->AcquireRead());
+        CHECK_THROWS(C::EnsureDomainWallDistances(control, inputs, placement.ControlContext()));
+        for (auto slot : placement.LocalDomains())
+            CHECK(stamps[slot].Valid());
+    }
+
+    wallRounds = {placement.Control()};
+    C::EnsureDomainWallDistances(control, inputs, placement.ControlContext());
+    wallRounds.control = MPI_COMM_NULL;
+    CHECK(wallRounds.blocking == 0);
+    CHECK(wallRounds.counts == (mpi.rank == 0 ? 3 : mpi.rank == 1 ? 2
+                                                                  : 0));
+    CHECK(wallRounds.patches == (mpi.rank < 2 ? 4 : 0));
+    CHECK(wallRounds.joins == (mpi.rank < 2 ? 2 : 0));
+    CHECK_FALSE(wallRounds.pending);
+
+    const auto verify = [&]
+    {
+        for (auto slot : placement.LocalDomains())
+        {
+            const auto &mesh = *meshes[slot];
+            REQUIRE(mesh.HasNodeWallDist());
+            CHECK(stamps[slot].Valid() == (slot == 3));
+            for (I i = 0; i < mesh.NumNodeProc(); ++i)
+                if (slot < 2)
+                {
+                    const DNDS::Geom::tPoint expected{0, mesh.Coord(i)[1], 0};
+                    CHECK(mesh.NodeWallDist(i).isApprox(expected, 1e-12));
+                }
+                else
+                    CHECK(mesh.NodeWallDist(i).norm() == std::pow(DNDS::veryLargeReal, .25));
+        }
+    };
+    verify();
+    // Force both nonempty slots through the shared point-query backend.
+    for (auto slot : placement.LocalDomains())
+        if (slot < 2)
+        {
+            settings[slot].mesh.wallSearch.backend = "pointQuery";
+            settings[slot].mesh.includeSlipWallDistance = true;
+        }
+    C::EnsureDomainWallDistances(control, inputs, placement.ControlContext());
+    verify();
 }
 
 TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dependency rounds")
@@ -178,6 +320,158 @@ TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dep
         const auto b = expected.CellSmoothScaleFactors().Read();
         for (I cell = 0; cell < a.View().RowCount(); ++cell)
             CHECK(a.View()(cell, 0) == b.View()(cell, 0));
+    }
+}
+
+TEST_CASE("Mixed FV admission shares Cartesian metric and operator rounds on overlapping rank groups")
+{
+    using Preparation = C::FiniteVolumePreparation;
+    namespace T = CartesianFVTest;
+    // Disjoint direct P1 and FG members share a third, reversed VR
+    // group. Extra control ranks have no input at all.
+    std::vector<C::DomainRankGroup> groups{{"fg", {0}}, {"p1", {0}}, {"vr", {0}}};
+    if (mpi.size > 1)
+    {
+        groups[1].ranks = {1};
+        groups[2].ranks = {1, 0};
+    }
+    C::DomainPlacement placement(mpi.comm, groups);
+    C::RankExecution rank(R::Device::Host(), 0, true);
+    const auto equation = C::EquationSystem::Resolve(C::DomainSettings{}.equation);
+    std::vector<std::optional<Preparation::Input>> inputs(groups.size());
+    std::vector<std::optional<C::FiniteVolume>> reference(groups.size());
+    for (auto i : placement.LocalDomains())
+    {
+        const DNDS::MPIInfo group(placement.Context(i)->Communicator());
+        C::DomainSettings settings;
+        settings.mesh.dimension = 2;
+        settings.numerics.reconstruction = i == 1 ? "gradient" : "variational";
+        settings.numerics.gradient = i == 1 ? "greenGauss" : "leastSquares";
+        settings.numerics.cfv.intOrder = 3;
+        settings.numerics.cfv.maxOrder = 2;
+        settings.implicit.nIterCellSmoothScale = 1;
+        settings.implicit.collectiveChecks = i != 1;
+        auto geometry = [&]() -> C::PreparedDomainGeometry
+        {
+            if (i == 0)
+                return C::PreparedDomainGeometry(CauchyTest::PeriodicQuads(group, 3));
+            for (int zone = 7; zone < 11; ++zone)
+                settings.boundaries[std::to_string(zone)].kind = "extrapolate";
+            const auto space = T::Space<2>(T::D::SfcOrdering::Morton, true, false, 0, group.comm);
+            // Drop the first fine cell by global ID to exercise both
+            // compact row numbering and the filtered numerical halo.
+            std::vector<uint8_t> active(size_t(space.Cells().NumOwned()), 1);
+            for (I cell = 0; cell < I(active.size()); ++cell)
+                if (space.Cells().LocalToGlobal(cell) == 0)
+                    active[size_t(cell)] = 0;
+            C::PreparedDomainGeometry source(space, T::C::CartesianSolidMask<2>::PrepareImmersed(space, active, 0, 7));
+            return i == 1 ? source.PrepareNumericalSpace() : source;
+        }();
+        reference[i].emplace(geometry, settings, equation);
+        inputs[i].emplace(Preparation::Input{std::move(geometry), settings, equation, {}, {}});
+    }
+    if (mpi.size > 1)
+    {
+        auto invalid = inputs;
+        if (mpi.rank == 0)
+            invalid[2]->settings.numerics.leastSquares.distancePower = -1;
+        CHECK_THROWS(Preparation::Build(*placement.ControlContext(), rank, std::move(invalid)));
+    }
+    scaleGroupVotes = 0;
+    scaleControl = placement.Control();
+    auto plans = Preparation::Build(*placement.ControlContext(), rank, std::move(inputs));
+    scaleControl = MPI_COMM_NULL;
+    CHECK(scaleGroupVotes == 0);
+    REQUIRE(plans.size() == reference.size());
+    for (size_t i = 0; i < plans.size(); ++i)
+    {
+        REQUIRE(bool(plans[i]) == bool(reference[i]));
+        if (!plans[i])
+            continue;
+        const auto &actual = plans[i]->Metrics();
+        const auto &expected = reference[i]->Metrics();
+        CHECK(actual.IsCartesian() == (i != 0));
+        CHECK(actual.Communication()->ChecksCollectivePreflight() == (i != 1));
+        CHECK(actual.HaloRoute().SendRows() == expected.HaloRoute().SendRows());
+        CHECK(actual.HaloRoute().ReceiveRows() == expected.HaloRoute().ReceiveRows());
+        REQUIRE(actual.NumCellProc() == expected.NumCellProc());
+        if (i != 0)
+        {
+            CHECK_FALSE(actual.CartesianNumbering().IsIdentity());
+            for (I row = 0; row < actual.NumCellProc(); ++row)
+                CHECK(actual.CartesianNumbering().CellToLeaf(row) == expected.CartesianNumbering().CellToLeaf(row));
+        }
+        const auto vr = plans[i]->PolynomialReconstruction();
+        REQUIRE(bool(vr) == (i != 1));
+        if (vr)
+        {
+            const auto a = vr->GetInverseDiagnostics();
+            const auto b = reference[i]->PolynomialReconstruction()->GetInverseDiagnostics();
+            CHECK(a.cells == 9);
+            CHECK(a.rankCounts == b.rankCounts);
+            CHECK(a.maxCondition == b.maxCondition);
+            CHECK(a.maxConditionCell == b.maxConditionCell);
+        }
+    }
+}
+
+TEST_CASE("Polynomial hierarchy admission joins both DITR slots without blocking subgroup votes")
+{
+    using Preparation = C::NonlinearPreparation;
+    std::vector<C::DomainRankGroup> groups{{"nested", {0}}, {"short", {0}}, {"none", {0}}};
+    if (mpi.size > 1)
+        groups[0].ranks = {1, 0};
+    if (mpi.size > 2)
+        groups[2].ranks = {2}; // An implicit member without a polynomial level.
+    C::DomainPlacement placement(mpi.comm, groups);
+    auto rank = std::make_shared<C::RankExecution>(R::Device::Host(), 0, true);
+    std::vector<std::optional<C::FiniteVolume>> plans(groups.size());
+    std::vector<std::optional<C::EquationDofs>> states(2 * groups.size());
+    std::vector<std::optional<Preparation::Input>> inputs(states.size());
+    const auto equation = C::EquationSystem::Resolve(C::DomainSettings{}.equation);
+    for (auto i : placement.LocalDomains())
+    {
+        C::DomainSettings settings;
+        settings.coordinatedLinear = true;
+        settings.implicit.collectiveChecks = i != 1;
+        settings.implicit.multigrid.levels = 2 - int(i);
+        settings.implicit.multigrid.scratchPool = true;
+        settings.numerics.reconstruction = "variational";
+        settings.numerics.cfv.maxOrder = 3;
+        settings.numerics.cfv.intOrder = 5;
+        settings.numerics.reconstructionTolerance = 1e-12;
+        const DNDS::MPIInfo group(placement.Context(i)->Communicator());
+        auto &fv = plans[i].emplace(CauchyTest::PeriodicQuads(group, 4), settings, equation);
+        C::DomainExecutionContext context(settings.execution, {}, rank);
+        std::shared_ptr<C::FiniteVolume::Workspace> workspace;
+        for (auto k : {2 * i, 2 * i + 1})
+        {
+            auto &state = states[k].emplace(C::EquationDofs::Coupled(equation.Schema(), fv.Metrics().BuildField(5)));
+            fv.Initialize(state, {}, {1, .1, .2, 0, 1});
+            if (!workspace)
+                workspace = fv.BuildWorkspace(state);
+            inputs[k].emplace(Preparation::Input{fv, state, fv.BuildReconstructionState(state), workspace, context, fv.Settings(), DNDS::Algebra::ComponentSelection(state.ComponentNumber(), state.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(false))), {}});
+        }
+    }
+    auto fine = Preparation::Build(placement.ControlContext(), *rank, inputs);
+    // A missing midpoint on one member must reject the entire candidate.
+    // No other group enters an independent constructor while it rejects.
+    auto saved = mpi.rank == 0 ? std::move(fine[1]) : nullptr;
+    CHECK_THROWS(Preparation::BuildHierarchies(placement.ControlContext(), *rank, inputs, fine));
+    if (saved)
+        fine[1] = std::move(saved);
+    scaleGroupVotes = 0;
+    scaleControl = placement.Control();
+    auto hierarchy = Preparation::BuildHierarchies(placement.ControlContext(), *rank, inputs, fine);
+    scaleControl = MPI_COMM_NULL;
+    CHECK(scaleGroupVotes == 0);
+    REQUIRE(hierarchy.size() == states.size());
+    for (size_t k = 0; k < hierarchy.size(); ++k)
+    {
+        const auto depth = inputs[k] ? inputs[k]->settings.implicit.multigrid.levels : 0;
+        REQUIRE(bool(hierarchy[k]) == (depth != 0));
+        if (hierarchy[k])
+            CHECK(hierarchy[k]->CoarseLevelCount() == depth);
     }
 }
 
@@ -328,7 +622,7 @@ TEST_CASE("Complementary domain work precedes one packed nonlinear observation")
         std::vector<C::NonlinearSession> sessions;
         std::vector<C::LocalNormSlots> held(count);
         C::NonlinearSolveGroup group;
-        group.spatial = &batch;
+        group.spatial.Emplace(batch);
         MPI_Request token = MPI_REQUEST_NULL;
         int payload = -1;
         if (mpi.rank == 0)
@@ -1457,7 +1751,7 @@ TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical n
             countingNorms = true;
             C::AcceptedObservation observation;
             observation.visualization = true;
-            const auto after = C::HistoryBatch::Accepted(run, {}, zones, true, true, &observation);
+            const auto after = C::HistoryBatch::Accepted(run, {}, zones, true, true, std::ref(observation));
             countingNorms = false;
             const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
             if (!counts)

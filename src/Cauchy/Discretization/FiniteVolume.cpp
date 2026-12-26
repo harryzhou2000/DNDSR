@@ -1,4 +1,6 @@
 #include "CFV/Detail/ReconstructionPreparation.hpp"
+#include "CFV/Detail/CartesianMetricPreparation.hpp"
+#include "CFV/Detail/CartesianOperatorPreparation.hpp"
 #include "Cauchy/Config/BuildFeatures.hpp"
 #include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
@@ -116,7 +118,7 @@ namespace DNDS::Cauchy
                                                                                                      old.Immersed(), {}, old.ImportedWall(), old.PassiveSizing()); })
                                            : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
                     inputs[i].emplace(Input{std::move(destination), source.Settings(), source.Equation(), std::move(request->progress),
-                                            source._data->communicationWorker, {}, {}, &*request});
+                                            source._data->communicationWorker, {}, {}, std::cref(*request)});
                     members.push_back(i);
                 } }, "invalid FV redistribution source on another rank");
 
@@ -237,7 +239,7 @@ namespace DNDS::Cauchy
             const MPIInfo group(geometry.Communicator());
             const auto &settings = input.settings;
             const auto &n = settings.numerics;
-            const auto *move = input.redistribution;
+            const auto move = input.redistribution;
             const auto description = Json::array({MPI::ControlRanks(group.comm, group.size, control.comm),
                                                   geometry.IsCartesian(), geometry.Dimension(), bool(geometry.Activity()),
                                                   bool(input.preparedMetrics), bool(input.preparedReconstruction),
@@ -251,24 +253,66 @@ namespace DNDS::Cauchy
             return {group.size, group.rank == 0, description.dump()};
         }
 
-        void PrepareMetrics(std::optional<CFV::Detail::CellSmoothScalePreparation> *pending)
+        using TreeMetrics = CFV::Detail::CartesianMetricPreparation;
+        using TreeOperators = CFV::Detail::CartesianOperatorPreparation;
+
+        /// Local setup only. Preserve an existing moving support, which may
+        /// contain cells beyond the active rows of the current stage.
+        DNDS_LOCAL_OPERATOR void PrepareCartesian(std::optional<TreeMetrics::Input> &slot)
         {
             auto &geometry = input.geometry;
-            if (const auto *request = input.redistribution)
+            if (input.settings.immersedWall.Reconstructed())
+                immersed = ImmersedWall::PrepareConstraints(geometry, input.settings);
+            if (input.preparedMetrics)
+                return;
+            const auto request = input.redistribution;
+            auto options = request ? TreeMetrics::RecutOptions(request->source.Metrics(), request->transfer)
+                                   : FiniteVolume::Data::PrepareMetricOptions(geometry, input.settings, input.equation, input.progress, immersed.constraints);
+            geometry.VisitSource([&](const auto &source)
+                                 {
+                using Source = std::decay_t<decltype(source)>;
+                if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                {
+                    constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                    if (!request) options.cartesianNumbering = source.numbering;
+                    slot.emplace(TreeMetrics::Input{TreeMetrics::Geometry<dim>{source.space, source.solid}, std::move(options), input.seconds});
+                } });
+        }
+
+        DNDS_LOCAL_OPERATOR TreeOperators::Input CartesianOperators()
+        {
+            const auto &settings = input.settings;
+            const auto &metrics = input.preparedMetrics.value();
+            input.geometry = input.geometry.WithCartesianNumbering(metrics.CartesianNumbering());
+            TreeOperators::Input result{metrics, FiniteVolume::Data::GradientMethodFor(settings), 1e-13,
+                                        settings.numerics.leastSquares, FiniteVolume::Data::GradientExtrapolatedZones(settings),
+                                        input.progress, input.seconds};
+            if (input.preparedReconstruction || settings.numerics.reconstruction != "variational")
+                return result;
+            if (const auto request = input.redistribution)
             {
-                if (pending && !geometry.IsCartesian() && request->policy == CFV::DerivedDataPolicy::Rebuild)
+                const auto &old = request->source._data->reconstruction;
+                DNDS_check_throw_info(old, "missing Cartesian VR rebuild source");
+                old->Validate();
+                result.vr.emplace(TreeOperators::VR{old->Settings(), old->Capabilities(), settings.execution.device == "cpu", &request->transfer});
+            }
+            else
+                result.vr.emplace(TreeOperators::VR{settings.numerics.cfv, FiniteVolume::Data::SweepCapabilities(settings),
+                                                    FiniteVolume::Data::PackSweepMatrices(settings)});
+            return result;
+        }
+
+        void PrepareUnstructured(std::optional<CFV::Detail::CellSmoothScalePreparation> *pending)
+        {
+            auto &geometry = input.geometry;
+            if (const auto request = input.redistribution)
+            {
+                if (pending && request->policy == CFV::DerivedDataPolicy::Rebuild)
                     pending->emplace(request->source.Metrics(), request->transfer, input.seconds);
                 else
                     input.preparedMetrics.emplace(request->source.Metrics().Redistribute(request->transfer, request->policy));
             }
-            if (geometry.IsCartesian())
-                geometry = input.preparedMetrics ? geometry.WithCartesianNumbering(input.preparedMetrics->CartesianNumbering())
-                                                 : geometry.PrepareNumericalSpace();
-            if (input.settings.immersedWall.Reconstructed())
-                R::CommunicationDetail::LocalStage(geometry.Communicator(), input.settings.implicit.collectiveChecks, [&]
-                                                   { immersed = ImmersedWall::PrepareConstraints(geometry, input.settings); }, "invalid stationary immersed projection setup");
-            input.settings = ResolveSweepOrdering(std::move(input.settings));
-            if (pending && !geometry.IsCartesian() && !input.preparedMetrics && !*pending)
+            if (pending && !input.preparedMetrics && !*pending)
             {
                 auto options = FiniteVolume::Data::PrepareMetricOptions(geometry, input.settings, input.equation, input.progress, immersed.constraints);
                 pending->emplace(geometry.UnstructuredOwner(), std::move(options), input.seconds);
@@ -284,7 +328,7 @@ namespace DNDS::Cauchy
             const auto &settings = input.settings;
             if (input.preparedReconstruction || settings.numerics.reconstruction != "variational")
                 return;
-            if (const auto *request = input.redistribution)
+            if (const auto request = input.redistribution)
             {
                 const auto &old = request->source._data->reconstruction;
                 DNDS_check_throw_info(old && request->policy == CFV::DerivedDataPolicy::Rebuild,
@@ -300,16 +344,18 @@ namespace DNDS::Cauchy
                     input.progress, FiniteVolume::Data::PackSweepMatrices(settings), nullptr, input.seconds});
         }
 
-        void PrepareOperators()
+        void PrepareOperators(std::optional<CFV::GradientPlan> gradient = {})
         {
-            if (const auto *request = input.redistribution; request && !input.preparedReconstruction)
+            // Cartesian setup supplied both gradient and optional VR. Only
+            // unstructured migration can still import a reconstruction cache.
+            if (const auto request = input.redistribution; request && !input.geometry.IsCartesian() && !input.preparedReconstruction)
                 if (const auto &reconstruction = request->source._data->reconstruction)
                     input.preparedReconstruction.emplace(reconstruction->Redistribute(*input.preparedMetrics, request->transfer,
                                                                                       request->policy, input.progress,
                                                                                       input.settings.execution.device == "cpu"));
             data = std::make_shared<FiniteVolume::Data>(std::move(input.geometry), std::move(input.settings),
                                                         input.equation, std::move(operators), input.progress, std::move(input.preparedMetrics), std::move(input.preparedReconstruction),
-                                                        immersed.constraints);
+                                                        immersed.constraints, std::move(gradient));
         }
 
         void Finish()
@@ -317,7 +363,7 @@ namespace DNDS::Cauchy
             const auto &settings = data->settings;
             const auto &equation = data->equation;
             const auto &progress = input.progress;
-            const auto *request = input.redistribution;
+            const auto request = input.redistribution;
             const auto *source = request && request->policy == CFV::DerivedDataPolicy::Migrate ? &request->source : nullptr;
             auto *transfer = request ? &request->transfer : nullptr;
             const bool limitedVR = settings.numerics.limiter == "LVR" && settings.numerics.limitedVR.Active();
@@ -384,14 +430,16 @@ namespace DNDS::Cauchy
         // The provider description exchange itself requires a common extent.
         const int count = inputs.size() <= size_t(INT_MAX / 4) ? int(inputs.size()) : -1;
         const int grouped = execution.has_value();
-        std::array<int, 4> extent{count, -count, grouped, -grouped};
+        const bool hasTree = std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
+                                         { return input && input->geometry.IsCartesian(); });
+        std::array<int, 5> extent{count, -count, grouped, -grouped, int(!hasTree)};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
         DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1] && extent[2] == -extent[3],
                               "inconsistent finite-volume preparation slots or execution mode");
         std::vector<MPI::GroupDescription> descriptions;
         std::vector<std::optional<Candidate>> slots;
         std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
-        std::vector<size_t> members;
+        std::vector<size_t> members, cartesian, unstructured;
         std::vector<std::optional<BoundaryUsage>> usage;
         std::vector<std::optional<FiniteVolume>> plans;
         MPI::LocalStage(control, [&]
@@ -407,18 +455,58 @@ namespace DNDS::Cauchy
                 {
                     auto &candidate = slots[i].emplace(*input);
                     candidate.Validate();
+                    input->settings = ResolveSweepOrdering(std::move(input->settings));
                     descriptions[i] = candidate.Schedule(control);
                     members.push_back(i);
+                    (input->geometry.IsCartesian() ? cartesian : unstructured).push_back(i);
                 } }, "invalid finite-volume setup on another rank");
         MPI::AgreeGroupDescriptions(control, descriptions);
         descriptions.clear();
 
-        // Geometry and quadrature providers may communicate on their own
-        // membership. The stencil phase between them is strictly local.
-        Geom::Setup::PrepareGroups(control, members, [&](size_t i)
+        // All Cartesian slots share metric, numerical halo and template
+        // admission. A rank without any Cartesian member still attends.
+        if (!extent[4])
+        {
+            std::vector<std::optional<Candidate::TreeMetrics::Input>> trees;
+            std::vector<std::optional<Candidate::TreeOperators::Input>> requests;
+            std::shared_ptr<R::CommunicationContext> context;
+            MPI::LocalStage(control, [&]
+                            {
+                if (execution) context = std::make_shared<R::CommunicationContext>(execution->control);
+                trees.resize(inputs.size());
+                requests.resize(inputs.size());
+                for (auto i : cartesian)
+                {
+                    const auto started = MPI_Wtime();
+                    slots[i]->PrepareCartesian(trees[i]);
+                    if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+                } }, "Cartesian FV setup failed on another rank");
+            auto metrics = Candidate::TreeMetrics::Build(control, std::move(trees), std::move(context));
+            MPI::LocalStage(control, [&]
+                            {
+                for (auto i : cartesian)
+                {
+                    if (metrics[i]) inputs[i]->preparedMetrics = std::move(metrics[i]);
+                    requests[i].emplace(slots[i]->CartesianOperators());
+                } }, "Cartesian FV operator inputs failed on another rank");
+            auto prepared = Candidate::TreeOperators::Build(control, requests);
+            MPI::LocalStage(control, [&]
+                            {
+                for (auto i : cartesian)
+                {
+                    const auto started = MPI_Wtime();
+                    auto &operators = prepared[i].value();
+                    if (operators.reconstruction)
+                        inputs[i]->preparedReconstruction = std::move(operators.reconstruction);
+                    slots[i]->PrepareOperators(std::move(operators.gradient));
+                    if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+                } }, "Cartesian FV assembly failed on another rank");
+        }
+
+        Geom::Setup::PrepareGroups(control, unstructured, [&](size_t i)
                                    {
             const auto started = MPI_Wtime();
-            slots[i]->PrepareMetrics(execution ? &scales[i] : nullptr);
+            slots[i]->PrepareUnstructured(execution ? &scales[i] : nullptr);
             if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume metrics failed on another group");
 
         // Fresh unstructured plans stay private until their common last
@@ -430,14 +518,14 @@ namespace DNDS::Cauchy
             MPI::LocalStage(control, [&]
                             {
                 sweeps.resize(inputs.size());
-                for (auto i : members)
+                for (auto i : unstructured)
                     if (scales[i])
                     {
                         inputs[i]->preparedMetrics.emplace(std::move(*scales[i]).Release());
                         slots[i]->PrepareSweep(sweeps[i]);
                     } }, "invalid reconstruction source on another rank");
             auto reconstruction = CFV::Detail::ReconstructionPreparation::Build(control, sweeps);
-            Geom::Setup::PrepareGroups(control, members, [&](size_t i)
+            Geom::Setup::PrepareGroups(control, unstructured, [&](size_t i)
                                        {
                 if (!scales[i]) return;
                 const auto started = MPI_Wtime();

@@ -3,7 +3,6 @@
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Implicit/NonlinearPreparation.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Core/ImmersedStageRate.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
@@ -117,7 +116,7 @@ namespace DNDS::Cauchy
     }
     void DomainInitialization::BindImplicit(
         const std::shared_ptr<R::CommunicationContext> &control, RankExecution &rank, const std::vector<Input> &local,
-        size_t count, const std::vector<std::optional<DomainSettings>> *migration)
+        size_t count, OptionalRef<const std::vector<std::optional<DomainSettings>>> migration)
     {
         const MPIInfo mpi(control->Communicator());
         const auto start = MPI_Wtime();
@@ -168,32 +167,34 @@ namespace DNDS::Cauchy
                 if(middle[index]) append(2*index+1,middle[index]->state,rec[index]);
             } }, "implicit operator inputs failed on another rank");
         auto built = NonlinearPreparation::Build(control, rank, requests);
-        Geom::Setup::PrepareGroups(control, local, [&](const Input &input)
-                                   {
-            auto &d=input.domain;
-            auto &execution=d._execution;
-            if(!d._state.timeStepper) return;
-            const auto &s=settings(input);
-            const auto &fv=d.Discretization();
-            const auto index=input.slot;
-            if(!input.restore)
+        auto hierarchies = NonlinearPreparation::BuildHierarchies(control, rank, requests, built);
+        std::vector<std::optional<DomainCoupledStageOperator>> midpoints;
+        MPI::LocalStage(mpi, [&]
+                        {
+            midpoints.resize(count);
+            for (const auto &input : local)
+                if (const auto i = input.slot; middle[i])
+                {
+                    std::shared_ptr<PolynomialMultigrid> hierarchy(std::move(hierarchies[2 * i + 1]));
+                    midpoints[i].emplace(DomainCoupledStageOperator{
+                        middle[i]->state.PhysicalField(0).Owned().SharedStorage(),
+                        hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
+                        std::move(rec[i]), std::move(built[2 * i + 1]), std::move(hierarchy)});
+                } }, "DITR midpoint binding failed on another rank");
+        // Only moves remain. A restored midpoint belongs to its detached
+        // stepper, and never replaces the active endpoint or midpoint.
+        for (const auto &input : local)
+        {
+            const auto i = input.slot;
+            auto &domain = input.domain;
+            if (built[2 * i])
             {
-                execution.implicit=std::move(built[2*index]);
-                if(s.implicit.multigrid.levels)
-                    execution.multigrid=std::make_unique<PolynomialMultigrid>(fv,d._state.trial,*execution.implicit,execution.Context(),s);
+                domain._execution.implicit = std::move(built[2 * i]);
+                domain._execution.multigrid = std::move(hierarchies[2 * i]);
             }
-            if(middle[index])
-            {
-                auto &state=middle[index]->state;
-                std::shared_ptr<NonlinearSolver> solver(std::move(built[2*index+1]));
-                std::shared_ptr<PolynomialMultigrid> hierarchy;
-                if(s.implicit.multigrid.levels)
-                    hierarchy=std::make_shared<PolynomialMultigrid>(fv,state,*solver,execution.Context(),s);
-                auto &target=input.restore ? input.restore->destination : d._coupledMiddle;
-                target.emplace(DomainCoupledStageOperator{state.PhysicalField(0).Owned().SharedStorage(),
-                    hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
-                    std::move(rec[index]),std::move(solver),std::move(hierarchy)});
-            } }, "solver hierarchy failed on another rank");
+            if (midpoints[i])
+                (input.restore ? input.restore->destination : domain._coupledMiddle) = std::move(midpoints[i]);
+        }
         const auto share = local.empty() ? 0 : (MPI_Wtime() - start) / local.size();
         for (const auto &input : local)
             if (input.seconds)
@@ -436,8 +437,10 @@ namespace DNDS::Cauchy
         const auto stageRate = [this, lease](int stage)
         {
             auto &solver = stage == 0 ? *_coupledMiddle->solver : *_execution.implicit;
-            const auto *wall = _immersed ? &_immersed->stages.at(stage) : nullptr;
-            return CoupledStageRate{stage, _state, _execution, solver, *lease, wall && wall->extension ? wall : nullptr};
+            OptionalRef<const ImmersedStage> extension;
+            if (_immersed && _immersed->stages.at(stage).extension)
+                extension.Emplace(_immersed->stages.at(stage));
+            return CoupledStageRate{stage, _state, _execution, solver, *lease, extension};
         };
         return NonlinearSession::Prepare(
             *_execution.nonlinearSetup, 0,

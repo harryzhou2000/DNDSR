@@ -684,6 +684,18 @@ TEST_CASE("Independent operator preparation shares votes across Krylov and physi
     CHECK(setupVotes == baseline);
     setupVotes = -1;
     CHECK(baseline > 0);
+    // Reject a disagreement about who observes the linear products before
+    // any rank can enter the standalone binding provider.
+    if (control.size > 1)
+    {
+        if (!control.rank)
+            requests[2]->coordinated = true;
+        CHECK_THROWS(Batch::Build(control, requests));
+    }
+    if (active)
+        for (int k : {0, 2})
+            requests[k]->coordinated = true;
+    auto managed = Batch::Build(control, requests);
     REQUIRE(both.size() == requests.size());
     CHECK_FALSE(both[1]);
     CHECK(bool(both[0]) == active);
@@ -694,6 +706,9 @@ TEST_CASE("Independent operator preparation shares votes across Krylov and physi
     for (int k : {0, 2})
     {
         REQUIRE(both[k]);
+        REQUIRE(managed[k]);
+        CHECK_THROWS_WITH_AS(managed[k]->Solve(*rhs), doctest::Contains("linear batch"), std::exception);
+        CHECK(managed[k]->Work().solves == 0);
         const auto &request = *requests[k];
         C::DofLinearSolver direct(request.problem, *rhs, [&](Field &field)
                                   { return plan->BindHalo(field); }, request.settings, request.execution);

@@ -39,40 +39,29 @@ namespace DNDS::Geom
         }
     }
 
-    NativeMeshDerivedResult NativeMeshExtraction::ExtractBoundary(const UnstructuredMeshState &source, const MPIInfo &mpi,
-                                                                  NativeMeshBuildOptions options)
+    NativeMeshExtraction::BoundaryCones NativeMeshExtraction::PhysicalBoundary(
+        const UnstructuredMeshState &source, const UnstructuredMeshView &sourceView)
     {
-        if (!options.communication)
-            options.communication = source.PreparationCommunication();
-        auto context = options.communication ? options.communication : std::make_shared<Runtime::CommunicationContext>(mpi.comm);
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, context->ChecksCollectivePreflight());
-        std::optional<MeshReadAccess> sourceRead;
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        { sourceRead.emplace(source.Snapshot(Runtime::Device::Host()).AcquireRead()); });
-        const auto sourceView = sourceRead->HostView();
-        if (!options.audit)
-            options.audit = source.AuditOptions();
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
+        {
             DNDS_check_throw_info(sourceView.Dimension() >= 2 && sourceView.Dimension() <= 3,
                                   "native boundary extraction requires two- or three-dimensional input");
             for (index row = 0; row < source.NumOwned(EntityKind::Bnd); ++row)
                 DNDS_check_throw_info(FaceIDIsExternalBC(sourceView.GetBndInfo(row).zone) ||
                                           (sourceView.IsPeriodic() && FaceIDIsPeriodic(sourceView.GetBndInfo(row).zone)),
-                                      "native boundary extraction requires external or declared periodic boundary zones"); });
+                                      "native boundary extraction requires external or declared periodic boundary zones");
+        }
         const auto oldNodes = source.Entities(EntityKind::Node);
         const auto oldBoundaries = source.Entities(EntityKind::Bnd);
-        std::vector<std::vector<index>> cones;
-        std::vector<std::vector<NodePeriodicBits>> images;
-        std::vector<size_t> selectedBoundaries;
+        BoundaryCones result;
+        auto &[cones, images, selectedBoundaries] = result;
         selectedBoundaries.reserve(size_t(oldBoundaries.NumOwned()));
         cones.reserve(size_t(oldBoundaries.NumOwned()));
         images.reserve(size_t(oldBoundaries.NumOwned()));
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
+        {
             for (size_t row = 0; row < size_t(oldBoundaries.NumOwned()); ++row)
             {
-                if (FaceIDIsPeriodic(sourceView.GetBndInfo(index(row)).zone)) continue;
+                if (FaceIDIsPeriodic(sourceView.GetBndInfo(index(row)).zone))
+                    continue;
                 selectedBoundaries.push_back(row);
                 cones.emplace_back();
                 for (const auto node : sourceView.BoundaryNodes(index(row)))
@@ -85,28 +74,30 @@ namespace DNDS::Geom
                                           "boundary periodic metadata has the wrong row width");
                     images.back().assign(values.begin(), values.end());
                 }
-            } });
+            }
+        }
         if (source.Requirements().faces)
         {
             // Published boundary-to-face indices already address the retained
             // owned/ghost face pair. Read its oriented cone directly; fetching
             // the same face from its owner adds a route and payload transfers
             // without supplying any information absent from this snapshot.
-            FieldTransferDetail::LocalStage(mpi, context, [&]
-                                            {
+            {
                 for (index iRow = 0; iRow < index(cones.size()); ++iRow)
                 {
                     const auto boundary = selectedBoundaries[iRow];
                     const auto mappedFaces = sourceView.BoundaryFaces(index(boundary));
                     DNDS_check_throw_info(mappedFaces.size() <= 1, "boundary extraction requires at most one mapped physical face");
-                    if (mappedFaces.size() == 0 || mappedFaces[0] == UnInitIndex) continue;
+                    if (mappedFaces.size() == 0 || mappedFaces[0] == UnInitIndex)
+                        continue;
                     const auto iFace = mappedFaces[0];
                     DNDS_check_throw_info(iFace >= 0 && iFace < sourceView.NumFaceProc(),
                                           "boundary extraction mapped face is absent from the source closure");
                     const auto faceNodes = sourceView.FaceNodes(iFace);
                     std::vector<index> values;
                     values.reserve(faceNodes.size());
-                    for (const auto iNode : faceNodes) values.push_back(oldNodes.LocalToGlobal(iNode));
+                    for (const auto iNode : faceNodes)
+                        values.push_back(oldNodes.LocalToGlobal(iNode));
                     std::vector<index> expected = cones[iRow], actual = values;
                     std::sort(expected.begin(), expected.end());
                     std::sort(actual.begin(), actual.end());
@@ -128,8 +119,30 @@ namespace DNDS::Geom
                             images[iRow][slot] = NodePeriodicBits{uint8_t(uint8_t(frames[slot]) ^ uint8_t(*delta))};
                     }
                     cones[iRow] = std::move(values);
-                } });
+                }
+            }
         }
+        return result;
+    }
+
+    NativeMeshDerivedResult NativeMeshExtraction::ExtractBoundary(const UnstructuredMeshState &source, const MPIInfo &mpi,
+                                                                  NativeMeshBuildOptions options)
+    {
+        if (!options.communication)
+            options.communication = source.PreparationCommunication();
+        auto context = options.communication ? options.communication : std::make_shared<Runtime::CommunicationContext>(mpi.comm);
+        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, context->ChecksCollectivePreflight());
+        std::optional<MeshReadAccess> sourceRead;
+        FieldTransferDetail::LocalStage(mpi, context, [&]
+                                        { sourceRead.emplace(source.Snapshot(Runtime::Device::Host()).AcquireRead()); });
+        const auto sourceView = sourceRead->HostView();
+        if (!options.audit)
+            options.audit = source.AuditOptions();
+        const auto oldNodes = source.Entities(EntityKind::Node);
+        BoundaryCones surface;
+        FieldTransferDetail::LocalStage(mpi, context, [&]
+                                        { surface = PhysicalBoundary(source, sourceView); });
+        auto &[cones, images, selectedBoundaries] = surface;
         std::vector<index> requested;
         std::vector<Runtime::RowRequest> requests;
         FieldTransferDetail::LocalStage(mpi, context, [&]

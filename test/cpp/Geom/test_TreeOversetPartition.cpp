@@ -61,7 +61,7 @@ namespace
     struct ProbeBatch
     {
         const DNDS::MPIInfo &control;
-        std::vector<PhaseProbe *> members;
+        std::vector<std::reference_wrapper<PhaseProbe>> members;
         std::vector<int> &trace;
     };
 
@@ -72,10 +72,10 @@ namespace
         static ProbeExchange Submit(ProbeBatch &batch)
         {
             ProbeExchange operation{{batch.control, batch.members.size()}, batch.trace};
-            for (auto *mesh : batch.members)
+            for (PhaseProbe &mesh : batch.members)
             {
-                batch.trace.push_back(20 + mesh->slot);
-                operation.round.Post(batch.control.comm, mesh->counts);
+                batch.trace.push_back(20 + mesh.slot);
+                operation.round.Post(batch.control.comm, mesh.counts);
             }
             return operation;
         }
@@ -94,7 +94,7 @@ TEST_CASE("Typed mesh phases submit every group before waiting and reject before
     std::vector<int> trace;
     trace.reserve(14);
     PhaseProbe a{0, trace, {}}, b{1, trace, {}};
-    ProbeBatch batch{world, {&a, &b}, trace};
+    ProbeBatch batch{world, {a, b}, trace};
     using Count = G::Setup::MeshPhase<&PhaseProbe::Prepare, ProbeExchange, &PhaseProbe::Consume>;
     G::Setup::RunMeshPhases<Count, Count>(batch);
     const std::vector<int> expected{10, 11, 20, 21, 30, 40, 41, 10, 11, 20, 21, 30, 40, 41};
@@ -267,7 +267,7 @@ TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed
                 pulls[i] = {space.NumGlobal() - 1, 0, space.NumGlobal() - 1};
             for (auto g : pulls[i])
                 expected.push_back(10000 * i + g);
-            requests[i] = {&space, communicators[i], &ownedKeys[i], &pulls[i]};
+            requests[i] = {std::cref(space), communicators[i], std::cref(ownedKeys[i]), std::cref(pulls[i])};
         }
     auto lookup = Halo::BeginLookup(control, requests);
     for (auto &input : ownedKeys)
@@ -760,7 +760,7 @@ TEST_CASE("Foreground routes retain reversed disjoint groups with empty members 
                 slots.push_back({uint64_t(b), current[b].mesh, current[b].fields, targets[b]});
             }
             std::vector<R::RowTransferPlan> routes;
-            const auto moved = O::PrepareNativeMigrations(coupling, slots, {}, 1, &routes);
+            const auto moved = O::PrepareNativeMigrations(coupling, slots, {}, 1, std::ref(routes));
             REQUIRE(routes.size() == 2);
             std::vector<O::MaterialCell> from(1), to(2);
             from[0].role = to[0].role = to[1].role = O::MaterialRole::Solid;

@@ -266,7 +266,7 @@ namespace DNDS::Cauchy
         request.incoming = incoming;
         std::optional<R::Array<real>::ReadLease> shield;
         if (this->incoming)
-            if (const auto *buffer = this->incoming->InterfaceShield(owner->stencil.quadratureBoundaryValues))
+            if (const auto buffer = this->incoming->InterfaceShield(owner->stencil.quadratureBoundaryValues))
             {
                 shield.emplace(buffer->Read());
                 request.interfaceShield = shield->View<R::UniformTableRows>();

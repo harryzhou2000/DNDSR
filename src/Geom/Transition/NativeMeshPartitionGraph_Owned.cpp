@@ -342,14 +342,14 @@ namespace DNDS::Geom::detail
         MPI::LocalStage(control, [&]
                         {
             sources.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Support &mesh : batch.members)
             {
-                if(mesh->NeedsSupport(allowPrimary))
+                if(mesh.NeedsSupport(allowPrimary))
                 {
-                    sources[mesh->slot].emplace(CellClosureInput{mesh->source,mesh->mpi});
+                    sources[mesh.slot].emplace(CellClosureInput{mesh.source,mesh.mpi});
                     needs[0]=1;
                 }
-                needs[1]|=mesh->options.edgeWeightMethod;
+                needs[1]|=mesh.options.edgeWeightMethod;
             } });
         MPI::AllreduceInPlace<MPI::Reduction::Max>(needs, control.comm);
         if (needs[0])
@@ -357,8 +357,8 @@ namespace DNDS::Geom::detail
             auto closures = BuildNativeCellClosures(control, batch.Context(), sources);
             MPI::LocalStage(control, [&]
                             {
-                for(auto *m:batch.members)
-                    if(auto &closure=closures[m->slot]) m->closure.emplace(std::move(*closure)); });
+                for(Support &m : batch.members)
+                    if(auto &closure=closures[m.slot]) m.closure.emplace(std::move(*closure)); });
         }
         if (needs[1])
             Setup::RunMeshPulls<&Support::Coordinates>(batch);
@@ -369,12 +369,12 @@ namespace DNDS::Geom::detail
             maxima.resize(inputs.size());
             local.resize(2*inputs.size());
             sizes.resize(CheckedSize::Multiply(local.size(),size_t(control.size)));
-            for(auto *m:batch.members)
+            for(Support &m : batch.members)
             {
-                m->Enumerate();
-                local[2*m->slot]=m->source.spaces.at(EntityKind::Cell).NumOwned();
-                local[2*m->slot+1]=size_t_to_signed<index>(m->diameters.size());
-                for(auto value:m->diameters) maxima[m->slot]=std::max(maxima[m->slot],value);
+                m.Enumerate();
+                local[2*m.slot]=m.source.spaces.at(EntityKind::Cell).NumOwned();
+                local[2*m.slot+1]=size_t_to_signed<index>(m.diameters.size());
+                for(auto value:m.diameters) maxima[m.slot]=std::max(maxima[m.slot],value);
             } });
         MPI::Allgather(local.data(), int(local.size()), DNDS_MPI_INDEX, sizes.data(), int(local.size()), DNDS_MPI_INDEX, control.comm);
         if (needs[1])
@@ -383,10 +383,10 @@ namespace DNDS::Geom::detail
         MPI::LocalStage(control, [&]
                         {
             results.resize(inputs.size());
-            for(auto *m:batch.members)
+            for(Support &m : batch.members)
             {
-                m->Normalize(sizes,local.size(),maxima[m->slot]);
-                results[m->slot].emplace(std::move(m->result));
+                m.Normalize(sizes,local.size(),maxima[m.slot]);
+                results[m.slot].emplace(std::move(m.result));
             } });
         return results;
     }

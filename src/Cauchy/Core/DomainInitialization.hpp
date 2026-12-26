@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/DomainPlacement.hpp"
 
@@ -24,7 +26,7 @@ namespace DNDS::Cauchy
             size_t slot;
             Domain &domain;
             Diagnostics::SetupProgress progress;
-            real *seconds;
+            OptionalRef<real> seconds;
             std::optional<DetachedMiddle> restore{};
         };
         static void BindImmersed(Domain &);
@@ -38,7 +40,7 @@ namespace DNDS::Cauchy
         /// Restored slots leave every published operator untouched.
         static void BindImplicit(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,
                                  const std::vector<Input> &, size_t,
-                                 const std::vector<std::optional<DomainSettings>> *migration = nullptr);
+                                 OptionalRef<const std::vector<std::optional<DomainSettings>>> migration = {});
         static void Complete(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,
                              const std::vector<Input> &, const std::vector<index> &membership, bool gauges, bool nccl);
 
@@ -52,8 +54,8 @@ namespace DNDS::Cauchy
         static void Migrate(const std::shared_ptr<Runtime::CommunicationContext> &control, RankExecution &rank,
                             const std::vector<std::unique_ptr<Domain>> &sources,
                             std::vector<std::unique_ptr<Domain>> &candidates,
-                            const std::vector<CFV::DerivedDataTransfer *> &transfers,
-                            const InterfaceCoupling *oldInterfaces, InterfaceCoupling *newInterfaces);
+                            const std::vector<OptionalRef<CFV::DerivedDataTransfer>> &transfers,
+                            OptionalRef<const InterfaceCoupling> oldInterfaces, OptionalRef<InterfaceCoupling> newInterfaces);
         /// Joint initial and replacement construction. Resolve physical
         /// inputs on each rank before admitting any mesh provider. Keep all
         /// candidates private until initial means and bindings are accepted.
@@ -61,6 +63,6 @@ namespace DNDS::Cauchy
             const SimulationConfig &, const DomainPlacement &, const std::shared_ptr<RankExecution> &,
             std::vector<std::optional<PreparedDomainGeometry>> sources,
             const std::vector<std::optional<Diagnostics::SetupProgress>> &progress = {},
-            std::vector<DomainSetupTimings> *timings = nullptr);
+            OptionalRef<std::vector<DomainSetupTimings>> timings = {});
     };
 }

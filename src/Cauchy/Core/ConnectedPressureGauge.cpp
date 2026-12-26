@@ -231,7 +231,7 @@ namespace DNDS::Cauchy
     {
         struct Local
         {
-            Domain *domain = nullptr;
+            OptionalRef<Domain> domain;
             std::vector<index> cells, centers, points;
 #ifdef DNDS_USE_CUDA
             R::Array<index> cellKeys, centerKeys, pointKeys, referenceKeys;
@@ -262,7 +262,7 @@ namespace DNDS::Cauchy
                 if (!domain._state.pressureComponents)
                     continue;
                 auto &map = local[d];
-                map.domain = &domain;
+                map.domain.Emplace(domain);
                 auto input = domain._state.pressureComponents->Read();
                 const auto rows = input.View();
                 map.cells.assign(rows.RowCount(), -1);
@@ -318,7 +318,7 @@ namespace DNDS::Cauchy
     };
 
     ConnectedPressureGauge::ConnectedPressureGauge(const SimulationConfig &config, const DomainPlacement &placement,
-                                                   const std::vector<std::unique_ptr<Domain>> &domains, const std::vector<InterfaceDonorRow> &samples, const ConnectedPressureGauge *previous)
+                                                   const std::vector<std::unique_ptr<Domain>> &domains, const std::vector<InterfaceDonorRow> &samples, OptionalRef<const ConnectedPressureGauge> previous)
     {
         std::vector<std::optional<real>> requested;
         bool enabled = false;
@@ -415,12 +415,12 @@ namespace DNDS::Cauchy
         if (_data)
         {
             next->_data = std::make_shared<Data>(*_data);
-            next->Project(resume ? Phase::Resume : Phase::Means, 0, &candidates);
+            next->Project(resume ? Phase::Resume : Phase::Means, 0, std::ref(candidates));
         }
         return next;
     }
 
-    void ConnectedPressureGauge::Project(Phase phase, int stage, Candidates *candidates)
+    void ConnectedPressureGauge::Project(Phase phase, int stage, OptionalRef<Candidates> candidates)
     {
         if (!_data || _data->reduce->Empty())
             return;

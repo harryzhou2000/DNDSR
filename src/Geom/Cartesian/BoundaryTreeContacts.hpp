@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "RootQueryGeometry.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Geom/Boundary/BoundaryGeometry.hpp"
@@ -37,7 +38,7 @@ namespace DNDS::Geom::Cartesian::WallDetail
         const BoundaryGeometry &source, const std::vector<std::optional<ElementsGeometry::PreparedSimplex>> &facets,
         bool parents, size_t budget, size_t requestedKeys, bool computeNominal, Padding &&padding, Emit &&emit,
         unsigned supportSides = 0,
-        const std::vector<std::optional<ElementsGeometry::QueryBox>> *supportEnvelopes = nullptr)
+        OptionalRef<const std::vector<std::optional<ElementsGeometry::QueryBox>>> supportEnvelopes = {})
     {
         const auto context = tree.Context();
         const MPIInfo mpi(context->Communicator());

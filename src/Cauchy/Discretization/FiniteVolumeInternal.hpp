@@ -146,7 +146,6 @@ namespace DNDS::Cauchy
         };
         CopyableMutex boundaryOutputMutex;
         mutable std::shared_ptr<const BoundaryOutputGeometry> boundaryOutputGeometry;
-        std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryOutput() const;
         bool hasPressureBoundary = false;
         std::vector<int> zoneIds;
         std::map<int, std::int32_t> zoneSlots;
@@ -276,9 +275,8 @@ namespace DNDS::Cauchy
                 options.wallDistance->externalSampling = geometry.ExternalWallSampling();
                 if (settings.immersedWall.Reconstructed() && settings.immersedWall.Stationary())
                 {
-                    auto communication = Runtime::CommunicationContext::Duplicate(geometry.Communicator());
-                    communication->LocalStage([&]
-                                              {
+                    // Pack only owned wall primitives here. The controller
+                    // admits these local inputs before distributed sampling.
                     auto physical = std::make_shared<CFV::ImmersedWallDistanceSource>();
                     physical->imported.name = "immersed physical wall";
                     physical->imported.vertices = settings.mesh.dimension;
@@ -297,7 +295,8 @@ namespace DNDS::Cauchy
                         {
                             const auto [center, radius] = body.surface.BoundingBall({});
                             solids.push_back({center, radius});
-                            if (selected) physical->spheres.push_back({center, radius});
+                            if (selected)
+                                physical->spheres.push_back({center, radius});
                         }
                         else if (selected)
                         {
@@ -306,7 +305,8 @@ namespace DNDS::Cauchy
                             for (index row = 0; row < source.Size(); ++row)
                             {
                                 const auto id = source.Primitive(row);
-                                if (id.bodyId != body.surface.Body()) continue;
+                                if (id.bodyId != body.surface.Body())
+                                    continue;
                                 Geom::WallPatch patch;
                                 patch.source = id.sourceElement;
                                 patch.piece = id.piece;
@@ -322,15 +322,18 @@ namespace DNDS::Cauchy
                         if (wall->stationary)
                         {
                             const auto certificate = wall->stationary->CertificateKind(leaf);
-                            if (certificate == Geom::Cartesian::SolidCellKind::Fluid) return true;
-                            if (certificate == Geom::Cartesian::SolidCellKind::Hole) return false;
+                            if (certificate == Geom::Cartesian::SolidCellKind::Fluid)
+                                return true;
+                            if (certificate == Geom::Cartesian::SolidCellKind::Hole)
+                                return false;
                             return wall->stationary->IsFluid(point, 2 * h);
                         }
                         for (const auto &sphere : solids)
-                            if ((point - sphere.center).norm() <= sphere.radius) return false;
+                            if ((point - sphere.center).norm() <= sphere.radius)
+                                return false;
                         return true;
                     };
-                    options.wallDistance->immersedSampling = std::move(physical); });
+                    options.wallDistance->immersedSampling = std::move(physical);
                 }
             }
             options.activity = geometry.Activity();
@@ -352,6 +355,11 @@ namespace DNDS::Cauchy
                     options.cartesianNumbering = source.numbering;
                     return CFV::FiniteVolumePlan::ConstructMetrics(source.space, source.solid, options);
                 } });
+        }
+        static CFV::GradientMethod GradientMethodFor(const DomainSettings &settings)
+        {
+            return settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
+                                                                                                                                       : CFV::GradientMethod::LeastSquares;
         }
         static std::vector<int> GradientExtrapolatedZones(const DomainSettings &settings)
         {
@@ -399,7 +407,8 @@ namespace DNDS::Cauchy
         Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics, PointOperators &&operators,
              Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
              std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
-             std::shared_ptr<const CFV::ImmersedConstraints> immersed)
+             std::shared_ptr<const CFV::ImmersedConstraints> immersed,
+             std::optional<CFV::GradientPlan> preparedGradient = {})
             : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)),
               boundaryPoint(std::move(operators.boundaryPoint)), motion(std::move(operators.motion)),
               flux(std::move(operators.flux)), fluxPolicy(std::move(operators.fluxPolicy)), boundary(std::move(operators.boundary)),
@@ -409,9 +418,7 @@ namespace DNDS::Cauchy
               // means or physical gradients without a compatibility plan.
               reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv, SweepCapabilities(settings), progress, PackSweepMatrices(settings)))
                                                                                                                                             : std::nullopt),
-              gradient(CFV::GradientPlan::Prepare(metrics, settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
-                                                                                                                                                                               : CFV::GradientMethod::LeastSquares,
-                                                  1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),
+              gradient(preparedGradient ? std::move(*preparedGradient) : CFV::GradientPlan::Prepare(metrics, GradientMethodFor(settings), 1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),
               partition(metrics.CellWorkPartition())
         {
             if (!equation.HasMixture())

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/PointerAnnotations.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <climits>
 #include <vector>
@@ -39,7 +40,9 @@ namespace DNDS::Geom::Setup
         /// throwing code is allowed between the first post and the last.
         class Round
         {
+            DNDS_RAW_POINTER(abi, "MPI control communicator")
             MPI_Comm _control;
+            DNDS_RAW_POINTER(abi, "MPI request array consumed by Waitall")
             std::vector<MPI_Request> _requests;
 
         public:
@@ -54,7 +57,7 @@ namespace DNDS::Geom::Setup
             Round &operator=(const Round &) = delete;
             Round(Round &&) noexcept = default;
             ~Round() { Wait(); }
-            void Post(MPI_Comm group, PartitionCounts &rows) noexcept
+            void Post(DNDS_RAW_POINTER(abi, "MPI communicator for the count round") MPI_Comm group, PartitionCounts &rows) noexcept
             {
                 if (rows.totals.empty())
                     return;

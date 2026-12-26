@@ -71,10 +71,10 @@ namespace DNDS::Geom
                                       owned.relations[size_t(MeshRelation::BoundaryNodes)] &&
                                       (!owned.periodic || (owned.cellNodesPbi && owned.bndNodesPbi)),
                                   "native elevation requires complete owned cell/boundary metadata, coordinates, and relations");
-            for (const auto *metadata : {&*owned.cellInfo, &*owned.bndInfo})
+            for (const auto metadata : {std::cref(*owned.cellInfo), std::cref(*owned.bndInfo)})
             {
-                auto read = metadata->Read();
-                for (size_t row = 0; row < metadata->RowCount(); ++row)
+                auto read = metadata.get().Read();
+                for (size_t row = 0; row < metadata.get().RowCount(); ++row)
                 {
                     const auto element = Elem::Element{read.View()(row, 0).getElemType()};
                     DNDS_check_throw_info(element.GetOrder() == 1 && element.GetNumElev_O1O2() > 0 &&

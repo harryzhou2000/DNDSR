@@ -198,7 +198,7 @@ namespace DNDS::Geom
         std::map<CaptureKey, RArray> converted;
         auto global = [&](const AdjacencyDescriptor &key, const Runtime::ArrayPair<index> &rows, MeshAdjState state)
         {
-            MeshAdjacencyRead read(key, source.Entities(key.from), source.Entities(key.to), state, rows.owned, &rows.ghost);
+            MeshAdjacencyRead read(key, source.Entities(key.from), source.Entities(key.to), state, rows.owned, std::cref(rows.ghost));
             const CaptureKey identity{reinterpret_cast<uintptr_t>(rows.owned.SharedStorage().get()), key.from, key.to, state};
             auto found = converted.find(identity);
             if (found != converted.end())
@@ -662,18 +662,18 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             traversals.resize(inputs.size());
-            for (auto *mesh : batch.members)
+            for (Assembly &mesh : batch.members)
             {
-                mesh->Compile();
-                traversals[mesh->slot].emplace(AdjacencyRegistry::TraversalInput{mesh->connectivity, *mesh->tree});
+                mesh.Compile();
+                traversals[mesh.slot].emplace(AdjacencyRegistry::TraversalInput{mesh.connectivity, *mesh.tree});
             } });
         auto discovered = AdjacencyRegistry::EvaluateBatch(control, batch.Context(), traversals);
         std::vector<int> active;
         MPI::LocalStage(control, [&]
                         {
             active.assign(inputs.size(), 1);
-            for (auto *mesh : batch.members)
-                mesh->discovery = std::move(discovered[mesh->slot]); });
+            for (Assembly &mesh : batch.members)
+                mesh.discovery = std::move(discovered[mesh.slot]); });
 
         while (std::any_of(active.begin(), active.end(), [](int flag)
                            { return flag != 0; }))
@@ -682,9 +682,9 @@ namespace DNDS::Geom
             MPI::LocalStage(control, [&]
                             {
                 ready.resize(inputs.size());
-                for (auto *mesh : batch.members)
-                    if (active[mesh->slot])
-                        ready[mesh->slot].emplace(AdjacencyRegistry::PublicationInput{mesh->connectivity, mesh->discovery, nullptr, &mesh->routes}); });
+                for (Assembly &mesh : batch.members)
+                    if (active[mesh.slot])
+                        ready[mesh.slot].emplace(AdjacencyRegistry::PublicationInput{mesh.connectivity, mesh.discovery, {}, std::ref(mesh.routes)}); });
             auto assembled = AdjacencyRegistry::PublishBatch(control, batch.context, ready);
             active = batch.Maxima([&](Assembly &mesh)
                                   {
@@ -702,17 +702,17 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             states.resize(inputs.size());
-            for (auto *mesh : batch.members)
-                states[mesh->slot].emplace(Publication{mesh->mpi, std::move(mesh->data), std::move(mesh->spaces),
-                                                      std::move(mesh->ids), mesh->owned.requirements}); });
+            for (Assembly &mesh : batch.members)
+                states[mesh.slot].emplace(Publication{mesh.mpi, std::move(mesh.data), std::move(mesh.spaces),
+                                                      std::move(mesh.ids), mesh.owned.requirements}); });
         auto result = UnstructuredMeshState::FromNativeBatch(control, batch.context, std::move(states));
         MPI::LocalStage(control, [&]
                         {
-            for (auto *mesh : batch.members)
-                if (!mesh->owned.localPartRanges.empty())
+            for (Assembly &mesh : batch.members)
+                if (!mesh.owned.localPartRanges.empty())
                 {
-                    auto &state = result[mesh->slot];
-                    state = state->WithLocalPartitionRanges(std::move(mesh->owned.localPartRanges));
+                    auto &state = result[mesh.slot];
+                    state = state->WithLocalPartitionRanges(std::move(mesh.owned.localPartRanges));
                 } });
         return result;
     }

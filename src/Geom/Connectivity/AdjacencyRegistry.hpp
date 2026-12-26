@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "Geom/Access/RelationAccess.hpp"
 #include "Geom/Connectivity/MeshTopologyTypes.hpp"
@@ -139,10 +140,10 @@ namespace DNDS::Geom
         {
             const AdjacencyRegistry &registry;
             const GhostResult &discovery;
-            const std::vector<AdjacencyDescriptor> *selection = nullptr;
+            OptionalRef<const std::vector<AdjacencyDescriptor>> selection = {};
             /// Optional detached push lists for the next payload phase,
             /// indexed by EntityKind. The caller owns this setup scratch.
-            std::vector<Setup::GhostRows> *pushLists = nullptr;
+            OptionalRef<std::vector<Setup::GhostRows>> pushLists = {};
         };
         /// Materialize spaces and relation values jointly. The standalone
         /// wrapper additionally exports reusable per-mesh Runtime routes.

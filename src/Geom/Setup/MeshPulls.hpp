@@ -64,7 +64,7 @@ namespace DNDS::Geom::Setup
                         continue;
                     }
                     auto column = _routes[k].Column(field.values, field.target);
-                    column.receiveRows = &_order[k];
+                    column.receiveRows.Emplace(_order[k]);
                     std::get<0>(payloads).push_back(std::move(column));
                 }
         }

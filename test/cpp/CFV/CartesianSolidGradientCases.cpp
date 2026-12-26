@@ -246,7 +246,7 @@ namespace
         S::Upload(history, Matrix::Constant(metrics.NumCell(), 3, S::Sentinel));
         S::Upload(penalty, Matrix::Constant(metrics.NumCell(), 1, S::Sentinel));
         plan.PublishNeighborMaximum(engine, stream, values, {true, true, false, true}, false, false,
-                                    {1, 1, 1, 1}, F::ReconstructionRegion::All, nullptr, 0, history, penalty, {1, 1, 0, false, true});
+                                    {1, 1, 1, 1}, F::ReconstructionRegion::All, {}, 0, history, penalty, {1, 1, 0, false, true});
         engine.Synchronize();
         Matrix expectedHistory(metrics.NumCell(), 3), expectedPenalty(metrics.NumCell(), 1);
         expectedHistory.col(0) = expected.col(0);

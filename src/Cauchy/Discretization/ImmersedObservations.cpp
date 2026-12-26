@@ -66,13 +66,13 @@ namespace DNDS::Cauchy
 
     ImmersedLoads ImmersedObservations::Measure(const FiniteVolume &fv, const CFV::DonorInputs &fields,
                                                 std::optional<index> body, const ImmersedColumnWorkspace *columns,
-                                                Runtime::ExecutionContext where, std::vector<ImmersedSiteObservation> *rows) const
+                                                Runtime::ExecutionContext where, OptionalRef<std::vector<ImmersedSiteObservation>> rows) const
     {
         return ImmersedLoadBatch(fv.Metrics().Communication(), {body}, rows).Reconstructed(*this, fv, fields, columns, where).front();
     }
 
     ImmersedLoadBatch::ImmersedLoadBatch(const std::shared_ptr<Runtime::CommunicationContext> &context,
-                                         const std::vector<std::optional<index>> &bodies, std::vector<ImmersedSiteObservation> *rows)
+                                         const std::vector<std::optional<index>> &bodies, OptionalRef<std::vector<ImmersedSiteObservation>> rows)
         : _context(context), _rows(rows)
     {
         Geom::Setup::ControlRecord request;
@@ -148,7 +148,7 @@ namespace DNDS::Cauchy
             for (auto body : _bodies)
             {
                 auto loads = plan.MeasureLocal(fv.Equation(), fv.Settings().boundaries, fields, body,
-                                               columns ? &columns->values : nullptr, where, _rows);
+                                               columns ? OptionalRef<const Runtime::Array<real>>(columns->values) : nullptr, where, _rows);
                 if (columns)
                     loads.remoteStations = columns->RemoteStations();
                 result.push_back(loads);
@@ -160,8 +160,8 @@ namespace DNDS::Cauchy
     }
 
     ImmersedLoads ImmersedObservations::MeasureLocal(const EquationSystem &equation, const std::map<std::string, BoundarySettings> &boundaries,
-                                                     const CFV::DonorInputs &fields, std::optional<index> body, const Runtime::Array<real> *stations,
-                                                     Runtime::ExecutionContext where, std::vector<ImmersedSiteObservation> *rows) const
+                                                     const CFV::DonorInputs &fields, std::optional<index> body, OptionalRef<const Runtime::Array<real>> stations,
+                                                     Runtime::ExecutionContext where, OptionalRef<std::vector<ImmersedSiteObservation>> rows) const
     {
         ImmersedLoads loads;
         const bool direct = fields.kind == CFV::DonorReconstruction::Gradient;
@@ -195,7 +195,7 @@ namespace DNDS::Cauchy
         std::vector<WallLoad::Partial> captured;
 #ifdef DNDS_USE_CUDA
         if (where.device.space == Runtime::MemorySpace::CUDA)
-            total = WallLoad::EvaluateDevice(where, input, rows ? &captured : nullptr);
+            total = WallLoad::EvaluateDevice(where, input, rows ? OptionalRef<std::vector<WallLoad::Partial>>(captured) : nullptr);
         else
 #endif
         {

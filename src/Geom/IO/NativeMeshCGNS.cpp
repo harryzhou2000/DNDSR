@@ -1073,10 +1073,10 @@ namespace DNDS::Geom
             check(serial.cellIds, 1);
             check(serial.nodeIds, 1);
             check(serial.boundaryIds, 1);
-            for (const auto *cone : {&serial.cellNodes, &serial.boundaryNodes})
+            for (const auto cone : {std::cref(serial.cellNodes), std::cref(serial.boundaryNodes)})
             {
-                auto read = cone->Read();
-                OMP::ForIngressRows(0, cone->RowCount(), [&](index iRow)
+                auto read = cone.get().Read();
+                OMP::ForIngressRows(0, cone.get().RowCount(), [&](index iRow)
                                     {
                     for (auto node : read.BorrowRow(iRow))
                         DNDS_check_throw_info(node >= 0 && uint64_t(node) < nn, "native serial cone node outside global range"); });
@@ -1248,21 +1248,21 @@ namespace DNDS::Geom
             MPI::LocalStage(control, [&]
                             {
                 descriptions.resize(inputs.size());
-                for(auto *mesh:batch.members)
+                for(SerialMeshIngress &mesh : batch.members)
                 {
-                    mesh->Read();
-                    descriptions[mesh->slot]=mesh->DescribeRows();
+                    mesh.Read();
+                    descriptions[mesh.slot]=mesh.DescribeRows();
                 } });
             auto metadata = MPI::PublishGroupDescriptions(control, descriptions);
-            for (auto *mesh : batch.members)
-                mesh->metadata = std::move(metadata[mesh->slot]);
+            for (SerialMeshIngress &mesh : batch.members)
+                mesh.metadata = std::move(metadata[mesh.slot]);
             using Placement = Setup::MeshPhase<&SerialMeshIngress::Distribute, Setup::PayloadRound<index, real, ElemInfo, NodePeriodicBits>>;
             Setup::RunMeshPhases<Placement>(batch);
             MPI::LocalStage(control, [&]
                             {
                 primary.resize(inputs.size());
-                for(auto *mesh:batch.members)
-                    primary[mesh->slot]=std::move(mesh->primary); });
+                for(SerialMeshIngress &mesh : batch.members)
+                    primary[mesh.slot]=std::move(mesh.primary); });
         }
         return BuildPrimaryMeshes(control, context, std::move(primary));
     }

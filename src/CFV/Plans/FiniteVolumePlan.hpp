@@ -12,6 +12,7 @@
 
 #include "DNDS/Algebra/DofField.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "Geom/Access/EntitySpace.hpp"
@@ -125,6 +126,8 @@ namespace DNDS::CFV
     {
         class CellSmoothScalePreparation;
         class ReconstructionPreparation;
+        class CartesianMetricPreparation;
+        class CartesianOperatorPreparation;
         struct FiniteVolumeData;
         struct FiniteVolumeReadData;
         struct FiniteVolumeTopologyReadData;
@@ -349,8 +352,9 @@ namespace DNDS::CFV
         friend class PolynomialSamplingPlan;
         friend class Detail::CellSmoothScalePreparation;
         friend class Detail::ReconstructionPreparation;
+        friend class Detail::CartesianOperatorPreparation;
+        friend class Detail::CartesianMetricPreparation;
         static void PrepareCellQuadratures(Detail::FiniteVolumeData &, const std::vector<CellQuadratureRequest> &, index firstCell = 0);
-        static FiniteVolumePlan CartesianPlan(std::shared_ptr<Detail::FiniteVolumeData>);
         static FiniteVolumePlan ConstructMetricsImpl(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions,
                                                      const FiniteVolumePlan *, DerivedDataTransfer *);
         static std::shared_ptr<Detail::FiniteVolumeData> ConstructMetricsData(
@@ -796,6 +800,7 @@ namespace DNDS::CFV
     class VariationalReconstructionPlan
     {
         friend class Detail::ReconstructionPreparation;
+        friend class Detail::CartesianOperatorPreparation;
         friend class PolynomialSamplingPlan;
         friend class CellPolynomialSampling;
         friend class ReconstructionAMGPlan;
@@ -808,7 +813,7 @@ namespace DNDS::CFV
                                                std::shared_ptr<const Detail::ReconstructionPlacementData> device = {});
         void DoReconstructionIterImpl(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                                       const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                                      const FVField *target, const Runtime::Array<real> *alpha) const;
+                                      OptionalRef<const FVField> target, OptionalRef<const Runtime::Array<real>> alpha) const;
         ReconstructionWorkspace BuildDeviceWorkspace(index components, Runtime::RowLayout coefficientPrototype,
                                                      std::vector<index> periodicVectorStarts) const;
         void SubmitDeviceReconstructionIterTo(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
@@ -823,7 +828,7 @@ namespace DNDS::CFV
                                               FVField &, ReconstructionWorkspace &) const;
         void SubmitDeviceLimiterWBAP_3OrderTo(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                               const FVField &, ReconstructionWorkspace &, int, FaceCharacteristicTransformRef,
-                                              ReconstructionRegion, const Runtime::Array<real> *, real) const;
+                                              ReconstructionRegion, OptionalRef<const Runtime::Array<real>>, real) const;
         const ReconstructionSettings &PlacementSettings() const;
         ReconstructionCapabilities PlacementCapabilities() const;
         ReconstructionStorageReport PlacementStorageReport() const;

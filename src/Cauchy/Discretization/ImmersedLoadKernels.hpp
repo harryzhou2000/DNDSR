@@ -1,4 +1,6 @@
 #pragma once
+
+#include "DNDS/Core/OptionalRef.hpp"
 #include "ImmersedDiagnostics.hpp"
 #include "Cauchy/Physics/PerfectGas.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
@@ -241,5 +243,5 @@ namespace DNDS::Cauchy::WallLoad
             result.invalid = 1;
         return result;
     }
-    Partial EvaluateDevice(Runtime::ExecutionContext, const Input &, std::vector<Partial> *rows = nullptr);
+    Partial EvaluateDevice(Runtime::ExecutionContext, const Input &, OptionalRef<std::vector<Partial>> rows = {});
 }

@@ -109,20 +109,20 @@ namespace DNDS::Geom
                 result.resize(sources.size());
                 lengths.resize(sources.size());
                 size_t count=0;
-                for(auto *lane:batch.members)
+                for(PointLane &lane : batch.members)
                 {
-                    DNDS_check_throw_info(lane->source.wall.vertices==dimension,"inconsistent wall geometry dimension");
-                    count=CheckedSize::Add(count,lane->source.wall.patches.size());
-                    waves=std::max(waves,lane->waves);
+                    DNDS_check_throw_info(lane.source.wall.vertices==dimension,"inconsistent wall geometry dimension");
+                    count=CheckedSize::Add(count,lane.source.wall.patches.size());
+                    waves=std::max(waves,lane.waves);
                 }
                 identities.reserve(count);
                 groups.reserve(count);
                 coordinates=Runtime::Array<real>(Runtime::RowLayout::Dense(count,3*dimension));
                 auto write=coordinates.Write();
-                for(auto *lane:batch.members)
+                for(PointLane &lane : batch.members)
                 {
-                    lane->Fill(write,identities,groups);
-                    lengths[lane->slot]=4*lane->extent;
+                    lane.Fill(write,identities,groups);
+                    lengths[lane.slot]=4*lane.extent;
                 } });
             waves = MPI::AllreduceValue<MPI::Reduction::Max>(waves, mpi.comm);
             if (!waves)
@@ -132,13 +132,13 @@ namespace DNDS::Geom
                                                                        identities, sources.size(), groups);
             if (source.GlobalPrimitiveCount())
             {
-                std::vector<PointLane *> active;
+                std::vector<std::reference_wrapper<PointLane>> active;
                 MPI::LocalStage(mpi, [&]
                                 {
-                    for (auto *lane:batch.members)
-                        if (source.Bodies().at(lane->slot).primitives)
+                    for (PointLane &lane : batch.members)
+                        if (source.Bodies().at(lane.slot).primitives)
                         {
-                            const real length=lengths[lane->slot];
+                            const real length=lengths[lane.slot];
                             DNDS_check_throw_info(std::isfinite(length) && length>0,"invalid wall query extent");
                             active.push_back(lane);
                         } });
@@ -146,20 +146,20 @@ namespace DNDS::Geom
                 for (int wave = 0; wave < waves; ++wave)
                 {
                     MPI::LocalStage(mpi, [&]
-                                    { for (auto *lane:active) lane->Start(wave); });
+                                    { for (PointLane &lane : active) lane.Start(wave); });
                     for (int pass = 0;; ++pass)
                     {
                         int pending = 0;
-                        for (const auto *lane : active)
-                            pending |= !lane->pending.empty();
+                        for (const PointLane &lane : active)
+                            pending |= !lane.pending.empty();
                         if (!MPI::AllreduceValue<MPI::Reduction::Max>(pending, mpi.comm))
                             break;
                         DNDS_check_throw_info(pass <= 9, "wall search did not cover the mesh");
                         std::vector<BoundaryNearestQuery> queries;
                         MPI::LocalStage(mpi, [&]
                                         {
-                            for (const auto *lane:active)
-                                lane->Append(queries,std::ldexp(lengths[lane->slot],pass-8)); });
+                            for (const PointLane &lane : active)
+                                lane.Append(queries,std::ldexp(lengths[lane.slot],pass-8)); });
                         BoundaryQueryCounters measured;
                         const auto hits = service.NearestWithin(queries, &measured);
                         counters.localTests += measured.exactPrimitiveTests;
@@ -171,13 +171,13 @@ namespace DNDS::Geom
                         MPI::LocalStage(mpi, [&]
                                         {
                             size_t cursor=0;
-                            for (auto *lane:active) lane->Consume(hits,cursor);
+                            for (PointLane &lane : active) lane.Consume(hits,cursor);
                             DNDS_check_throw_info(cursor==hits.size(),"unexpected wall query reply count"); });
                     }
                 }
             }
-            for (auto *lane : batch.members)
-                result[lane->slot] = std::move(lane->result);
+            for (PointLane &lane : batch.members)
+                result[lane.slot] = std::move(lane.result);
             return result;
         }
 

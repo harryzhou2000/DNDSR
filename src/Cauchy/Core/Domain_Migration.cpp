@@ -1,7 +1,7 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Setup/PartitionRows.hpp"
+#include "Geom/Setup/PartitionOrder.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
 #include "Cauchy/Discretization/BoundaryMigration.hpp"
@@ -98,7 +98,7 @@ namespace DNDS::Cauchy
         {
             const StatisticsInput &input;
             std::tuple<std::vector<Geom::Setup::PartitionColumn<real>>> payloads;
-            std::vector<index> sendOffsets, send, receiveOffsets, receive;
+            Geom::Setup::PartitionOrder order;
             std::pair<Json, Runtime::Array<real>> archive;
             Runtime::Array<real> received;
             explicit StatisticsRows(const StatisticsInput &input)
@@ -108,22 +108,8 @@ namespace DNDS::Cauchy
             DNDS_LOCAL_OPERATOR std::string Describe() const { return "Cauchy/statistics/v1/" + archive.first.dump(); }
             DNDS_LOCAL_OPERATOR void Prepare()
             {
-                const auto &route = input.route;
-                DNDS_check_throw_info(route.Valid() && !route.HasCollisions(), "invalid statistics migration route");
-                DNDS_check_throw_info(archive.second.RowCount() == route.SourceRows(), "statistics source rows changed");
-                const auto flatten = [](const auto &peers, auto &offsets, auto &rows, index count)
-                {
-                    offsets.push_back(0);
-                    for (const auto &peer : peers)
-                    {
-                        rows.insert(rows.end(), peer.begin(), peer.end());
-                        offsets.push_back(index(rows.size()));
-                    }
-                    DNDS_check_throw_info(index(rows.size()) == count, "incomplete statistics permutation");
-                };
-                flatten(route.SendRows(), sendOffsets, send, route.SourceRows());
-                flatten(route.ReceiveRows(), receiveOffsets, receive, route.DestinationRows());
-                std::get<0>(payloads).push_back({std::move(archive.second), &received, &sendOffsets, &send, &receiveOffsets, {}, &receive});
+                order.Assign(input.route, true);
+                std::get<0>(payloads).push_back(order.Column(archive.second, received));
             }
             DNDS_LOCAL_OPERATOR void Finish() { input.destination.RestoreLocal(archive.first, received); }
         };
@@ -132,8 +118,8 @@ namespace DNDS::Cauchy
     void DomainInitialization::Migrate(const std::shared_ptr<Runtime::CommunicationContext> &control, RankExecution &rank,
                                        const std::vector<std::unique_ptr<Domain>> &sources,
                                        std::vector<std::unique_ptr<Domain>> &candidates,
-                                       const std::vector<CFV::DerivedDataTransfer *> &transfers,
-                                       const InterfaceCoupling *oldInterfaces, InterfaceCoupling *newInterfaces)
+                                       const std::vector<OptionalRef<CFV::DerivedDataTransfer>> &transfers,
+                                       OptionalRef<const InterfaceCoupling> oldInterfaces, OptionalRef<InterfaceCoupling> newInterfaces)
     {
         const MPIInfo mpi(control->Communicator());
         const size_t count = sources.size();
@@ -180,7 +166,7 @@ namespace DNDS::Cauchy
         // Both spatial bindings and the implicit midpoint seed require a
         // valid trial on the destination, including its new ghost suffix.
         BindSpatial(mpi, local, count);
-        BindImplicit(control, rank, local, count, &settings);
+        BindImplicit(control, rank, local, count, std::cref(settings));
         settings.clear();
 
         std::vector<std::optional<EquationTimeStepper::PendingTransfer>> history;
@@ -262,7 +248,7 @@ namespace DNDS::Cauchy
         std::optional<InterfaceCoupling::MigrationHistory> retained;
         struct PacketGroup
         {
-            std::array<Packet *, roles> targets{};
+            std::array<OptionalRef<Packet>, roles> targets{};
             Detail::BoundaryPacketRoles indices{};
             std::vector<BoundaryInputs> unique;
         };
@@ -282,8 +268,14 @@ namespace DNDS::Cauchy
                 auto &next = *input.domain._execution.interfaces;
                 next = *sources[slot]->_execution.interfaces;
                 auto &rows = packets[slot].targets;
-                rows = {&next.active, &next.coupled[0], &next.coupled[1],
-                        retained ? &retained->incoming.at(slot) : nullptr, retained ? &retained->accepted.at(slot) : nullptr};
+                rows[0].Emplace(next.active);
+                rows[1].Emplace(next.coupled[0]);
+                rows[2].Emplace(next.coupled[1]);
+                if (retained)
+                {
+                    rows[3].Emplace(retained->incoming.at(slot));
+                    rows[4].Emplace(retained->accepted.at(slot));
+                }
                 for (size_t i = 0; i < roles; ++i)
                 {
                     auto &bits = flags[slot * roles + i];
@@ -329,7 +321,7 @@ namespace DNDS::Cauchy
                 if (!group.unique.empty())
                     groups[input.slot].emplace(Detail::BoundaryPacketGroup{
                         input.domain.Discretization(), sources[input.slot]->Discretization(), group.unique,
-                        *transfers[input.slot], input.domain.ChemicalWorkers(), &group.indices, {}});
+                        *transfers[input.slot], input.domain.ChemicalWorkers(), std::cref(group.indices), {}});
             } }, "interface migration allocation failed on another rank");
         if (!groups.empty())
             Detail::BoundaryPacketGroup::Transfer(control, groups);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
@@ -35,7 +37,7 @@ namespace DNDS::Cauchy
             std::shared_ptr<Runtime::CommunicationWorker> worker;
             std::optional<CFV::FiniteVolumePlan> preparedMetrics{};
             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction{};
-            const Redistribution *redistribution = nullptr;
+            OptionalRef<const Redistribution> redistribution;
             real *seconds = nullptr; ///< Owner's setup time, excluding shared agreement.
         };
         static std::vector<std::optional<FiniteVolume>> Build(

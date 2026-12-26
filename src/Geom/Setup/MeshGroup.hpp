@@ -5,6 +5,7 @@
 #include "Geom/Setup/MeshPhases.hpp"
 #include "DNDS/Core/CheckedSize.hpp"
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
+#include <functional>
 #include <memory>
 
 namespace DNDS::Geom::Setup
@@ -29,7 +30,9 @@ namespace DNDS::Geom::Setup
         const MPIInfo &control;
         std::shared_ptr<Runtime::CommunicationContext> context;
         std::vector<std::unique_ptr<Lane>> slots;
-        std::vector<Lane *> members;
+        /// A dense traversal of the present slots. Each entry refers to the
+        /// stable lane owned by slots, including members with no local rows.
+        std::vector<std::reference_wrapper<Lane>> members;
 
         template <class Inputs>
         MeshGroup(const MPIInfo &control, std::shared_ptr<Runtime::CommunicationContext> context,
@@ -72,7 +75,7 @@ namespace DNDS::Geom::Setup
                         for (int rank : lane.controlRanks)
                             description += std::to_string(rank) + ",";
                         descriptions[i] = {lane.mpi.size, lane.mpi.rank == 0, description + "/" + lane.Describe()};
-                        members.push_back(&lane);
+                        members.emplace_back(lane);
                     } });
             MPI::AgreeGroupDescriptions(control, descriptions);
         }
@@ -92,8 +95,8 @@ namespace DNDS::Geom::Setup
             MPI::LocalStage(control, [&]
                             {
                 result.resize(slots.size());
-                for (auto *member : members)
-                    result[member->slot] = read(*member); });
+                for (Lane &member : members)
+                    result[member.slot] = read(member); });
             if (!result.empty())
                 MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{result.data(), result.size()}, control.comm);
             return result;

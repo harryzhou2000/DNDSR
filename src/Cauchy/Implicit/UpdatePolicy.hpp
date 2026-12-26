@@ -73,6 +73,11 @@ namespace DNDS::Cauchy
         /// before the method is allowed to consume any refreshed rate.
         std::function<SpatialResidual(int)> rateInput;
         std::function<CoupledStageRate(int)> stageRate;
+        /// Custom policies without a spatial operator can supply reports
+        /// already available locally. Only these evaluators may run inside
+        /// a group without a spatial batch. Never set on an adapter that
+        /// computes a global norm, even for a one-rank domain.
+        bool localEvaluation = false;
         void Validate(const UpdatePolicyDescriptor &descriptor) const;
     };
 

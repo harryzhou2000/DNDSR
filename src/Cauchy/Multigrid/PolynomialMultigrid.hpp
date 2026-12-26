@@ -47,6 +47,8 @@ namespace DNDS::Cauchy
     {
         struct Data;
         std::shared_ptr<Data> _data;
+        friend class NonlinearPreparation;
+        explicit PolynomialMultigrid(std::shared_ptr<Data> data) : _data(std::move(data)) {}
 
     public:
         PolynomialMultigrid(const PolynomialMultigrid &) = delete;

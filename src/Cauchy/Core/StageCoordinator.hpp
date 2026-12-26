@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 
@@ -14,23 +16,30 @@ namespace DNDS::Cauchy
     class StageCoordinator
     {
         using Slots = std::vector<std::unique_ptr<Domain>>;
-        const Slots *_domains = nullptr;
-        Domain *_single = nullptr;
+        OptionalRef<const Slots> _domains;
+        OptionalRef<Domain> _single;
         std::optional<SpatialBatch> _standalone;
-        const std::unique_ptr<SpatialBatch> *_batch = nullptr;
+        // Borrow the slot, so a replaced plan is visible on the next stage.
+        OptionalRef<const std::unique_ptr<SpatialBatch>> _batch;
         const NumericalReductions &_control;
         MPI_Comm _comm;
         int _root = 0;
         bool _ssprk = false;
 
         size_t Size() const { return _domains ? _domains->size() : 1; }
-        Domain *At(size_t i) const { return _domains ? (*_domains)[i].get() : _single; }
+        OptionalRef<Domain> At(size_t i) const
+        {
+            if (!_domains)
+                return _single;
+            const auto &slot = (*_domains)[i];
+            return slot ? OptionalRef<Domain>(*slot) : nullptr;
+        }
         SpatialBatch &Spatial() { return _batch ? **_batch : *_standalone; }
         template <class F>
         void Visit(F &&f) const
         {
             for (size_t i = 0; i < Size(); ++i)
-                if (auto *domain = At(i))
+                if (auto domain = At(i))
                     f(i, *domain);
         }
         StepResult Agree(StepResult local, const char *phase) const;
@@ -60,8 +69,8 @@ namespace DNDS::Cauchy
         {
             if (auto result = Begin(dt); !result)
                 return result;
-            if (At(0))
-                trial = At(0)->TrialIdentifier();
+            if (auto first = At(0))
+                trial = first->TrialIdentifier();
             if (!_single)
                 MPI_Bcast(&trial, 1, MPI_UINT64_T, _root, _comm);
             while (Pending())

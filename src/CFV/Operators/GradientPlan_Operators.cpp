@@ -64,9 +64,9 @@ namespace DNDS::CFV
             _data->identity};
         result.forward.SetName("CFV/gradient/characteristics/forward", DNDS_ALLOCATION_SITE());
         result.inverse.SetName("CFV/gradient/characteristics/inverse", DNDS_ALLOCATION_SITE());
-        for (auto *array : {&result.forward, &result.inverse})
+        for (R::Array<real> &array : {std::ref(result.forward), std::ref(result.inverse)})
         {
-            auto write = array->Write();
+            auto write = array.Write();
             const auto view = write.View<R::TableRows>();
             OMP::ForRows(0, view.RowCount(), [&](index iFace)
                          { Eigen::Map<Eigen::Matrix<real, Eigen::Dynamic, Eigen::Dynamic>>(view[iFace].data(), count, count).setIdentity(); });

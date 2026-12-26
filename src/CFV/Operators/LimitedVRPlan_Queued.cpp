@@ -43,7 +43,7 @@ namespace DNDS::CFV
     }
     template <class Kernel, class... Writes>
     void LimitedVRPlan::QueueMaximum(const R::LocalCompute &compute, const FVField &input,
-                                     ReconstructionRegion region, const R::Array<real> *base, unsigned mergeMask,
+                                     ReconstructionRegion region, OptionalRef<const R::Array<real>> base, unsigned mergeMask,
                                      Kernel kernel, Writes &&...writes) const
     {
         DNDS_check_throw_info((mergeMask & ~3u) == 0 && (!mergeMask || base), "invalid LVR base merge");
@@ -65,13 +65,13 @@ namespace DNDS::CFV
     }
     void LimitedVRPlan::NeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
                                         std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
-                                        std::array<real, 4> caps, ReconstructionRegion region, const R::Array<real> *base, unsigned mergeMask) const
+                                        std::array<real, 4> caps, ReconstructionRegion region, OptionalRef<const R::Array<real>> base, unsigned mergeMask) const
     {
         NeighborMaximum(R::LocalCompute(engine, stream), input, output, active, excludeBoundary, saturatedOnly, caps, region, base, mergeMask);
     }
     void LimitedVRPlan::NeighborMaximum(const R::LocalCompute &compute, const FVField &input, FVField &output,
                                         std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
-                                        std::array<real, 4> caps, ReconstructionRegion region, const R::Array<real> *base, unsigned mergeMask) const
+                                        std::array<real, 4> caps, ReconstructionRegion region, OptionalRef<const R::Array<real>> base, unsigned mergeMask) const
     {
         ValidateMaximumInput(input, caps, region);
         ValidateMaximumOutput(input, output);
@@ -90,14 +90,14 @@ namespace DNDS::CFV
     }
     void LimitedVRPlan::PublishNeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
                                                std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
-                                               std::array<real, 4> caps, ReconstructionRegion region, const R::Array<real> *base,
+                                               std::array<real, 4> caps, ReconstructionRegion region, OptionalRef<const R::Array<real>> base,
                                                unsigned mergeMask, R::Array<real> &history, R::Array<real> &penalty, LimitedVRTemporalUpdate update) const
     {
         PublishNeighborMaximum(R::LocalCompute(engine, stream), input, active, excludeBoundary, saturatedOnly, caps, region, base, mergeMask, history, penalty, update);
     }
     void LimitedVRPlan::PublishNeighborMaximum(const R::LocalCompute &compute, const FVField &input,
                                                std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
-                                               std::array<real, 4> caps, ReconstructionRegion region, const R::Array<real> *base,
+                                               std::array<real, 4> caps, ReconstructionRegion region, OptionalRef<const R::Array<real>> base,
                                                unsigned mergeMask, R::Array<real> &history, R::Array<real> &penalty, LimitedVRTemporalUpdate update) const
     {
         ValidateMaximumInput(input, caps, region);
@@ -107,7 +107,7 @@ namespace DNDS::CFV
                                   penalty.RowCount() == _metrics.NumCell() && penalty.Layout().Width() == 1,
                               "LVR terminal publication shape or placement differs");
         DNDS_check_throw_info(!Algebra::Detail::Overlaps(history.Storage(), penalty.Storage()), "LVR terminal history aliases penalty");
-        for (const auto *source : {&input.Owned(), &input.Ghost(), base})
+        for (const auto source : std::array<OptionalRef<const R::Array<real>>, 3>{std::cref(input.Owned()), std::cref(input.Ghost()), base})
             if (source)
                 DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), history.Storage()) &&
                                           !Algebra::Detail::Overlaps(source->Storage(), penalty.Storage()),

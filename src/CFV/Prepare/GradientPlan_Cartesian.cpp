@@ -1,4 +1,5 @@
 #include "CFV/Detail/CartesianGradient.hpp"
+#include "CFV/Detail/CartesianOperatorPreparation.hpp"
 #include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
@@ -277,41 +278,64 @@ namespace DNDS::CFV
                 else { DNDS_check_throw_info(false, "gradient backend mismatch"); return GradientPlan(nullptr); } });
         auto stage = progress.Stage("FV/CartesianGradientTemplates");
         auto communication = metrics.Communication();
+        using Preparation = Detail::CartesianOperatorPreparation;
+        Preparation::Input request{metrics, method, cutoff, weighting, {}, progress};
+        std::string controls;
         communication->LocalStage([&]
                                   {
-            metrics.Validate();
-            DNDS_check_throw_info(metrics.Device() == Runtime::Device::Host(), "Cartesian gradients require host preparation");
-            DNDS_check_throw_info(method == GradientMethod::GreenGauss || method == GradientMethod::LeastSquares || method == GradientMethod::GGMP, "unknown gradient method");
-            DNDS_check_throw_info(std::isfinite(cutoff) && cutoff >= 0 && std::isfinite(weighting.areaPower) && std::isfinite(weighting.distancePower), "invalid Cartesian gradient controls"); });
-        std::vector<int> zones;
+            request.extrapolatedZones = extrapolatedZones;
+            controls = Preparation::DescribeGradient(request); });
+        Geom::Setup::AgreeControl(communication, controls);
+        std::optional<GradientPlan> result;
         communication->LocalStage([&]
-                                  {
-            zones = extrapolatedZones;
-            std::sort(zones.begin(), zones.end());
-            zones.erase(std::unique(zones.begin(), zones.end()), zones.end()); });
-        Geom::Setup::AgreeControl(communication, nlohmann::ordered_json({int(method), cutoff, weighting.areaPower, weighting.distancePower, zones}).dump());
-        std::shared_ptr<Data> data;
-        communication->LocalStage([&]
-                                  {
-            data = std::make_shared<Data>(metrics);
-            const auto read = metrics.AcquireRead();
-            read.VisitTyped([&](const auto &geometry)
+                                  { result.emplace(Preparation::AssembleGradient(request)); });
+        return std::move(*result);
+    }
+
+    std::string Detail::CartesianOperatorPreparation::DescribeGradient(Input &input)
+    {
+        const auto &metrics = input.metrics;
+        metrics.Validate();
+        DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == Runtime::Device::Host(),
+                              "Cartesian gradients require host preparation");
+        const auto method = input.method;
+        DNDS_check_throw_info(method == GradientMethod::GreenGauss || method == GradientMethod::LeastSquares || method == GradientMethod::GGMP,
+                              "unknown gradient method");
+        const auto weighting = input.weighting;
+        DNDS_check_throw_info(std::isfinite(input.cutoff) && input.cutoff >= 0 && std::isfinite(weighting.areaPower) &&
+                                  std::isfinite(weighting.distancePower),
+                              "invalid Cartesian gradient controls");
+        auto &zones = input.extrapolatedZones;
+        std::sort(zones.begin(), zones.end());
+        zones.erase(std::unique(zones.begin(), zones.end()), zones.end());
+        return nlohmann::ordered_json({int(method), input.cutoff, weighting.areaPower, weighting.distancePower, zones}).dump();
+    }
+
+    GradientPlan Detail::CartesianOperatorPreparation::AssembleGradient(const Input &input)
+    {
+        const auto &metrics = input.metrics;
+        const auto method = input.method;
+        const auto cutoff = input.cutoff;
+        const auto weighting = input.weighting;
+        const auto &zones = input.extrapolatedZones;
+        auto data = std::make_shared<GradientPlan::Data>(metrics);
+        const auto read = metrics.AcquireRead();
+        read.VisitTyped([&](const auto &geometry)
+                        {
+            using Geometry = std::decay_t<decltype(geometry)>;
+            if constexpr (!std::is_same_v<Geometry, FiniteVolumeHostView>)
             {
-                using Geometry = std::decay_t<decltype(geometry)>;
-                if constexpr (!std::is_same_v<Geometry, FiniteVolumeHostView>)
+                auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
+                    geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones, metrics.Axisymmetric()));
+                if (const auto &wall = metrics._data->options.immersed)
                 {
-                    auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
-                        geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones, metrics.Axisymmetric()));
-                    if (const auto &wall = metrics._data->options.immersed)
-                    {
-                        DNDS_check_throw_info(!metrics.Axisymmetric(),"immersed reconstruction requires Cartesian coordinates");
-                        payload->immersed.emplace(Detail::PrepareImmersedGradient(geometry.NumericalTopology(),*wall,
-                            cutoff,weighting.areaPower,weighting.distancePower,zones));
-                    }
-                    data->boundaryCount = payload->boundaryFaces.RowCount();
-                    data->backend = std::move(payload);
+                    DNDS_check_throw_info(!metrics.Axisymmetric(),"immersed reconstruction requires Cartesian coordinates");
+                    payload->immersed.emplace(Detail::PrepareImmersedGradient(geometry.NumericalTopology(),*wall,
+                        cutoff,weighting.areaPower,weighting.distancePower,zones));
                 }
-            }); });
+                data->boundaryCount = payload->boundaryFaces.RowCount();
+                data->backend = std::move(payload);
+            } });
         return GradientPlan(std::move(data));
     }
     ReconstructionStorageReport GradientPlan::StorageReport() const

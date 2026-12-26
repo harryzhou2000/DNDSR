@@ -88,8 +88,8 @@ namespace DNDS::Cauchy
             AuxiliaryInputs inputs;
             if (execution.interfaces->active)
                 inputs.boundary.Emplace(*execution.interfaces->active);
-            return {fv, std::move(state), *execution.timeAuxiliary, &execution.timeMeanHalo,
-                    execution.timeMeanGradients ? &*execution.timeMeanGradients : nullptr,
+            return {fv, std::move(state), *execution.timeAuxiliary, std::cref(execution.timeMeanHalo),
+                    execution.timeMeanGradients ? OptionalRef<MeanGradients>(*execution.timeMeanGradients) : nullptr,
                     execution.ChemicalWorkers(), inputs, d._state.time};
         }
 
@@ -213,6 +213,11 @@ namespace DNDS::Cauchy
 
     real Simulation::SelectPhysicalStep(const TimeSettings &time, std::vector<PhysicalStepLimit> &reports)
     {
+        if (_resumedTrialDt)
+        {
+            reports.assign(_domains.size(), PhysicalStepLimit{*_resumedTrialDt});
+            return *_resumedTrialDt;
+        }
         real dt = std::min(time.dt, PreparePhysicalInterval());
         std::vector<Domain *> slots;
         slots.reserve(_domains.size());

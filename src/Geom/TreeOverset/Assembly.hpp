@@ -870,7 +870,7 @@ namespace DNDS::Geom::TreeOverset
             if (margins.foregroundPolicy != ForegroundPolicy::Staircase)
             {
                 sharedField = SharedDistanceField<dim>::BuildImpl(tree, overlay.Root(), result->stack, 1, overlay.Revision(),
-                                                                  sameTree ? previous->_state->traceLayout : nullptr, margins.eagerTraceExchange, &result->base);
+                                                                  sameTree ? previous->_state->traceLayout : nullptr, margins.eagerTraceExchange, std::cref(result->base));
                 result->traceLayout = sharedField->SearchLayout();
                 result->counters.nodes.field = sharedField->Counters();
                 if (margins.foregroundPolicy == ForegroundPolicy::SharedQ1Boundary)

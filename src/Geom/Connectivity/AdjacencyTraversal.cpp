@@ -322,12 +322,12 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             std::set<const AdjacencyRegistry *> registries;
-            for (auto *mesh : batch.members)
+            for (Traversal &mesh : batch.members)
             {
-                DNDS_check_throw_info(registries.insert(&mesh->registry).second,
+                DNDS_check_throw_info(registries.insert(&mesh.registry).second,
                                       "ghost traversals cannot share mutable registry scratch between slots");
-                mesh->Initialize();
-                levels = std::max(levels, mesh->tree.MaxLevel());
+                mesh.Initialize();
+                levels = std::max(levels, mesh.tree.MaxLevel());
             } });
         levels = MPI::AllreduceValue<MPI::Reduction::Max>(levels, control.comm);
         using Request = Setup::MeshPhase<&Traversal::Expand, Setup::MeshRecords<Traversal>>;
@@ -341,19 +341,19 @@ namespace DNDS::Geom
                         {
             result.resize(inputs.size());
             masks.resize(inputs.size());
-            for (auto *mesh : batch.members)
-                masks[mesh->slot] = mesh->ActiveMask(); });
+            for (Traversal &mesh : batch.members)
+                masks[mesh.slot] = mesh.ActiveMask(); });
         if (!masks.empty() && MPI_Allreduce(MPI_IN_PLACE, masks.data(), int(masks.size()), MPI_INT, MPI_BOR,
                                             control.comm) != MPI_SUCCESS)
             MPI::Abort(control.comm, "ghost activity reduction failed");
         MPI::LocalStage(control, [&]
                         {
-            for (auto *mesh : batch.members)
+            for (Traversal &mesh : batch.members)
             {
                 for (int kind = 0; kind < int(EntityKind::NUM_KINDS); ++kind)
-                    if (masks[mesh->slot] & (1 << kind))
-                        mesh->result.activeKinds.insert(EntityKind(kind));
-                result[mesh->slot] = std::move(mesh->result);
+                    if (masks[mesh.slot] & (1 << kind))
+                        mesh.result.activeKinds.insert(EntityKind(kind));
+                result[mesh.slot] = std::move(mesh.result);
             } });
         return result;
     }

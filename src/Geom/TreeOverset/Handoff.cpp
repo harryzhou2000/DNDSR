@@ -1,4 +1,5 @@
 #include "Handoff.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "PiecewiseQ1.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
@@ -80,7 +81,7 @@ namespace DNDS::Geom::TreeOverset
         // exact pair is compared. Hashes select service ranks, never IDs.
         // With no target this performs just the initial uniqueness check.
         Flags Directory(const Context &context, const Material &from,
-                        const Flags *active = nullptr, const Material *to = nullptr)
+                        OptionalRef<const Flags> active = {}, OptionalRef<const Material> to = {})
         {
             const MPIInfo mpi(context->Communicator());
             Runtime::Array<index> records;
@@ -218,7 +219,7 @@ namespace DNDS::Geom::TreeOverset
             if (control[0])
                 return active;
             if (migration.empty())
-                return Directory(context, from, &active, &to);
+                return Directory(context, from, std::cref(active), std::cref(to));
             BodyRows source, target;
             std::optional<Flags::ReadLease> before;
             context->LocalStage([&]

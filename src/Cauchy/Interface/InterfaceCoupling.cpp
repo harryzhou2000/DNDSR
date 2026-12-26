@@ -1,3 +1,4 @@
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/Interface/CPU/InterfacePacketKernels.hpp"
@@ -286,7 +287,7 @@ namespace DNDS::Cauchy
                     counter->fetch_add(count, std::memory_order_relaxed); }, std::move(means), std::move(samples), std::make_tuple(R::ReadAs<R::FixedRows<1>>(cells)));
         }
 
-        static void SampleShield(ValueLane &lane, Connection::StageRoute &route, const R::Array<real> *turbulenceField)
+        static void SampleShield(ValueLane &lane, Connection::StageRoute &route, OptionalRef<const R::Array<real>> turbulenceField)
         {
             auto &out = route.shield->workspace->donorValues;
             if (turbulenceField)
@@ -1110,7 +1111,7 @@ namespace DNDS::Cauchy
                 // A shield is a cell diagnostic. Sample its donor mean using
                 // the identical route, never extrapolate it as a flow DOF.
                 auto &lane = *data.valueLane;
-                Data::SampleShield(lane, route, publication && publication->_turbulence ? &*publication->_turbulence : nullptr);
+                Data::SampleShield(lane, route, publication && publication->_turbulence ? OptionalRef<const R::Array<real>>(*publication->_turbulence) : nullptr);
             }
         }
     }

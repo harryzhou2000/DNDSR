@@ -521,7 +521,7 @@ namespace DNDS::Cauchy
                             [&](OutputStaging &staging, auto &fields, auto &flux)
                             { fv.CaptureHostFields(_state.accepted, *_execution.workspace, bool(origin), _execution.ChemicalWorkers(),
                                                    _execution.Engine(), _execution.ComputeStream(), staging,
-                                                   fv.Settings().statistics.volume ? &fields : nullptr, flux); });
+                                                   fv.Settings().statistics.volume ? OptionalRef<Runtime::Array<real>>(fields) : nullptr, flux); });
     }
 
     std::optional<StatisticsFrame> Domain::ReadStatistics() const

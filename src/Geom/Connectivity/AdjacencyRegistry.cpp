@@ -110,14 +110,14 @@ namespace DNDS::Geom
             int peer;
             index parent, global, sub, bits;
             static constexpr int width = 4;
-            void Pack(index *dst) const
+            void Pack(SpanView<index> dst) const
             {
                 dst[0] = parent;
                 dst[1] = global;
                 dst[2] = sub;
                 dst[3] = bits;
             }
-            static Occurrence Unpack(int peer, const index *src)
+            static Occurrence Unpack(int peer, SpanView<const index> src)
             {
                 return {peer, src[0], src[1], src[2], src[3]};
             }
@@ -499,15 +499,15 @@ namespace DNDS::Geom
                         {
             local.resize(inputs.size());
             counts.resize(CheckedSize::Multiply(inputs.size(),size_t(control.size)));
-            for(auto *mesh:batch.members)
+            for(Interpolation &mesh : batch.members)
             {
-                mesh->Enumerate();
-                local[mesh->slot]=mesh->nOwned;
+                mesh.Enumerate();
+                local[mesh.slot]=mesh.nOwned;
             } });
         MPI::Allgather(local.data(), int(local.size()), DNDS_MPI_INDEX, counts.data(), int(local.size()), DNDS_MPI_INDEX, control.comm);
         MPI::LocalStage(control, [&]
                         {
-            for(auto *mesh:batch.members)mesh->Number(counts,inputs.size()); });
+            for(Interpolation &mesh : batch.members)mesh.Number(counts,inputs.size()); });
         using Owners = Setup::MeshPhase<&Interpolation::Emit, Setup::MeshRecords<Interpolation, Interpolation::Occurrence>>;
         using Parents = Setup::MeshPhase<&Interpolation::Resolve, Setup::PayloadRound<index, NodePeriodicBits>, &Interpolation::Finish>;
         Setup::RunMeshPhases<Owners, Parents>(batch);
@@ -515,7 +515,7 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             results.resize(inputs.size());
-            for(auto *mesh:batch.members)results[mesh->slot].emplace(std::move(*mesh->result)); });
+            for(Interpolation &mesh : batch.members)results[mesh.slot].emplace(std::move(*mesh.result)); });
         return results;
     }
 

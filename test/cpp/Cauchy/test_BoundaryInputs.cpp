@@ -573,7 +573,7 @@ TEST_CASE("Boundary migration admits ordered packet identities and validates cac
         C::Detail::BoundaryPacketRoles roles{0, 1, 0, 1, 0};
         if (!mpi.rank)
             std::swap(roles[0], roles[1]);
-        const auto info = C::Detail::DescribeBoundaryPackets(mpi, packets, &roles);
+        const auto info = C::Detail::DescribeBoundaryPackets(mpi, packets, std::cref(roles));
         CHECK_THROWS(DNDS::MPI::AgreeGroupDescriptions(mpi, {info}));
         CHECK(transfer.Records().size() == before);
     }
@@ -660,7 +660,7 @@ TEST_CASE("Boundary packet migration combines reversed groups and retries a reje
     }
     C::Detail::BoundaryPacketRoles roles{0, 1, 0, 1, 0};
     if (groups[1])
-        groups[1]->roles = &roles;
+        groups[1]->roles.Emplace(roles);
     if (mpi.size > 1)
     {
         if (mpi.rank == 0)
@@ -688,7 +688,7 @@ TEST_CASE("Boundary packet migration combines reversed groups and retries a reje
     if (targets[1])
     {
         select(1, *targets[1]);
-        groups[1]->roles = &roles;
+        groups[1]->roles.Emplace(roles);
     }
     Group::Transfer(control, groups);
     for (auto slot : placement.LocalDomains())

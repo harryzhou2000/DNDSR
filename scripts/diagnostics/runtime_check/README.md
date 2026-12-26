@@ -37,6 +37,119 @@ return 2. Stock compiler warnings remain separate. The
 examples. CTest checks the rule and exact location of each finding and
 rejects unexpected findings elsewhere in the fixture.
 
+## Raw pointers in host C++ interfaces
+
+`dnds-pointer-check` is a separate optional LibTooling executable. It checks
+host fields, static members, namespace and file variables, function and
+method parameters, and return types. It also inspects lambda signatures. The default report includes bare
+object, buffer and function pointers, including C callbacks passed to C++
+APIs. A required synchronous borrow should ordinarily be a reference. A
+nullable borrow can use `OptionalRef<T>` and a buffer with known length can
+use `SpanView<T>`. None of these borrows retains storage for a queued task.
+Use an owning handle for state that survives the call.
+
+Build it in the standalone tool directory configured above. From the DNDSR
+root, the following commands exercise the self-contained fixtures, collect
+an advisory inventory and enforce a narrow contract on selected headers.
+
+```bash
+cmake --build "$tool_build" --target dnds-pointer-check
+ctest --test-dir "$tool_build" -R '^pointer_check_contracts$' --no-tests=error --output-on-failure
+"$tool_build/dnds-pointer-check" --scope=src -p "$host_build" \
+    src/Cauchy/Core/Domain_Migration.cpp src/Cauchy/IO/Domain_CheckpointRead.cpp
+"$tool_build/dnds-pointer-check" --fail-on-findings --container-only --top-level \
+    --scope=src/Geom/Setup/PartitionRows.hpp --scope=src/Geom/Setup/PartitionOrder.hpp \
+    -p "$host_build" src/Cauchy/Core/Domain_Migration.cpp
+```
+
+The level 2 host job runs the first command below. It rejects unannotated
+raw pointers in the Geom setup declarations seen from three migration
+entries and container pointers in selected native solver, mesh and algebra
+entries. Removing coverage of a required setup header fails the job.
+The second command checks container pointers in the production modules
+across the CPU source database. Add `--since REV` to reject other raw
+pointers on new lines under `src`, including parsed untracked files.
+An unparsed header or a CUDA-only instantiation is outside this check.
+
+```bash
+export CPLUS_INCLUDE_PATH="$(mpicxx --showme:incdirs | tr ' ' ':')${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+python3 scripts/diagnostics/runtime_check/check_pointers.py --checker "$tool_build/dnds-pointer-check" --database "$host_build" --ci
+python3 scripts/diagnostics/runtime_check/check_pointers.py --checker "$tool_build/dnds-pointer-check" --database "$host_build" --jobs 8
+```
+
+For a wider inventory, supply more source files from the compilation
+database. The checker reports declarations seen through these translation
+units, including project headers. It cannot check an unparsed file. When
+scanning in batches, preserve each exit code and remove duplicate records
+across batches before counting. A failed parse leaves that batch incomplete.
+
+| Option | Effect |
+| --- | --- |
+| `--container-only` | Flag pointers to `DNDS::Runtime::ArrayHandle` and `ArrayPairHandle` (including `Array` and `ArrayPair`), standard sequence and associative containers, strings and container adaptors. |
+| `--top-level` | Check the declared type after desugaring and removing references. Skip nested elements. Combined with `--container-only`, this catches `const std::vector<int> *` and `Array<T> *const &`, while leaving collections of pointers to the wider report. |
+| `--unique-sites` | Collapse repeated instantiations by source location, role, parameter number and unqualified declaration name. Keep the first failing type. All instantiations are still checked. |
+| `--locals` | Include explicit local variable declarations, including deduced pointer types. |
+| `--scope=path` | Restrict the report to one file or directory tree, resolved from the invoking directory. Repeat for several scopes. Each scope must contribute at least one inspected declaration. |
+| `--fail-on-findings` | Exit 1 if any unsuppressed finding remains. A completed advisory report exits 0. Invalid inputs, missing scope coverage or compiler failures exit 2. |
+
+Aliases are resolved by Clang. A pointer hidden behind a typedef or a
+template alias is still a pointer. Unless `--top-level` is set, the checker
+also examines built-in array elements and type arguments inside the listed
+containers and standard `optional`, `pair`, `tuple`, `variant` and
+`reference_wrapper`. It follows argument and result types in `std::function`
+and C-style callbacks. A callback with several pointer arguments generates
+a single finding for the declaration carrying the signature. The checker
+visits template definitions and instantiations
+visible to Clang. A specialization can introduce a finding at a previously
+generic declaration. Each `POINTER` line gives the file, line, column, API
+role, qualified name and type, with canonical spelling when different.
+Identical locations and API names are reported once per invocation. Distinct
+specializations can share a source location. Count unique source locations
+when estimating edits. Macro-generated members and formals count at each
+expansion site. Use `--unique-sites` to suppress repeated specializations
+without losing declarations whose pointer type arises only at instantiation.
+
+### Narrow exceptions
+
+Exceptions must explain the ABI, raw buffer or low-level contract at the
+individual declaration. Keep a Clang-only annotation behind a portability
+guard when the source also builds with other compilers. For example, a
+callback signature required by an external library can be documented on
+its parameter.
+
+```cpp
+void Register(
+#if defined(__clang__) && !defined(__CUDACC__)
+    [[clang::annotate("dnds_raw_pointer:abi:signature mandated by the C event provider")]]
+#endif
+    void (*callback)(int));
+```
+
+The syntax is `dnds_raw_pointer:<category>:<reason>`. Accepted categories
+are `abi`, `buffer` and `low-level`. A blank reason or unknown category
+leaves the finding active. Each accepted exception prints an `EXEMPT`
+record for review. A function annotation covers its result only. Apply
+parameter or field annotations individually. Putting an annotation on an
+alias, class or enclosing namespace gives its users no exemption.
+
+### Coverage limits
+
+1. The checker skips system headers and directories named `external`,
+   `third_party`, `third-party`, `vendor` or `generated`. Locations are
+   macro expansion sites. Compiler-generated declarations, C translation
+   units, C-linkage APIs, CUDA kernels and device-only declarations are outside
+   this rule. Host/device functions remain in scope when parsed by Clang.
+   The CUDA fixture needs no toolkit or GPU.
+2. This is a declaration check. It does not trace pointer arithmetic, casts,
+   lifetimes, captures or expression-level escapes. Pointer-to-member
+   types and arbitrary wrapper internals are outside the rule. Types remaining
+   dependent until an unavailable specialization cannot be resolved.
+3. A passing scoped run covers only the selected declarations in the active
+   preprocessing configuration. The tool does not verify that Clang used the
+   intended source command or that every file under a directory was compiled.
+   Inspect the compilation database and parse diagnostics before claiming
+   module coverage.
+
 ## Interpreting findings
 
 | Rule suffix after `dnds-` | What to check |
@@ -196,7 +309,7 @@ order and completion separately from the local call graph.
 ## Strict host communication check
 
 The hosted full-test CI lane (level 2) runs the communication fixtures
-and checks an annotated Geom entry and four Cauchy helpers in the
+and checks an annotated Geom entry and six Cauchy helpers in the
 configured CPU build. The
 [assembler support predicate](../../../src/Geom/Transition/NativeMeshAssembler.cpp)
 decides whether each mesh needs a node relation. The
@@ -206,6 +319,8 @@ the five-component flow kernel's compilation command. It selects
 `PressureRatioWeight`, `BlendFluxValue`, `NeedsPressureBounds` and
 `UsesDESDissipation` explicitly in their shared headers. These
 pointwise pressure and flux policy functions must remain local.
+The limited reconstruction command also checks the pass decisions
+`NeedsBranches` and `Temporal` in `LimitedVRInternal.hpp`.
 The gate covers only the selected definitions and their callees.
 Other annotations and CUDA remain under
 review. The solver and self-hosted test jobs need no LLVM development tools.

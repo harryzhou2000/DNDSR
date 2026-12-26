@@ -623,7 +623,8 @@ namespace DNDS::Cauchy
                 data->AttachExecution(input.context,input.settings);
                 if(!input.settings.rankLocalLinear)
                     independent[k].emplace(LinearPreparation::Input{data->discrete,data->problem,input.state,
-                        NonlinearDetail::ResolveLinear(data->settings),data->LinearPolicy(input.settings.execution.overlap)});
+                        NonlinearDetail::ResolveLinear(data->settings),data->LinearPolicy(input.settings.execution.overlap),
+                        input.settings.coordinatedLinear});
                 result[k].reset(new NonlinearSolver(std::move(data)));
             } }, "implicit allocation or initial mean validation failed on another rank");
         // Combined rank systems build their linear operator only after all
@@ -1334,12 +1335,16 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         return *_data->nonlinearState;
     }
-    void NonlinearSolver::RestoreState(const NonlinearSolveState &state)
+    void NonlinearSolver::ValidateRestoreState(const NonlinearSolveState &state) const
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");
-        const auto validated = NonlinearSolveState::FromJson(state.ToJson());
-        DNDS_check_throw_info(validated.convergenceComponents == _data->settings.residualComponents,
+        DNDS_check_throw_info(state.convergenceComponents == _data->settings.residualComponents,
                               "restored nonlinear convergence components differ from current solver");
+    }
+    void NonlinearSolver::RestoreState(const NonlinearSolveState &state)
+    {
+        const auto validated = NonlinearSolveState::FromJson(state.ToJson());
+        ValidateRestoreState(validated);
         *_data->nonlinearState = validated;
     }
     void NonlinearSolver::BindControllerState(NonlinearSolveControl &control)

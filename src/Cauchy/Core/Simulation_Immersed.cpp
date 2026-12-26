@@ -208,7 +208,7 @@ namespace DNDS::Cauchy
     };
 
     std::vector<ImmersedLoads> HistoryBatch::ObserveImmersed(Domain &domain, const std::vector<std::optional<index>> &bodies,
-                                                             std::vector<ImmersedSiteObservation> *rows)
+                                                             OptionalRef<std::vector<ImmersedSiteObservation>> rows)
     {
         const auto &fv = domain.Discretization();
         const ImmersedLoadBatch batch(fv.Metrics().Communication(), bodies, rows);
@@ -317,12 +317,12 @@ namespace DNDS::Cauchy
             std::vector<std::optional<index>> bodies;
             for (const auto &body : wall.bodies)
                 bodies.emplace_back(body.surface.Body());
-            ObserveImmersed(domain, bodies, &rows);
+            ObserveImmersed(domain, bodies, std::ref(rows));
         }
         else
         {
             if (!fv->Settings().immersedWall.Reconstructed())
-                wall.Measure(geometry, state->CoupledField().Owned(), time, {}, &rows);
+                wall.Measure(geometry, state->CoupledField().Owned(), time, {}, std::ref(rows));
             else
             {
                 auto *work = domain._execution.workspace.get();
@@ -345,7 +345,7 @@ namespace DNDS::Cauchy
                 else if (work->immersedColumns)
                     RefreshStations(domain._execution.Context(), *work, mean.Owned());
                 ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, work->immersedColumns.get(),
-                                                      domain._execution.ComputeStream().Context(), &rows);
+                                                      domain._execution.ComputeStream().Context(), std::ref(rows));
             }
         }
         const auto stages = wall.At(time, context);

@@ -80,6 +80,12 @@ namespace DNDS::Cauchy
                               "empty internal checkpoint candidate");
         return _data->candidate->trialEpoch;
     }
+    real Domain::InternalCheckpointCandidate::TrialDt() const
+    {
+        DNDS_check_throw_info(_data && _data->candidate,
+                              "empty internal checkpoint candidate");
+        return _data->candidate->trialDt;
+    }
 
     MPI_Comm Domain::Communicator() const
     {

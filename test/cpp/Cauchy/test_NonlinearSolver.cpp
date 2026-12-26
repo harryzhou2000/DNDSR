@@ -59,6 +59,36 @@ static C::NonlinearSolver MakeSolver(const C::FiniteVolume &fv, C::EquationDofs 
             A::ComponentSelection(state.ComponentNumber(),
                                   state.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(settings.equation.system == "incompressibleACM")))};
 }
+TEST_CASE("A standalone residual callback cannot run inside a coordinated nonlinear group")
+{
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    C::NonlinearSolveSetup setup(C::ImplicitSettings{}, schema, mpi.rank, "singleStageImplicit", {});
+    int calls = 0;
+    C::NonlinearProblem problem;
+    problem.evaluate = [&]
+    { ++calls; };
+    problem.measure = [](auto &) {};
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    problem.advanceStage = [](int, auto &, bool) {};
+    auto first = C::NonlinearSession::Prepare(setup, 0, problem);
+    auto second = C::NonlinearSession::Prepare(setup, 0, problem);
+    C::NonlinearSolveGroup group;
+    group.policy = setup.policy;
+    group.communication = R::CommunicationContext::Duplicate(mpi.comm);
+    if (!mpi.rank)
+        group.domains.emplace_back(first);
+    CHECK_THROWS_WITH_AS(C::SolveNonlinearGroup(group), doctest::Contains("coordinated residuals"), std::exception);
+    // An invalid custom policy cannot bypass the guard via the session.
+    group.communication.reset();
+    group.domains = {first, second};
+    group.BeginIteration();
+    CHECK_THROWS(group.ObserveAll());
+    CHECK_THROWS(first.Observe());
+    CHECK_THROWS(second.SubmitObservation());
+    CHECK(calls == 0);
+}
+
 TEST_CASE("Checked nonlinear entry agrees iteration bounds and local rejection together")
 {
     C::NonlinearSolveGroup group;
@@ -125,7 +155,7 @@ TEST_CASE("A checked gradient rejection retires the posted mean halo before retr
     C::RankExecution rank(R::Device::Host(), 0, true);
     C::SpatialBatch batch(rank, fv);
     std::vector<C::SpectralInput> inputs;
-    inputs.push_back({fv, state.NumericAlias(), values, nullptr, &gradients, {}, {}, 0});
+    inputs.push_back({fv, state.NumericAlias(), values, {}, std::ref(gradients), {}, {}, 0});
     // The immutable mean routes remain valid. Only the later gradient
     // producer on rank zero sees a replaced workspace.
     const auto fields = gradients.fields;

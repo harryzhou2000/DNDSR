@@ -70,10 +70,10 @@ namespace DNDS::Geom
             std::string description = !registry._communication || registry._communication->ChecksCollectivePreflight()
                                           ? "checked/"
                                           : "local/";
-            for (const auto *list : {&registered, &relations})
+            for (const auto list : {std::cref(registered), std::cref(relations)})
             {
                 description += "|";
-                for (const auto &kind : *list)
+                for (const auto &kind : list.get())
                 {
                     const auto signature = kind.Signature();
                     description += std::to_string(signature.size()) + ":" + signature;
@@ -226,18 +226,18 @@ namespace DNDS::Geom
             }
             packet.assign(size_t(total), INT_MAX);
             std::set<const AdjacencyRegistry *> registries;
-            for (auto *mesh : batch.members)
+            for (Publication &mesh : batch.members)
             {
-                DNDS_check_throw_info(registries.insert(&mesh->registry).second,
+                DNDS_check_throw_info(registries.insert(&mesh.registry).second,
                                       "ghost publications cannot share mutable registry scratch between slots");
-                if (!mesh->relations.empty()) mesh->Candidates(packet.data() + widths[mesh->slot]);
+                if (!mesh.relations.empty()) mesh.Candidates(packet.data() + widths[mesh.slot]);
             } });
         if (!packet.empty())
             MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<int>{packet.data(), packet.size()}, control.comm);
         MPI::LocalStage(control, [&]
                         {
-            for (auto *mesh : batch.members)
-                if (!mesh->relations.empty()) mesh->Select(packet.data() + widths[mesh->slot]); });
+            for (Publication &mesh : batch.members)
+                if (!mesh.relations.empty()) mesh.Select(packet.data() + widths[mesh.slot]); });
         using Requests = Setup::MeshPhase<&Publication::Request, Setup::MeshRecords<Publication>>;
         using Values = Setup::MeshPhase<&Publication::PrepareColumns, Setup::PayloadRound<index>, &Publication::Finish>;
         Setup::RunMeshPhases<Requests, Values>(batch);
@@ -246,11 +246,11 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             result.resize(inputs.size());
-            for (auto *mesh : batch.members)
+            for (Publication &mesh : batch.members)
             {
-                result[mesh->slot] = std::move(mesh->result);
-                if (auto *lists = inputs[mesh->slot]->pushLists)
-                    *lists = std::move(mesh->routes);
+                result[mesh.slot] = std::move(mesh.result);
+                if (auto lists = inputs[mesh.slot]->pushLists)
+                    *lists = std::move(mesh.routes);
             } });
         return result;
     }
@@ -266,7 +266,7 @@ namespace DNDS::Geom
     AdjacencyGhostPublication AdjacencyRegistry::BuildGhosted(const GhostResult &discovery,
                                                               const std::vector<AdjacencyDescriptor> &payloads) const
     {
-        auto results = PublishBatch(_mpi, _communication, {PublicationInput{*this, discovery, &payloads}});
+        auto results = PublishBatch(_mpi, _communication, {PublicationInput{*this, discovery, std::cref(payloads)}});
         auto &result = results.front();
         std::vector<EntityKind> kinds;
         for (const auto &[kind, space] : result.spaces)

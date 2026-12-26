@@ -187,14 +187,13 @@ namespace DNDS::Cauchy
         if (!work.deviceJacobian)
             work.deviceJacobian = std::make_shared<Workspace::DeviceJacobianData>(_data, n, stream.Context());
         const auto scratch = work.deviceJacobian;
-        const R::Array<real> *inputOwned = &field.Owned(), *inputGhost = &field.Ghost();
         if (scratch->inputOwned)
         {
-            scratch->inputOwned->Refresh(engine, stream, *inputOwned);
-            scratch->inputGhost->Refresh(engine, stream, *inputGhost);
-            inputOwned = &scratch->inputOwned->Values();
-            inputGhost = &scratch->inputGhost->Values();
+            scratch->inputOwned->Refresh(engine, stream, field.Owned());
+            scratch->inputGhost->Refresh(engine, stream, field.Ghost());
         }
+        const auto &inputOwned = scratch->inputOwned ? scratch->inputOwned->Values() : field.Owned();
+        const auto &inputGhost = scratch->inputOwned ? scratch->inputGhost->Values() : field.Ghost();
         const auto slot = scratch->Acquire(controls.roeDissipation);
         auto &values = slot->values;
         const auto cells = R::RowSelectionShape::AllRows(owned);
@@ -212,7 +211,7 @@ namespace DNDS::Cauchy
                         { CUDA::ClearNumericalStatus(context, result); }, R::WriteAs<R::FixedRows<1>>(scratch->result));
         R::SubmitArrays(engine, stream, [scratch, gas = physics.gas](R::ExecutionContext context, auto owned, auto ghost, auto means, auto p, auto dp, auto status)
                         { scratch->metric.VisitCells([&](auto cells)
-                                                     { CUDA::FreezeJacobianMeans(context, cells, gas, owned, ghost, means, p, dp, status); }); }, R::ReadAs<R::UniformTableRows>(*inputOwned), R::ReadAs<R::UniformTableRows>(*inputGhost), R::WriteAs<R::UniformTableRows>(values.means), R::WriteAs<R::TableRows>(values.pressure), R::WriteAs<R::TableRows>(values.pressureDerivative), R::WriteAs<R::FixedRows<1>>(scratch->meansStatus));
+                                                     { CUDA::FreezeJacobianMeans(context, cells, gas, owned, ghost, means, p, dp, status); }); }, R::ReadAs<R::UniformTableRows>(inputOwned), R::ReadAs<R::UniformTableRows>(inputGhost), R::WriteAs<R::UniformTableRows>(values.means), R::WriteAs<R::TableRows>(values.pressure), R::WriteAs<R::TableRows>(values.pressureDerivative), R::WriteAs<R::FixedRows<1>>(scratch->meansStatus));
         scratch->AppendStatus(engine, stream, scratch->meansStatus);
         R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto input, auto output)
                         { Algebra::ApplyRowViews(context, Algebra::PointwiseOperation::Copy, output.DynamicView(), input.DynamicView()); }, R::ReadAs<R::TableRows>(*auxiliary.faceSpectralRadius), R::WriteAs<R::TableRows>(values.radius));

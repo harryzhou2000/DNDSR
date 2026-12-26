@@ -54,9 +54,16 @@ def main():
             'FluxKernelPolicy::NeedsPressureBounds': 'FiniteVolumeKernelPolicy.hpp',
             'FluxKernelPolicy::UsesDESDissipation': 'FiniteVolumeKernelPolicy.hpp',
         }
-        return check_unit(args, commands, directory / 'CPU/FiniteVolumeRHSKernels_Flow5.cpp', namespace,
-                          {namespace + key: directory / path for key, path in helpers.items()},
-                          ['--additional-root=' + key for key in helpers])
+        result = check_unit(args, commands, directory / 'CPU/FiniteVolumeRHSKernels_Flow5.cpp', namespace,
+                            {namespace + key: directory / path for key, path in helpers.items()},
+                            ['--additional-root=' + key for key in helpers])
+        if result:
+            return result
+        namespace = 'DNDS::Cauchy::FiniteVolume::LimitedVRWorkspace::Pass::'
+        decisions = ('NeedsBranches', 'Temporal')
+        return check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
+                          {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
+                          ['--additional-root=::Pass::' + key for key in decisions])
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))
 

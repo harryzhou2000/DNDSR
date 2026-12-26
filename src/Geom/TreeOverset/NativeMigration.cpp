@@ -83,10 +83,10 @@ namespace DNDS::Geom::TreeOverset
     std::vector<NativeMigrationResult> PrepareNativeMigrations(
         const std::shared_ptr<Runtime::CommunicationContext> &coupling, const std::vector<NativeMigrationInput> &inputs,
         const std::function<void(const char *)> &checkpoint, int ghostLayers,
-        std::vector<Runtime::RowTransferPlan> *cellRoutes)
+        OptionalRef<std::vector<Runtime::RowTransferPlan>> cellRoutes)
     {
         DNDS_check_throw_info(coupling, "native overset migration requires a coupling context");
-        auto results = Membership(coupling, inputs, ghostLayers, cellRoutes != nullptr);
+        auto results = Membership(coupling, inputs, ghostLayers, bool(cellRoutes));
         const MPIInfo mpi(coupling->Communicator());
         std::vector<Lane> lanes(inputs.size());
         std::vector<uint64_t> moved(inputs.size());

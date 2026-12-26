@@ -633,7 +633,7 @@ namespace DNDS::Geom::TreeOverset
                         requests.push_back({body,foreground[body].mesh,foreground[body].fields,targets[body]});
                     } });
                 auto migrated = PrepareNativeMigrations(context, requests, {}, settings.ghostLayers,
-                                                        source ? &prepared._foregroundMigration : nullptr);
+                                                        source ? OptionalRef(prepared._foregroundMigration) : nullptr);
                 for (size_t body = 0; body < foreground.size(); ++body)
                 {
                     foreground[body].mesh = std::move(migrated[body].mesh);

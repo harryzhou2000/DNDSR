@@ -170,8 +170,8 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             result.resize(inputs.size());
-            for (auto *lane : batch.members)
-                result[lane->slot] = std::move(lane->result); });
+            for (Inversion &lane : batch.members)
+                result[lane.slot] = std::move(lane.result); });
         return result;
     }
 

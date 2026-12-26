@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Core/StepResult.hpp"
 #include "Cauchy/Core/TimeStageValues.hpp"
 #include "Cauchy/Core/DomainComponents.hpp"
@@ -59,7 +61,7 @@ namespace DNDS::Cauchy
         bool EndpointTraceCurrent() const;
         /// Rank-local reporting. The optional profile requests the density
         /// oracle on the same state as the thermodynamic extrema.
-        void SampleHistory(HistorySample &, bool bounds, const DomainSettings *profile);
+        void SampleHistory(HistorySample &, bool bounds, OptionalRef<const DomainSettings> profile);
         std::vector<real> LocalStateBounds(bool trial);
         std::vector<BoundaryFluxIntegral> LocalBoundaryFluxes(const std::vector<int> &zones);
         void PublishEndpointFlux();
@@ -223,6 +225,7 @@ namespace DNDS::Cauchy
             InternalCheckpointCandidate &operator=(const InternalCheckpointCandidate &) = delete;
             ~InternalCheckpointCandidate();
             StateEpoch TrialEpoch() const;
+            real TrialDt() const;
         };
         /// Existing domain communicator; no duplication or ownership transfer.
         MPI_Comm Communicator() const;

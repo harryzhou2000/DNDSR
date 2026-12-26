@@ -386,7 +386,7 @@ namespace DNDS::Geom::Cartesian
                     location[axis] = uint32_t(q[axis] * tree.Topology().LatticeSize());
                 }
                 if (tree.Directory().Owner(tree.Codec().Encode(location)) == tree.Rank())
-                    data->quadrature.push_back(slot); }, supportSides, envelopes.empty() ? nullptr : &envelopes);
+                    data->quadrature.push_back(slot); }, supportSides, envelopes.empty() ? nullptr : OptionalRef(envelopes));
         context->Preflight(MPI::AllreduceValue<MPI::Reduction::Sum>(index(data->quadrature.size()), context->Communicator()) == description.primitives, "missing or duplicate physical wall quadrature ownership");
         context->LocalStage([&]
                             {

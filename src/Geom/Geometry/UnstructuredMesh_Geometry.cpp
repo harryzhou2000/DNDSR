@@ -1,4 +1,4 @@
-#include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "Geom/Geometry/MeshEdit.hpp"
 #include "Geom/Geometry/DetachedGeometry.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
@@ -47,17 +47,29 @@ namespace DNDS::Geom
         CheckCollectiveMutationAvailable(checks);
         std::shared_ptr<UnstructuredMeshState> next;
         FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                        {
-            sourceStamp.Validate();
-            DNDS_check_throw_info(_nativeState.HasValue() && prepared, "native geometry publication requires source and destination");
-            prepared->Validate();
-            next = std::shared_ptr<UnstructuredMeshState>(new UnstructuredMeshState(*prepared)); });
-        MeshMutationToken mutation(this, versions, changes);
-        // No fallible array construction remains; bind post-commit generations
+                                        { next = MeshEdit::PrepareGeometry(*this, prepared, sourceStamp); });
+        MeshEdit::CommitGeometry(*this, std::move(next), changes);
+    }
+
+    std::shared_ptr<UnstructuredMeshState> MeshEdit::PrepareGeometry(
+        const UnstructuredMesh &mesh, const std::shared_ptr<const UnstructuredMeshState> &prepared,
+        const Runtime::VersionStamp &stamp)
+    {
+        stamp.Validate();
+        DNDS_check_throw_info(mesh.HasNativeState() && prepared, "native geometry publication requires source and destination");
+        DNDS_check_throw_info(mesh.versions.CanMutate(), "mesh geometry publication blocked by a reader, writer or failed transition");
+        prepared->Validate();
+        return std::shared_ptr<UnstructuredMeshState>(new UnstructuredMeshState(*prepared));
+    }
+
+    void MeshEdit::CommitGeometry(UnstructuredMesh &mesh, std::shared_ptr<UnstructuredMeshState> next, Runtime::Change changes)
+    {
+        MeshMutationToken mutation(&mesh, mesh.versions, changes);
+        // No fallible array construction remains. Bind post-commit generations
         // and swap handles before releasing the writer lock via Commit().
-        next->BindPreparedEpoch(versions, mutation.Underlying());
-        _nativeState.Store(std::move(next));
-        _nativeSmoothing.Reset();
+        next->BindPreparedEpoch(mesh.versions, mutation.Underlying());
+        mesh._nativeState.Store(std::move(next));
+        mesh._nativeSmoothing.Reset();
         mutation.Commit();
     }
 

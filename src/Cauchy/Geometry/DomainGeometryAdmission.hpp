@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "DNDS/MPI/MPI.hpp"
 #include <vector>
 
@@ -11,12 +13,12 @@ namespace DNDS::Cauchy
     class PreparedDomainGeometry;
 
     /// The controller supplies one slot per domain in previously agreed
-    /// placement order. A nonmember supplies a null source.
+    /// placement order. A nonmember supplies an empty source.
     /// A masked domain may have empty owners, but must have positive global
     /// active volume. A fitted RANS domain needs nodal samples on every member.
     struct DomainActivityInput
     {
-        const PreparedDomainGeometry *source = nullptr;
+        OptionalRef<const PreparedDomainGeometry> source;
         bool rans = false;
         bool collectiveChecks = true;
     };

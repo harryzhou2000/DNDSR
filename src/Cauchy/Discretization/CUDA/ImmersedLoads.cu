@@ -30,7 +30,7 @@ namespace DNDS::Cauchy::WallLoad
                 rows(i, 0) = Evaluate(input, i);
         }
     }
-    Partial EvaluateDevice(Runtime::ExecutionContext where, const Input &input, std::vector<Partial> *captured)
+    Partial EvaluateDevice(Runtime::ExecutionContext where, const Input &input, OptionalRef<std::vector<Partial>> captured)
     {
         if (captured)
             captured->clear();

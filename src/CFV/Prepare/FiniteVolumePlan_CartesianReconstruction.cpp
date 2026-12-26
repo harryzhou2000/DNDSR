@@ -1,4 +1,9 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/CartesianOperatorPreparation.hpp"
+#include "CFV/Detail/InverseSummaries.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
 #include "DNDS/Core/Permutation.hpp"
@@ -13,29 +18,62 @@ namespace DNDS::CFV
     {
         auto stage = progress.Stage("VR/CartesianSharedTemplates");
         const auto communication = metrics.Communication();
+        using Preparation = Detail::CartesianOperatorPreparation;
+        Preparation::VR request{std::move(settings), capabilities, packRaw};
+        std::string controls;
+        communication->LocalStage([&]
+                                  { controls = Preparation::DescribeVR(metrics, request); });
+        Geom::Setup::AgreeControl(communication, controls);
         std::shared_ptr<Detail::ReconstructionData> data;
+        Detail::InverseSummaries summaries;
         communication->LocalStage([&]
                                   {
-            metrics.Validate();
-            if (const auto &wall = metrics._data->options.immersed)
+            data = Preparation::AssembleVR(metrics, request);
+            if (capabilities.inverseDiagnostics)
             {
-                DNDS_check_throw_info(!metrics.Axisymmetric() && capabilities.sweeps, "immersed reconstruction requires Cartesian sweeps");
-                for (const auto &[zone,bc] : wall->zones)
-                    settings.boundaryZoneWeights[zone] = {0,0,0,0};
-            }
-            settings.Validate();
-            DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
-                                  "Cartesian reconstruction requires matching cell/face quadrature orders"); });
-        // Exact agreement precedes publication and every transfer; valid but
-        // different rules/weights on adjacent ranks cannot silently coexist.
-        nlohmann::ordered_json controls;
-        communication->LocalStage([&]
-                                  { controls = settings; controls["capabilities"] = capabilities.Mask(); controls["pack_raw_on_host"] = packRaw; });
-        Geom::Setup::AgreeControl(communication, controls.dump());
-        communication->LocalStage([&]
-                                  { std::visit([&](const auto &geometry)
-                                               {
+                summaries.Prepare(1);
+                summaries.Add(0, data->inverseDiagnostics);
+            } });
+        summaries.Reduce(communication->Communicator());
+        return VariationalReconstructionPlan(std::move(data));
+    }
+}
+
+namespace DNDS::CFV::Detail
+{
+    namespace R = Runtime;
+    std::string CartesianOperatorPreparation::DescribeVR(const FiniteVolumePlan &metrics, VR &request)
+    {
+        metrics.Validate();
+        auto &settings = request.settings;
+        if (const auto &wall = metrics._data->options.immersed)
+        {
+            DNDS_check_throw_info(!metrics.Axisymmetric() && request.capabilities.sweeps, "immersed reconstruction requires Cartesian sweeps");
+            for (const auto &[zone, bc] : wall->zones)
+                settings.boundaryZoneWeights[zone] = {0, 0, 0, 0};
+        }
+        settings.Validate();
+        DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == R::Device::Host(),
+                              "prepare Cartesian reconstruction on the host");
+        DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
+                              "Cartesian reconstruction requires matching cell/face quadrature orders");
+        DNDS_check_throw_info(!request.rebuild || request.rebuild->IsCartesian(), "invalid Cartesian VR transfer");
+        nlohmann::ordered_json controls = settings;
+        controls["capabilities"] = request.capabilities.Mask();
+        controls["pack_raw_on_host"] = request.packRawMatricesOnHost;
+        controls["rebuild"] = bool(request.rebuild);
+        return controls.dump();
+    }
+
+    std::shared_ptr<ReconstructionData> CartesianOperatorPreparation::AssembleVR(
+        const FiniteVolumePlan &metrics, const VR &request)
+    {
+        const auto &settings = request.settings;
+        const auto capabilities = request.capabilities;
+        const bool packRaw = request.packRawMatricesOnHost;
+        std::shared_ptr<ReconstructionData> data;
+        std::visit([&](const auto &geometry)
+                   {
                 using Geometry = std::decay_t<decltype(geometry)>;
                 if constexpr (!std::is_same_v<Geometry, Detail::UnstructuredFiniteVolumeData>)
                 {
@@ -202,24 +240,77 @@ namespace DNDS::CFV
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
                     if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap)
                         Detail::PrepareCartesianLaunchDescriptor(metrics, *payload, R::ExecutionContext::Host());
-                } }, metrics._data->payload); });
-        if (capabilities.inverseDiagnostics)
-        {
-            auto &summary = data->inverseDiagnostics;
-            index local[]{summary.cells, summary.filteredCells, summary.discardedModes, summary.rankZeroCells}, global[4]{};
-            const auto comm = metrics.Communicator();
-            MPI::Allreduce(local, global, 4, DNDS_MPI_INDEX, MPI_SUM, comm);
-            real condition = 0;
-            MPI::Allreduce(&summary.maxCondition, &condition, 1, DNDS_MPI_REAL, MPI_MAX, comm);
-            const index candidate = summary.maxCondition == condition && summary.maxConditionCell != UnInitIndex ? summary.maxConditionCell : INT64_MAX;
-            index globalCell = INT64_MAX;
-            MPI::Allreduce(&candidate, &globalCell, 1, DNDS_MPI_INDEX, MPI_MIN, comm);
-            std::array<index, 20> counts{};
-            MPI::Allreduce(summary.rankCounts.data(), counts.data(), int(counts.size()), DNDS_MPI_INDEX, MPI_SUM, comm);
-            summary = {global[0], global[1], global[2], global[3], condition,
-                       globalCell == INT64_MAX ? UnInitIndex : globalCell, counts};
-        }
-        return VariationalReconstructionPlan(std::move(data));
+                } }, metrics._data->payload);
+        return data;
+    }
+
+    std::vector<std::optional<CartesianOperatorPreparation::Result>> CartesianOperatorPreparation::Build(
+        const MPIInfo &control, const std::vector<std::optional<Input>> &slots)
+    {
+        // Never enter a subgroup protocol. An idle rank still contributes
+        // the neutral values to the same admission and diagnostic rounds.
+        const int count = slots.size() <= size_t(INT_MAX / 4) ? int(slots.size()) : -1;
+        std::array<int, 4> extent{count, -count, 1, 1};
+        for (const auto &slot : slots)
+            if (slot)
+            {
+                extent[2] = 0;
+                if (slot->vr && slot->vr->capabilities.inverseDiagnostics)
+                    extent[3] = 0;
+            }
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
+        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "inconsistent Cartesian operator slot counts");
+
+        std::vector<std::optional<Input>> prepared;
+        std::vector<MPI::GroupDescription> groups;
+        std::vector<std::optional<Result>> result;
+        InverseSummaries summaries;
+        MPI::LocalStage(control, [&]
+                        {
+            result.resize(slots.size());
+            if (extent[2]) return;
+            prepared.reserve(slots.size());
+            groups.resize(slots.size());
+            if (!extent[3]) summaries.Prepare(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+            {
+                auto &slot = prepared.emplace_back(slots[i]);
+                if (!slot) continue;
+                const auto &metrics = slot->metrics;
+                const auto gradient = DescribeGradient(*slot);
+                const auto vr = slot->vr ? DescribeVR(metrics, *slot->vr) : std::string{};
+                const MPIInfo group(metrics.Communicator());
+                const auto ranks = MPI::ControlRanks(group.comm, group.size, control.comm);
+                groups[i] = {group.size, group.rank == 0,
+                             nlohmann::ordered_json::array({ranks, metrics.Dimension(), gradient, vr}).dump()};
+            } }, "invalid Cartesian gradient or reconstruction inputs on another rank");
+        if (extent[2])
+            return result;
+        MPI::AgreeGroupDescriptions(control, groups);
+        MPI::LocalStage(control, [&]
+                        {
+            for (size_t i = 0; i < prepared.size(); ++i)
+                if (const auto &slot = prepared[i])
+                {
+                    const auto started = MPI_Wtime();
+                    std::optional<VariationalReconstructionPlan> reconstruction;
+                    if (const auto &vr = slot->vr)
+                    {
+                        auto stage = slot->progress.Stage("VR/CartesianSharedTemplates");
+                        if (vr->rebuild)
+                            vr->rebuild->Record("CFV/Cartesian/VR/operators", 0, false,
+                                                "rebuild bounded shared template palette for destination incidence classes");
+                        auto data = AssembleVR(slot->metrics, *vr);
+                        if (vr->capabilities.inverseDiagnostics)
+                            summaries.Add(i, data->inverseDiagnostics);
+                        reconstruction.emplace(VariationalReconstructionPlan(std::move(data)));
+                    }
+                    auto stage = slot->progress.Stage("FV/CartesianGradientTemplates");
+                    result[i].emplace(Result{AssembleGradient(*slot), std::move(reconstruction)});
+                    if (slot->seconds) *slot->seconds += MPI_Wtime() - started;
+                } }, "Cartesian operator construction failed on another rank");
+        summaries.Reduce(control.comm);
+        return result;
     }
 }
 

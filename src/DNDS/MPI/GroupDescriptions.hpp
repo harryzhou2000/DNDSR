@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/MPI/MPI.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <algorithm>
 #include <limits>
@@ -32,7 +33,7 @@ namespace DNDS::MPI
     /// for cross-group protocols, to every participant on control.
     /// Otherwise require byte-for-byte agreement of all members.
     inline void ExchangeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups,
-                                          std::vector<std::string> *destination,
+                                          OptionalRef<std::vector<std::string>> destination,
                                           GroupAudience audience = GroupAudience::Members)
     {
         if (groups.empty())
@@ -95,14 +96,14 @@ namespace DNDS::MPI
 
     inline void AgreeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups)
     {
-        ExchangeGroupDescriptions(control, groups, nullptr);
+        ExchangeGroupDescriptions(control, groups, {});
     }
 
     inline std::vector<std::string> PublishGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups,
                                                              GroupAudience audience = GroupAudience::Members)
     {
         std::vector<std::string> result;
-        ExchangeGroupDescriptions(control, groups, &result, audience);
+        ExchangeGroupDescriptions(control, groups, std::ref(result), audience);
         return result;
     }
 }

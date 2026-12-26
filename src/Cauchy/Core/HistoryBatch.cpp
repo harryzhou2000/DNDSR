@@ -5,22 +5,22 @@
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     struct HistoryBatch::Slot
     {
-        Domain *domain = nullptr;
-        const DomainSettings *settings = nullptr;
-        const std::vector<int> *fluxes = nullptr;
+        OptionalRef<Domain> domain;
+        OptionalRef<const DomainSettings> profile;
+        OptionalRef<const std::vector<int>> fluxes;
         std::vector<int> fitted;
         std::vector<std::optional<index>> bodies;
-        bool endpoint = false, analytic = false;
-        explicit Slot(Domain *d = nullptr) : domain(d), endpoint(d != nullptr) {}
-        Slot(Domain &d, const DomainSettings &s, const std::vector<int> &zones, const std::vector<int> *integrals)
-            : domain(&d), settings(&s), fluxes(integrals)
+        bool endpoint = false;
+        Slot() = default;
+        explicit Slot(Domain &d) : domain(d), endpoint(true) {}
+        Slot(Domain &d, const DomainSettings &s, const std::vector<int> &zones, OptionalRef<const std::vector<int>> integrals)
+            : domain(d), fluxes(integrals)
         {
             const auto &wall = d.Discretization().PreparedGeometry().Immersed();
             for (int zone : zones)
@@ -32,7 +32,8 @@ namespace DNDS::Cauchy
                         bodies.emplace_back(body.surface.Body());
             endpoint = !d._stepClaim && (!fitted.empty() || (integrals && !integrals->empty() && d._execution.workspace->captureBoundaryFlux));
             const auto &eq = d._problem.equation;
-            analytic = !eq.IsACM() && !eq.HasMixture() && !eq.HasRANS() && s.initialProfile.kind == "isentropicVortex";
+            if (!eq.IsACM() && !eq.HasMixture() && !eq.HasRANS() && s.initialProfile.kind == "isentropicVortex")
+                profile.Emplace(s);
         }
     };
 
@@ -76,7 +77,7 @@ namespace DNDS::Cauchy
         std::vector<EndpointInput> requests;
         control.LocalStage([&]
                            {
-            Domain *producer = nullptr;
+            OptionalRef<Domain> producer;
             for (size_t i = 0; i < slots.size(); ++i)
             {
                 if (!slots[i].domain || !flags[2*i])
@@ -87,7 +88,7 @@ namespace DNDS::Cauchy
                 d._acceptedFlux.reset();
                 auto &state = d._state;
                 EquationDofOperations::Copy(d._execution.Engine(), d._execution.ComputeStream(), state.trial, state.accepted);
-                producer = &d;
+                producer.Emplace(d);
                 requests.push_back({{d.Discretization(), state.trial, *state.reconstruction, *d._execution.workspace, state.time},
                                     state.initial, !flags[2*i+1], i});
             }
@@ -101,7 +102,7 @@ namespace DNDS::Cauchy
 
     void HistoryBatch::PrepareSingle(Domain &d)
     {
-        std::vector<Slot> slots{Slot(&d)};
+        std::vector<Slot> slots{Slot(d)};
         SpatialBatch spatial(*d._execution.Context().Rank(), d.Discretization());
         Prepare(slots, d.Discretization().Reductions(), spatial);
     }
@@ -125,7 +126,7 @@ namespace DNDS::Cauchy
             for (auto i : simulation._placement.LocalDomains())
             {
                 auto &domain = *simulation._domains[i];
-                slots[i] = Slot(&domain);
+                slots[i] = Slot(domain);
                 slots[i].endpoint = NeedsFlux(domain, previous);
             }
             Prepare(slots, control, *simulation._spatialBatch);
@@ -148,7 +149,7 @@ namespace DNDS::Cauchy
         for (auto i : simulation._placement.LocalDomains())
         {
             auto &d = *simulation._domains[i];
-            slots[i] = Slot(&d);
+            slots[i] = Slot(d);
             slots[i].endpoint = !d._stepClaim && d._execution.workspace->captureBoundaryFlux;
         }
         Prepare(slots, simulation._controlReductions, *simulation._spatialBatch);
@@ -200,15 +201,17 @@ namespace DNDS::Cauchy
         // provider round across groups before capturing any local fields.
         const MPIInfo control(simulation._placement.Control());
         std::vector<Domain *> domains;
+        std::vector<OptionalRef<const FiniteVolume>> fields;
         MPI::LocalStage(control, [&]
                         {
             domains.reserve(simulation._domains.size());
+            fields.resize(simulation._domains.size());
             for (const auto &domain : simulation._domains)
-                domains.push_back(domain.get()); });
-        Geom::Setup::PrepareGroups(control, domains, [](Domain *domain)
-                                   {
-            if (domain)
-                domain->Discretization().PrepareBoundaryObservation(); }, "another domain could not prepare its boundary output");
+            {
+                if (domain) fields[domains.size()].Emplace(domain->Discretization());
+                domains.push_back(domain.get());
+            } });
+        FiniteVolume::PrepareBoundaryObservations(simulation._placement.ControlContext(), fields);
         return Capture(domains, simulation._controlReductions, deflate, staging, internal);
     }
 
@@ -227,14 +230,14 @@ namespace DNDS::Cauchy
     }
 
     std::vector<HistorySample> HistoryBatch::Accepted(Simulation &sim, const std::vector<int> &zones,
-                                                      const std::vector<std::vector<int>> &fluxZones, bool record, bool bounds, AcceptedObservation *observation)
+                                                      const std::vector<std::vector<int>> &fluxZones, bool record, bool bounds, OptionalRef<AcceptedObservation> observation)
     {
         std::vector<Slot> slots(sim._domains.size());
         const std::vector<int> none;
         for (auto i : sim._placement.LocalDomains())
         {
             auto &d = *sim._domains[i];
-            slots[i] = Slot(d, sim._config.Domains()[i].settings, record ? zones : none, record ? &fluxZones.at(i) : nullptr);
+            slots[i] = Slot(d, sim._config.Domains()[i].settings, record ? zones : none, record ? OptionalRef<const std::vector<int>>(fluxZones.at(i)) : nullptr);
             if (observation)
             {
                 slots[i].endpoint |= observation->visualization && d._execution.workspace->captureBoundaryFlux;
@@ -246,7 +249,7 @@ namespace DNDS::Cauchy
     }
 
     std::vector<HistorySample> HistoryBatch::Measure(std::vector<Slot> &slots, const NumericalReductions &control,
-                                                     SpatialBatch &spatial, bool bounds, AcceptedObservation *observation)
+                                                     SpatialBatch &spatial, bool bounds, OptionalRef<AcceptedObservation> observation)
     {
         // Capture the residual before any flux-only refresh. It belongs to
         // the last spatial evaluation, even for an accepted explicit step.
@@ -258,7 +261,7 @@ namespace DNDS::Cauchy
                 if (!slots[i].domain)
                     continue;
                 const auto &slot = slots[i];
-                slot.domain->SampleHistory(rows[i], bounds, slot.analytic ? slot.settings : nullptr);
+                slot.domain->SampleHistory(rows[i], bounds, slot.profile);
             } });
         Prepare(slots, control, spatial);
         // All endpoint consumers now see the same trace. Capture IBM sites
@@ -303,7 +306,7 @@ namespace DNDS::Cauchy
                 v[10] = std::sqrt(v[10] / v[0]);
                 v[11] /= v[0];
             }
-            else if (slots[i].analytic)
+            else if (slots[i].profile)
             {
                 const real volume = rows[i].volume;
                 DNDS_check_throw_info(std::isfinite(volume) && volume > 0, "flow error requires positive global active volume");

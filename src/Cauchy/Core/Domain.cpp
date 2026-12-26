@@ -415,7 +415,7 @@ namespace DNDS::Cauchy
                                                 _execution.ComputeStream().Context(), _execution.ChemicalWorkers(), _problem.finiteVolume.Reductions());
         _execution.stateDiagnostics->PrepareBounds();
     }
-    void Domain::SampleHistory(HistorySample &row, bool bounds, const DomainSettings *profile)
+    void Domain::SampleHistory(HistorySample &row, bool bounds, OptionalRef<const DomainSettings> profile)
     {
         auto &exec = _execution;
         exec.ComputeStream().Record().WaitHost();

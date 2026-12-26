@@ -128,6 +128,7 @@ TEST_CASE("Production single-stage policy preserves frozen/updated traces and re
                     for (const auto domain : localDomains)
                     {
                         C::NonlinearProblem problem;
+                        problem.localEvaluation = true;
                         problem.evaluate = [&]
                         {
                             CHECK(exchange.published);
@@ -332,6 +333,7 @@ TEST_CASE("A delayed provider requires every post before the common nonlinear ob
             const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
             C::NonlinearSolveSetup setup(Settings(1), schema, 0, "singleStageImplicit", {});
             C::NonlinearProblem problem;
+            problem.localEvaluation = true;
             I published = -1, consumed = 0;
             problem.evaluate = [&]
             {
@@ -425,6 +427,7 @@ TEST_CASE("Coordinated DITR policy retains idle ranks and midpoint-before-endpoi
     std::vector<std::string> order;
     std::optional<C::NonlinearSession> session;
     C::NonlinearProblem problem;
+    problem.localEvaluation = true;
     problem.evaluate = [&]
     { order.push_back("observe"); };
     problem.measure = [](auto &norms)

@@ -178,20 +178,20 @@ namespace DNDS::Geom::Cartesian
             for (int count : passes)
                 if (count > begin)
                     end = std::min(count, end);
-            std::vector<Metric *> active;
+            std::vector<std::reference_wrapper<Metric>> active;
             std::vector<Setup::EntityHaloBatch::Space> spaces;
             index ownedRows = 0, ghostRows = 0;
             MPI::LocalStage(mpi, [&]
                             {
                 spaces.resize(inputs.size());
-                for (auto *mesh : batch.members)
-                    if (mesh->source.passes > begin)
+                for (Metric &mesh : batch.members)
+                    if (mesh.source.passes > begin)
                     {
-                        spaces[mesh->slot] = {&mesh->cells, mesh->mpi.comm};
-                        mesh->ownedStart = ownedRows;
-                        mesh->ghostStart = ghostRows;
-                        ownedRows = CheckedSize::Add(ownedRows, mesh->cells.NumOwned());
-                        ghostRows = CheckedSize::Add(ghostRows, mesh->cells.NumGhost());
+                        spaces[mesh.slot] = {std::cref(mesh.cells), mesh.mpi.comm};
+                        mesh.ownedStart = ownedRows;
+                        mesh.ghostStart = ghostRows;
+                        ownedRows = CheckedSize::Add(ownedRows, mesh.cells.NumOwned());
+                        ghostRows = CheckedSize::Add(ghostRows, mesh.cells.NumGhost());
                         active.push_back(mesh);
                     } });
             auto route = Setup::EntityHaloBatch::Compile(control, spaces);
@@ -207,11 +207,11 @@ namespace DNDS::Geom::Cartesian
             for (int pass = begin; pass < end; ++pass)
             {
                 MPI::LocalStage(mpi, [&]
-                                { for (auto *mesh : active) mesh->Pack(packed); });
+                                { for (Metric &mesh : active) mesh.Pack(packed); });
                 auto pending = binding.Begin();
                 pending.Wait();
                 MPI::LocalStage(mpi, [&]
-                                { for (auto *mesh : active) mesh->Smooth(packed, halo); });
+                                { for (Metric &mesh : active) mesh.Smooth(packed, halo); });
             }
             begin = end;
         }
@@ -219,8 +219,8 @@ namespace DNDS::Geom::Cartesian
         MPI::LocalStage(mpi, [&]
                         {
             result.resize(inputs.size());
-            for (auto *mesh : batch.members)
-                result[mesh->slot] = std::make_shared<EntityField<real>>(mesh->cells, std::move(mesh->current)); });
+            for (Metric &mesh : batch.members)
+                result[mesh.slot] = std::make_shared<EntityField<real>>(mesh.cells, std::move(mesh.current)); });
         return result;
     }
 

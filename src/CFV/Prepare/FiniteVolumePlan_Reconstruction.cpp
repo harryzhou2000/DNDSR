@@ -1,4 +1,5 @@
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Detail/InverseSummaries.hpp"
 #include "CFV/Detail/ReconstructionPreparation.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Transition/ReconstructionMigration.hpp"
@@ -709,57 +710,6 @@ namespace DNDS::CFV
                 }
             return data;
         }
-
-        // Only owned-cell scalars cross the controller. Pack the four
-        // counters and rank histogram into the same integer sum. The winning
-        // original cell ID depends on the maximum condition number.
-        class InverseSummaries
-        {
-            using Summary = ReconstructionInverseDiagnostics;
-            static constexpr size_t width = 4 + std::tuple_size_v<decltype(Summary::rankCounts)>;
-            std::vector<Summary *> _local;
-            std::vector<index> _counts, _winners;
-            std::vector<real> _conditions;
-
-        public:
-            void Prepare(size_t size)
-            {
-                DNDS_check_throw_info(size <= size_t(INT_MAX) / width, "too many VR inverse diagnostic slots");
-                _local.resize(size);
-                _counts.resize(size * width);
-                _winners.resize(size, INT64_MAX);
-                _conditions.resize(size);
-            }
-            void Add(size_t slot, Summary &summary)
-            {
-                _local[slot] = &summary;
-                auto *counts = _counts.data() + slot * width;
-                counts[0] = summary.cells;
-                counts[1] = summary.filteredCells;
-                counts[2] = summary.discardedModes;
-                counts[3] = summary.rankZeroCells;
-                std::copy(summary.rankCounts.begin(), summary.rankCounts.end(), counts + 4);
-                _conditions[slot] = summary.maxCondition;
-            }
-            void Reduce(MPI_Comm comm)
-            {
-                if (_local.empty())
-                    return;
-                MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{_counts.data(), _counts.size()}, comm);
-                MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{_conditions.data(), _conditions.size()}, comm);
-                for (size_t i = 0; i < _local.size(); ++i)
-                    if (const auto *s = _local[i]; s && s->maxCondition == _conditions[i] && s->maxConditionCell != UnInitIndex)
-                        _winners[i] = s->maxConditionCell;
-                MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<index>{_winners.data(), _winners.size()}, comm);
-                for (size_t i = 0; i < _local.size(); ++i)
-                    if (auto *s = _local[i])
-                    {
-                        const auto *counts = _counts.data() + i * width;
-                        *s = {counts[0], counts[1], counts[2], counts[3], _conditions[i], _winners[i] == INT64_MAX ? UnInitIndex : _winners[i], {}};
-                        std::copy_n(counts + 4, s->rankCounts.size(), s->rankCounts.begin());
-                    }
-            }
-        };
     }
 
     VariationalReconstructionPlan VariationalReconstructionPlan::ConstructRecCoeff(FiniteVolumePlan metrics, ReconstructionSettings settings,
@@ -785,7 +735,7 @@ namespace DNDS::CFV
         std::shared_ptr<Detail::ReconstructionData> data;
         geometry->communication->LocalStage([&]
                                             { data = Assemble(input, geometry, mode, migration.get()); });
-        InverseSummaries summaries;
+        Detail::InverseSummaries summaries;
         {
             auto setupStage = progress.Stage("VR/face-basis");
             geometry->communication->LocalStage([&]
@@ -822,7 +772,7 @@ namespace DNDS::CFV
         std::vector<std::shared_ptr<ReconstructionData>> data;
         std::vector<std::optional<PreparationMode>> modes;
         std::vector<MPI::GroupDescription> groups;
-        InverseSummaries summaries;
+        Detail::InverseSummaries summaries;
         MPI::LocalStage(control, [&]
                         {
             result.resize(slots.size());

@@ -2,6 +2,8 @@
 #include "doctest.h"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/IO/AsyncOutput.hpp"
@@ -877,6 +879,96 @@ TEST_CASE("Boundary snapshot writes native zones and suppresses viscous slip-wal
         CAPTURE(acm);
         CheckViscousWallSnapshot(acm);
     }
+}
+
+TEST_CASE("Boundary snapshots route overlapping file groups before opening any provider")
+{
+    const auto dir = Path("cauchy-routed-batch-");
+    // At np4 the groups overlap on rank two and the controller has no
+    // numerical domain. At np2 they have exactly opposite member order.
+    std::vector<int> first{0}, second{0};
+    if (mpi.size > 1)
+    {
+        first = mpi.size >= 4 ? std::vector<int>{1, 2} : std::vector<int>{0, 1};
+        second = {mpi.size - 1, mpi.size >= 4 ? 2 : 0};
+    }
+    C::Json input{
+        {"domains", C::Json::array({{{"name", "left"}, {"ranks", first}}, {{"name", "right"}, {"ranks", second}}})},
+        {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "slipWall"}}}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}}},
+        {"time", {{"method", "ssprk3"}}},
+        {"output", {{"prefix", dir + "/async"}, {"boundaryFacialFluxes", true}, {"statistics", {{"enabled", true}, {"timeScale", .002}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const auto &group)
+                             { return InterfaceFixture::WarpedHexes(group); });
+    const auto &placement = simulation.Placement();
+    for (auto id : placement.LocalDomains())
+    {
+        auto &domain = simulation.GetDomain(id);
+        const double tag = 10 * id + placement.DomainRank(id);
+        const auto state = domain.Equation().Gas().Conservative({1 + tag, 0, 0, 0, 2 + tag});
+        auto write = domain.Dofs().CoupledField().Owned().Write();
+        for (int j = 0; j < 5; ++j)
+            write.View()(0, j) = state[j];
+    }
+    REQUIRE(simulation.Advance(.0001).accepted);
+    if (mpi.size > 1)
+    {
+        // A later group's incompatible path rejects the entire preparation,
+        // including the otherwise valid first file on ranks outside group 1.
+        C::OutputStaging staging;
+        C::HistoryBatch::PrepareVisualization(simulation);
+        auto snapshots = C::HistoryBatch::CaptureVisualization(simulation, 0, staging);
+        const std::vector<std::string> paths{dir + "/first", dir + "/second" + std::to_string(mpi.rank)};
+        CHECK_THROWS(C::PreparedVisualization::WriteBatch(placement, snapshots, paths));
+        CHECK_FALSE(std::filesystem::exists(paths.front() + ".vtkhdf"));
+    }
+    simulation.WriteVisualization(dir + "/sync", 0);
+    const C::OutputPlan plan(config.Output(), 2);
+    int provided = MPI_THREAD_SINGLE;
+    MPI_Query_thread(&provided);
+    if (provided == MPI_THREAD_MULTIPLE)
+    {
+        C::AsyncOutput output(simulation);
+        output.Submit(simulation, config, plan, "-S1", false, true, {}, C::Json{{"step", 1}});
+        output.Drain();
+    }
+
+    // Every detached sample must follow the boundary owner, including the
+    // pressure contribution to the instantaneous and averaged momentum flux.
+    for (int id = 0; id < 2; ++id)
+    {
+        const int members = int(placement.Group(id).ranks.size());
+        std::vector<std::string> prefixes{dir + "/sync_domain" + std::to_string(id)};
+        if (provided == MPI_THREAD_MULTIPLE)
+            prefixes.push_back(plan.VisualizationPrefix(id, "-S1"));
+        for (const auto &prefix : prefixes)
+        {
+            const auto path = prefix + "_bnd.vtkhdf";
+            const auto rho = ReadVTKField<double>(path, "CellData/rho", H5T_NATIVE_DOUBLE);
+            const auto norm = ReadVTKField<double>(path, "CellData/norm", H5T_NATIVE_DOUBLE);
+            const auto flux = ReadVTKField<double>(path, "CellData/flux_rhou_facial", H5T_NATIVE_DOUBLE);
+            const auto mean = ReadVTKField<double>(path, "CellData/mean_flux_rhou_facial", H5T_NATIVE_DOUBLE);
+            REQUIRE(rho.size() == size_t(6 * members));
+            REQUIRE(norm.size() == 3 * rho.size());
+            REQUIRE(flux.size() == rho.size());
+            REQUIRE(mean.size() == rho.size());
+            for (size_t i = 0; i < rho.size(); ++i)
+            {
+                const int owner = (int(i / 6) + 1) % members;
+                const auto area = std::hypot(norm[3 * i], norm[3 * i + 1], norm[3 * i + 2]);
+                REQUIRE(area > 0);
+                const double tag = 10 * id + owner;
+                const double expected = -(2 + tag) * norm[3 * i] / area;
+                CHECK(rho[i] == doctest::Approx(1 + tag));
+                CHECK(flux[i] == doctest::Approx(expected).scale(1));
+                CHECK(mean[i] == doctest::Approx(expected).scale(1));
+            }
+        }
+    }
+    MPI_Barrier(mpi.comm);
+    if (!mpi.rank)
+        std::filesystem::remove_all(dir);
+    MPI_Barrier(mpi.comm);
 }
 
 TEST_CASE("Boundary snapshot follows the face owner when the boundary record is remote")
@@ -2176,10 +2268,27 @@ TEST_CASE("Single-subset DITR checkpoint admits the cursor on idle control ranks
     std::vector<int> members;
     for (int rank = 1; rank < mpi.size; ++rank)
         members.push_back(rank);
+    C::DomainSettings settings;
+    settings.mesh.dimension = 2;
+    settings.numerics.reconstruction = "gradient";
+    SUBCASE("direct P1") {}
+    SUBCASE("LVR and damaged stage payloads")
+    {
+        settings.numerics.reconstruction = "variational";
+        settings.numerics.cfv.maxOrder = 2;
+        settings.numerics.cfv.intOrder = 3;
+        settings.numerics.cfv.SORInstead = false;
+        settings.numerics.limiter = "LVR";
+        settings.numerics.limitedVR = DNDS::CFV::LimitedVRSettings::ForVariant("v3");
+        settings.numerics.positivity = true;
+    }
+    settings.implicit.collectiveChecks = false;
+    settings.implicit.iterations = settings.implicit.minIterations = 3;
+    settings.implicit.rejectUnconvergedStages = false;
     const C::Json input{
         {"domains", C::Json::array({{{"name", "subset"}, {"ranks", members}}})},
-        {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "gradient"}}}, {"implicit", {{"iterations", 3}, {"minIterations", 3}, {"rejectUnconvergedStages", false}}}}},
-        {"time", {{"method", "ditr"}, {"dt", .002}, {"steps", 1}}},
+        {"defaults", settings},
+        {"time", {{"method", "ditr"}, {"dt", .004}, {"steps", 1}, {"exactReconstructionRollback", settings.numerics.limiter == "LVR"}}},
         {"output", {{"prefix", directory + "/run"}, {"finalSnapshot", false}, {"implicit", {{"exactCheckpoint", true}}}, {"checkpointSnapshots", C::Json::array({{{"step", 1}, {"stage", 0}, {"iteration", 1}}})}}}};
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
@@ -2216,11 +2325,71 @@ TEST_CASE("Single-subset DITR checkpoint admits the cursor on idle control ranks
         CHECK_THROWS(resumed.ReadCheckpoint(path));
         CHECK_FALSE(resumed.RestoredOutputController());
     }
+    if (settings.numerics.limiter == "LVR")
+    {
+        // Change just one fp64 value in one writer row. Admission must
+        // propagate both to other file members and to the idle control rank,
+        // without obtaining any accepted writer. Retry on this same simulation.
+        REQUIRE(resumed.Advance(.001).accepted);
+        const auto versions = [&]
+        {
+            std::array<uint64_t, 3> epochs{};
+            if (resumed.Local(0))
+            {
+                const auto snapshot = resumed.GetDomain(0).CaptureStateSnapshot(true);
+                epochs = {snapshot.Means().CoupledField().Owned().MutationEpoch(),
+                          snapshot.Reconstruction()->CoupledField().Owned().MutationEpoch(),
+                          snapshot.LimitedVRHistory()->MutationEpoch()};
+                CHECK(snapshot.Time() == .001);
+                CHECK(snapshot.Epoch().acceptedStep == 1);
+            }
+            return epochs;
+        };
+        const auto initial = versions();
+        for (const std::string key : {"internal_middle_warm_field_0", "internal_endpoint_final_field_0", "internal_middle_limited_vr_history"})
+        {
+            CAPTURE(key);
+            const auto damaged = directory + "/damaged.h5";
+            DNDS::MPI::LocalStage(mpi, [&]
+                                  {
+                if (mpi.rank) return;
+                std::filesystem::copy_file(path, damaged, std::filesystem::copy_options::overwrite_existing);
+                const auto file = H5Fopen(damaged.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+                DNDS_check_throw_info(file >= 0, "cannot open internal checkpoint fixture");
+                const auto dataset = H5Dopen(file, (key + "/values").c_str(), H5P_DEFAULT);
+                DNDS_check_throw_info(dataset >= 0, "missing internal checkpoint test payload");
+                const auto space = H5Dget_space(dataset);
+                const hsize_t first = 0, bytes = sizeof(double);
+                const auto buffer = H5Screate_simple(1, &bytes, nullptr);
+                const auto bad = key == "internal_middle_limited_vr_history" ? 2.0 : std::numeric_limits<double>::quiet_NaN();
+                const bool changed = H5Sselect_hyperslab(space, H5S_SELECT_SET, &first, nullptr, &bytes, nullptr) >= 0 &&
+                                     H5Dwrite(dataset, H5T_NATIVE_UINT8, buffer, space, H5P_DEFAULT, &bad) >= 0;
+                H5Sclose(buffer);
+                H5Sclose(space);
+                H5Dclose(dataset);
+                H5Fclose(file);
+                DNDS_check_throw_info(changed, "cannot corrupt internal checkpoint fixture"); });
+            CHECK_THROWS(resumed.ReadCheckpoint(damaged));
+            CHECK(versions() == initial);
+            CHECK(resumed.Step() == 1);
+            CHECK(resumed.Time() == .001);
+            CHECK_FALSE(resumed.RestoredOutputController());
+        }
+    }
     resumed.ReadCheckpoint(path);
     CHECK(resumed.RestoredOutputController().has_value());
     CHECK(resumed.Step() == 0);
     CHECK(resumed.Time() == 0);
-    REQUIRE(resumed.Advance(.002).accepted);
+    // Reproduce a trial already halved by the controller before capture.
+    // The control root does not own a domain or read the cursor itself.
+    std::vector<C::PhysicalStepLimit> limits;
+    const auto dt = resumed.SelectPhysicalStep(config.Time(), limits);
+    REQUIRE(dt == .002);
+    REQUIRE(limits.size() == 1);
+    CHECK(limits.front().dt == dt);
+    CHECK(resumed.SelectPhysicalStep(config.Time(), limits) == dt);
+    REQUIRE(resumed.Advance(dt).accepted);
+    CHECK(resumed.SelectPhysicalStep(config.Time(), limits) == .004);
     CHECK(resumed.Step() == reference.Step());
     CHECK(resumed.Time() == reference.Time());
     if (resumed.Local(0))

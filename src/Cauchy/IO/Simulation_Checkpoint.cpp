@@ -290,6 +290,7 @@ namespace DNDS::Cauchy
                         { DNDS_check_throw_info(std::filesystem::is_regular_file(manifest), "Cauchy checkpoint does not exist: " + path); });
         std::vector<std::string> paths;
         std::optional<Json> outputController;
+        std::optional<real> resumedTrialDt;
         real time = 0;
         index step = 0;
         bool direct = false;
@@ -395,6 +396,20 @@ namespace DNDS::Cauchy
                 internalCheckpoint.emplace(domains[id]->PrepareInternalCheckpoint(path, _config.Root()));
                 DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
                                       "internal checkpoint trial belongs to another accepted step"); }, "another rank rejected the internal checkpoint");
+            if (!_config.Time().steady)
+            {
+                // A saved step can be shorter than the configured step after
+                // a retry. Ranks outside the file group still drive the clock.
+                const real absent = std::numeric_limits<real>::infinity();
+                std::array<real, 2> limits{absent, absent};
+                if (internalCheckpoint)
+                    limits = {internalCheckpoint->TrialDt(), -internalCheckpoint->TrialDt()};
+                MPI::AllreduceInPlace<MPI::Reduction::Min>(limits, control.comm);
+                DNDS_check_throw_info(limits[0] == -limits[1] && limits[0] > 0 &&
+                                          std::isfinite(time + limits[0]) && time + limits[0] > time,
+                                      "invalid or inconsistent internal trial duration");
+                resumedTrialDt = limits[0];
+            }
         }
         std::unique_ptr<ConnectedPressureGauge> restoredGauge;
         if (_interfaces)
@@ -440,6 +455,7 @@ namespace DNDS::Cauchy
         _step = uint64_t(step);
         _awaitingOversetRestart = _awaitingImmersedRestart = false;
         _restoredOutputController = std::move(outputController);
+        _resumedTrialDt = resumedTrialDt;
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
@@ -463,7 +479,6 @@ namespace DNDS::Cauchy
         HistoryBatch::PrepareVisualization(*this);
         OutputStaging staging;
         auto images = HistoryBatch::CaptureVisualization(*this, hdfDeflateLevel, staging);
-        Geom::Setup::PrepareGroups(control, members, [&](index id)
-                                   { images[id]->Write(prefixes[id], GetDomain(id).Discretization().Metrics().Communication()); }, "another domain could not write its visualization");
+        PreparedVisualization::WriteBatch(_placement, images, prefixes);
     }
 }

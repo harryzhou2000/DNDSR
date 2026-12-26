@@ -278,13 +278,13 @@ namespace DNDS::CFV
             data.injection.SetName("CFV/AMG/boundaryInjection", DNDS_ALLOCATION_SITE());
             data.neighbors.SetName("CFV/AMG/neighbors", DNDS_ALLOCATION_SITE());
             data.boundaryOffsets.SetName("CFV/AMG/boundaryOffsets", DNDS_ALLOCATION_SITE());
-            for (const auto *array : {&data.deviceOffsets, &data.deviceColumns})
-                data.intReads.push_back(array->Read(retainedContext));
+            for (const R::Array<int> &array : {std::cref(data.deviceOffsets), std::cref(data.deviceColumns)})
+                data.intReads.push_back(array.Read(retainedContext));
             data.neighborRead.emplace(data.neighbors.Read(retainedContext));
-            for (const auto *array : std::array<const R::Array<LocalIndex> *, 2>{&data.metrics.CellFaceOffsets(), &data.boundaryOffsets})
-                data.indexReads.push_back(array->Read(retainedContext));
-            for (const auto *array : {&data.values, &data.vectors, &data.injection})
-                data.realReads.push_back(array->Read(retainedContext));
+            for (const R::Array<LocalIndex> &array : {std::cref(data.metrics.CellFaceOffsets()), std::cref(data.boundaryOffsets)})
+                data.indexReads.push_back(array.Read(retainedContext));
+            for (const R::Array<real> &array : {std::cref(data.values), std::cref(data.vectors), std::cref(data.injection)})
+                data.realReads.push_back(array.Read(retainedContext));
             data.geometry = {data.indexReads[0].View(), data.neighborRead->View(), data.indexReads[1].View(),
                              data.realReads[1].View(), data.realReads[2].View(), data.intReads[0].View(), data.intReads[1].View(), data.realReads[0].View(), int(n)};
         }
@@ -338,8 +338,8 @@ namespace DNDS::CFV
                                   work.packedDefect.RowCount() == data->rows * data->modes && work.packedDefect.Layout().Width() == 1 &&
                                   work.packedCorrection.RowCount() == data->rows * data->modes && work.packedCorrection.Layout().Width() == 1,
                               "VR AMG workspace shape differs");
-        for (const auto *field : {&mean, &input, static_cast<const FVField *>(&output)})
-            DNDS_check_throw_info(field->Space().Same(data->metrics.Space()) && field->Device() == data->device, "VR AMG field space/device differs");
+        for (const FVField &field : {std::cref(mean), std::cref(input), std::cref(output)})
+            DNDS_check_throw_info(field.Space().Same(data->metrics.Space()) && field.Device() == data->device, "VR AMG field space/device differs");
         DNDS_check_throw_info(mean.Width() == components && input.Width() == width && output.Width() == width &&
                                   boundary.plan == data->identity && boundary.values.GetDevice() == data->device &&
                                   boundary.values.RowCount() == data->boundaryPoints &&
@@ -347,14 +347,13 @@ namespace DNDS::CFV
                                   !input.Owned().Storage().Overlaps(output.Owned().Storage()) &&
                                   !mean.Owned().Storage().Overlaps(output.Owned().Storage()),
                               "VR AMG field width/alias differs");
-        const std::array<const R::Array<real> *, 7> operands{
-            &mean.Owned(), &input.Owned(), &output.Owned(), &work.defect, &work.packedDefect, &work.packedCorrection, &boundary.values};
-        for (const auto *array : operands)
-            DNDS_check_throw_info(array->GetDevice() == data->device && array->Layout().Kind() == R::RowLayoutKind::Table,
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(input.Owned()), std::cref(output.Owned()), std::cref(work.defect),
+                                            std::cref(work.packedDefect), std::cref(work.packedCorrection), std::cref(boundary.values)})
+            DNDS_check_throw_info(array.GetDevice() == data->device && array.Layout().Kind() == R::RowLayoutKind::Table,
                                   "VR AMG requires resident AoS fields/scratch");
-        Algebra::Detail::RequirePairwiseDisjoint(
-            {&output.Owned(), &work.defect, &work.packedDefect, &work.packedCorrection},
-            {&mean.Owned(), &input.Owned(), &boundary.values, &data->values},
+        Algebra::Detail::RequirePairwiseDisjoint<R::Array<real>, R::Array<real>>(
+            {std::cref(output.Owned()), std::cref(work.defect), std::cref(work.packedDefect), std::cref(work.packedCorrection)},
+            {std::cref(mean.Owned()), std::cref(input.Owned()), std::cref(boundary.values), std::cref(data->values)},
             "VR AMG output/scratch aliases an operand");
         R::SubmitArrays(engine, stream, [data](R::ExecutionContext context, auto means, auto values, auto bc, auto defect)
                         { std::visit([&](const auto &cartesian)

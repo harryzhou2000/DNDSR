@@ -1,9 +1,11 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/Runtime/Communication/TransferLayout.hpp"
+#include <functional>
 #include <tuple>
 
 namespace DNDS::Geom::Setup
@@ -11,18 +13,21 @@ namespace DNDS::Geom::Setup
     /// A source array and a stable output slot in an unpublished mesh.
     /// Partition and incoming offsets use domain ranks. The batch translates
     /// them into control ranks without changing the sender order of a column.
+    /// The array handle retains source storage. The builder owns the target
+    /// slot and maps through Wait(). Only packed arrays cross the transport
+    /// boundary. Required maps cannot bind temporary vectors.
     template <class T>
     struct PartitionColumn
     {
         Runtime::Array<T> rows;
-        Runtime::Array<T> *output;
-        const std::vector<index> *sendOffsets;
-        const std::vector<index> *sendRows;
-        const std::vector<index> *incoming;
+        Runtime::Array<T> &output;
+        std::reference_wrapper<const std::vector<index>> sendOffsets;
+        std::reference_wrapper<const std::vector<index>> sendRows;
+        std::reference_wrapper<const std::vector<index>> incoming;
         Runtime::TransferLayout destinationLayout{};
         /// Optional permutation from peer-grouped slots to caller request
         /// order. Repeated requests still have distinct destination rows.
-        const std::vector<index> *receiveRows = nullptr;
+        OptionalRef<const std::vector<index>> receiveRows{};
     };
 
     /// Combine columns of one element type, in mesh slot then column order.
@@ -35,7 +40,7 @@ namespace DNDS::Geom::Setup
         using Array = Runtime::Array<T>;
         struct Slice
         {
-            const PartitionColumn<T> *column;
+            const PartitionColumn<T> &column;
             index first;
         };
         std::vector<Slice> _slices;
@@ -48,16 +53,16 @@ namespace DNDS::Geom::Setup
         {
             for (const auto &column : columns)
             {
-                const auto &start = *column.sendOffsets;
-                const auto &order = *column.sendRows;
-                const auto &incoming = *column.incoming;
+                const auto &start = column.sendOffsets.get();
+                const auto &order = column.sendRows.get();
+                const auto &incoming = column.incoming.get();
                 DNDS_check_throw_info(start.size() == peers.size() + 1 && start.front() == 0 &&
                                           start.back() == index(order.size()) && std::is_sorted(start.begin(), start.end()) &&
                                           incoming.size() == peers.size() + 1 && incoming.front() == 0 &&
                                           std::is_sorted(incoming.begin(), incoming.end()) &&
                                           (!column.receiveRows || index(column.receiveRows->size()) == incoming.back()),
                                       "partition column extent mismatch");
-                _slices.push_back({&column, route.destinationRows});
+                _slices.push_back({column, route.destinationRows});
                 const auto source = route.sourceRows, target = route.destinationRows;
                 route.sourceRows = CheckedSize::Add(source, index(order.size()));
                 route.destinationRows = CheckedSize::Add(target, incoming.back());
@@ -92,8 +97,8 @@ namespace DNDS::Geom::Setup
             index start = 0;
             for (const auto &slice : _slices)
             {
-                const auto &column = *slice.column;
-                const auto &order = *column.sendRows;
+                const auto &column = slice.column;
+                const auto &order = column.sendRows.get();
                 auto reader = column.rows.Read();
                 const auto in = reader.View();
                 Runtime::FillKnownRows(order.size(), true, [&](size_t i)
@@ -130,14 +135,14 @@ namespace DNDS::Geom::Setup
             std::vector<size_t> sizes;
             for (const auto &slice : _slices)
             {
-                const auto *column = slice.column;
+                const auto &column = slice.column;
                 const auto first = slice.first;
-                sizes.resize(size_t(column->incoming->back()));
+                sizes.resize(size_t(column.incoming.get().back()));
                 for (size_t i = 0; i < sizes.size(); ++i)
                     sizes[i] = size_t(in.RowSize(first + index(i)));
-                const auto layout = column->destinationLayout.Apply(column->rows.Layout(), sizes);
-                *column->output = Runtime::BuildArrayRows<T>(layout, [&](size_t i, auto row)
-                                                             {
+                const auto layout = column.destinationLayout.Apply(column.rows.Layout(), sizes);
+                column.output = Runtime::BuildArrayRows<T>(layout, [&](size_t i, auto row)
+                                                           {
                     if (!sizes[i]) return;
                     if (layout.IsContiguousRows())
                         std::copy_n(in.Row(first + index(i)), sizes[i], row.begin());
@@ -162,8 +167,8 @@ namespace DNDS::Geom::Setup
         void Begin(Batch &batch, std::index_sequence<I...>)
         {
             std::array<int, sizeof...(I)> active{};
-            for (auto *mesh : batch.members)
-                ((active[I] |= !std::get<I>(mesh->payloads).empty()), ...);
+            for (const auto mesh : batch.members)
+                ((active[I] |= !std::get<I>(mesh.get().payloads).empty()), ...);
             MPI::AllreduceInPlace<MPI::Reduction::Max>(active, control.comm);
             if (std::none_of(active.begin(), active.end(), [](int value)
                              { return value != 0; }))
@@ -184,8 +189,8 @@ namespace DNDS::Geom::Setup
                     plan.send.resize(control.size);
                     plan.receive.resize(control.size);
                     auto &array = std::get<i>(rows);
-                    for (auto *mesh : batch.members)
-                        array.Append(plan, mesh->controlRanks, std::get<i>(mesh->payloads));
+                    for (const auto mesh : batch.members)
+                        array.Append(plan, mesh.get().controlRanks, std::get<i>(mesh.get().payloads));
                     array.Pack();
                 };
                 (prepare(std::integral_constant<size_t, I>{}), ...); });

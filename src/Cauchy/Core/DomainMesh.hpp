@@ -42,7 +42,9 @@ namespace DNDS::Cauchy
     /// wall builder. Empty slots denote nonmembers or other geometry types.
     /// Existing vectors require no subgroup operation. Only a missing field
     /// or an explicit request to include slip walls starts a geometry search.
-    void EnsureDomainWallDistances(const MPIInfo &control, const std::vector<std::optional<DomainWallInput>> &inputs);
+    /// Pass the existing control context when available to share its tag space.
+    void EnsureDomainWallDistances(const MPIInfo &control, const std::vector<std::optional<DomainWallInput>> &inputs,
+                                   std::shared_ptr<Runtime::CommunicationContext> context = {});
     /// Standalone one-slot entry using the same reuse and selection rules.
     ssp<Geom::UnstructuredMesh> EnsureDomainWallDistance(ssp<Geom::UnstructuredMesh>, const DomainSettings &, Diagnostics::SetupProgress);
     /// Collective mesh-only frontend. Each domain writes one H5 archive before solver-frame transforms.

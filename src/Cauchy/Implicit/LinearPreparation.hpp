@@ -19,6 +19,9 @@ namespace DNDS::Cauchy
             const EquationDofs &prototype;
             LinearSolveSettings settings;
             LinearExecution execution;
+            /// IndependentLinearSystems owns the global products and
+            /// finite admission. Such slots must not be solved standalone.
+            bool coordinated = false;
         };
 
         static std::vector<std::unique_ptr<DofLinearSolver>> Build(

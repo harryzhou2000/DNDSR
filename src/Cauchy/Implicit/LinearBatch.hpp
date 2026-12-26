@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Core/OperatorSchedule.hpp"
 #include "Cauchy/Core/PackedSums.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
@@ -63,10 +65,10 @@ namespace DNDS::Cauchy::Detail
             typename Data::MatrixAccess access;
             Linear::LinearIterationReport report;
             std::unique_ptr<Cursor> cursor;
-            Field *current = nullptr, *destination = nullptr;
+            OptionalRef<Field> current, destination;
             real target = 0;
             bool stopped = false;
-            const Field *product = nullptr;
+            OptionalRef<const Field> product;
             std::vector<const Field *> probes;
             std::vector<real> values;
             R::Array<real> local;
@@ -106,8 +108,8 @@ namespace DNDS::Cauchy::Detail
                     cursor = d.gmres->Begin(rhs, {q.maxIterations, q.relativeTolerance, q.absoluteTolerance, q.residualCheckInterval}, guess.Get());
                     return;
                 }
-                current = &*d.solution;
-                destination = &d.next;
+                current.Emplace(*d.solution);
+                destination.Emplace(d.next);
                 if (guess)
                     d.algebra.CopyGuess(*current, *guess);
                 else if (DefectCorrection() && !Fixed())
@@ -116,7 +118,7 @@ namespace DNDS::Cauchy::Detail
             void Norm(const Field &value)
             {
                 ++report.innerProductBatches;
-                product = &value;
+                product.Emplace(value);
                 probes.assign(1, &value);
             }
             void SetTarget(real b)
@@ -149,7 +151,7 @@ namespace DNDS::Cauchy::Detail
                 auto &x = *d.solution;
                 if (Zero())
                     d.algebra.Fill(x, 0);
-                else if (current != &x)
+                else if (current.Get() != &x)
                     d.algebra.Copy(x, *current);
                 if (!Fixed())
                 {
@@ -171,10 +173,10 @@ namespace DNDS::Cauchy::Detail
             Solve &solve;
             Op op;
             Field &x, &y;
-            const Field *rhs = nullptr;
+            OptionalRef<const Field> rhs;
             bool zero = false;
             std::optional<typename Data::Iteration> iteration;
-            Action(Solve &solve, Op op, Field &x, Field &y, const Field *rhs = nullptr, bool zero = false)
+            Action(Solve &solve, Op op, Field &x, Field &y, OptionalRef<const Field> rhs = {}, bool zero = false)
                 : solve(solve), op(op), x(x), y(y), rhs(rhs), zero(zero) {}
             bool Middle() const { return op == Op::SGS && solve.d.settings.exchangeBetweenSweeps; }
             void Submit(OperatorSchedule &schedule, LinearRegion region)
@@ -367,7 +369,7 @@ namespace DNDS::Cauchy::Detail
                         auto &y=p->cursor->Output();
                         if(q.preconditioner=="sgs")
                         {
-                            if(k<q.sgsSweeps) AddAction(*p,Op::SGS,d.old,d.next,&rhs,k==0);
+                            if(k<q.sgsSweeps) AddAction(*p,Op::SGS,d.old, d.next, std::cref(rhs), k == 0);
                         }
                         else if(q.preconditioner=="ilu" && q.iluPreconditionerCorrections>1)
                         {
@@ -409,7 +411,7 @@ namespace DNDS::Cauchy::Detail
         {
             for (auto &p : solves)
             {
-                p->product = nullptr;
+                p->product.Reset();
                 if (p->Ready(Request::Apply))
                     AddAction(*p, Op::Matrix, p->cursor->OperatorInput(), p->cursor->Output());
                 else if (p->NeedsDefect())
@@ -433,7 +435,7 @@ namespace DNDS::Cauchy::Detail
             {
                 if (p->Ready(Request::Products))
                 {
-                    p->product = &p->cursor->Input();
+                    p->product.Emplace(p->cursor->Input());
                     p->probes = p->cursor->Probes();
                 }
                 if (!p->cursor && !p->stopped && p->Due())
@@ -467,7 +469,7 @@ namespace DNDS::Cauchy::Detail
                         ++a.report.preconditionerApplications;
                     }
                     else
-                        AddAction(a,d.settings.method=="jacobi"?Op::Jacobi:Op::SGS,*a.current,*a.destination,&a.rhs,a.Zero());
+                        AddAction(a,d.settings.method=="jacobi"?Op::Jacobi:Op::SGS,*a.current,*a.destination, std::cref(a.rhs), a.Zero());
                 } });
             Execute(middle);
             Stage([&]
@@ -494,7 +496,7 @@ namespace DNDS::Cauchy::Detail
                   {
                 for(auto &p:solves)
                 {
-                    p->product=nullptr;
+                    p->product.Reset();
                     if(p->cursor) p->report=p->cursor->Report();
                     else p->FinishStationary();
                 } });

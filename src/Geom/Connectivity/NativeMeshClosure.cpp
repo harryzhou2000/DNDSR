@@ -96,11 +96,11 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             requests.resize(inputs.size());
-            for(auto *mesh:batch.members)
-                if(mesh->inverseRead)
+            for(Closure &mesh : batch.members)
+                if(mesh.inverseRead)
                 {
                     needsInverse=1;
-                    requests[mesh->slot].emplace(Registry::InverseInput{*mesh->inverseRead,mesh->mpi});
+                    requests[mesh.slot].emplace(Registry::InverseInput{*mesh.inverseRead,mesh.mpi});
                 } });
         std::vector<std::optional<MeshAdjacency>> inverses;
         if (MPI::AllreduceValue<MPI::Reduction::Max>(needsInverse, control.comm))
@@ -109,10 +109,10 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             traversals.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Closure &mesh : batch.members)
             {
-                mesh->Compile(mesh->inverseRead ? std::move(inverses.at(mesh->slot)) : std::nullopt);
-                traversals[mesh->slot].emplace(Registry::TraversalInput{mesh->registry,*mesh->tree});
+                mesh.Compile(mesh.inverseRead ? std::move(inverses.at(mesh.slot)) : std::nullopt);
+                traversals[mesh.slot].emplace(Registry::TraversalInput{mesh.registry,*mesh.tree});
             } });
         const auto discovered = Registry::EvaluateBatch(control, batch.Context(), traversals);
         std::vector<std::optional<Registry::PublicationInput>> publications;
@@ -120,14 +120,14 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             publications.resize(inputs.size());
-            for(auto *mesh:batch.members)
-                publications[mesh->slot].emplace(Registry::PublicationInput{mesh->registry,
-                    discovered[mesh->slot],&select,&mesh->routes}); });
+            for(Closure &mesh : batch.members)
+                publications[mesh.slot].emplace(Registry::PublicationInput{mesh.registry,
+                    discovered[mesh.slot],std::cref(select),std::ref(mesh.routes)}); });
         auto prepared = Registry::PublishBatch(control, batch.context, publications);
         MPI::LocalStage(control, [&]
                         {
-            for(auto *mesh:batch.members)
-                mesh->result.emplace(NativeCellClosure{std::move(prepared[mesh->slot].relations.at(Adj::Cell2Node)),{},{}});
+            for(Closure &mesh : batch.members)
+                mesh.result.emplace(NativeCellClosure{std::move(prepared[mesh.slot].relations.at(Adj::Cell2Node)),{},{}});
             prepared.clear(); });
         using Payloads = Setup::PayloadRound<ElemInfo, NodePeriodicBits>;
         using Companions = Setup::MeshPhase<&Closure::PrepareColumns, Payloads>;
@@ -136,8 +136,8 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             result.resize(inputs.size());
-            for(auto *mesh:batch.members)
-                result[mesh->slot]=std::move(mesh->result); });
+            for(Closure &mesh : batch.members)
+                result[mesh.slot]=std::move(mesh.result); });
         return result;
     }
 

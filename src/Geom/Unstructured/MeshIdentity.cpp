@@ -108,16 +108,16 @@ namespace DNDS::Geom
             DNDS_check_throw_info(inputs.size() <= size_t(INT_MAX) / packetSize, "mesh identity batch too large");
             result.resize(inputs.size());
             values.assign(inputs.size() * packetSize, -1);
-            for (auto *mesh : batch.members)
-                mesh->Prepare(values.data() + mesh->slot * packetSize); });
+            for (Identity &mesh : batch.members)
+                mesh.Prepare(values.data() + mesh.slot * packetSize); });
         if (!values.empty())
             MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{values.data(), values.size()}, control.comm);
         MPI::LocalStage(control, [&]
                         {
-            for (auto *mesh : batch.members)
+            for (Identity &mesh : batch.members)
             {
-                mesh->Complete(values.data() + mesh->slot * packetSize);
-                result[mesh->slot] = std::move(mesh->requested);
+                mesh.Complete(values.data() + mesh.slot * packetSize);
+                result[mesh.slot] = std::move(mesh.requested);
             } });
         return result;
     }

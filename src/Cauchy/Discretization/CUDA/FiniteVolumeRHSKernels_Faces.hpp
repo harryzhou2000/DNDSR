@@ -303,7 +303,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         {
             const auto result = TryPerfectGasRiemannCompute<FluxScalar>(gas, controls.solver, leftFlow, rightFlow,
                                                                         meanLeftData.flow.conservative, meanRightData.flow.conservative,
-                                                                        sample.normal, grid, settings, &faceNormal);
+                                                                        sample.normal, grid, settings, faceNormal);
             if (!result)
                 return result.status.At(sample.cell, sample.point);
             convection = result.value;

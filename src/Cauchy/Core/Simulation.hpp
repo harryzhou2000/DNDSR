@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Discretization/ImmersedDiagnostics.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
@@ -101,11 +103,15 @@ namespace DNDS::Cauchy
         real _time = 0;
         uint64_t _step = 0;
         std::optional<Json> _restoredOutputController;
+        /// Duration of an in-flight transient checkpoint, even on ranks
+        /// outside its domain. Consumed by the first completed attempt.
+        std::optional<real> _resumedTrialDt;
         std::function<bool(index stage, index completedIteration)> _stopAfterCorrection;
         /// Control-wide output boundary, including ranks with no local session.
         /// Called after every local cursor is published, before any rebind.
         std::function<void(index stage, index completedIteration, bool terminal, bool redistributing)> _observePublication;
-        std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
+        using Sessions = std::vector<std::optional<NonlinearSession>>;
+        OptionalRef<Sessions> _activeSessions;
         struct PendingRedistribution
         {
             std::vector<DomainRedistributionInput> domains;
@@ -182,6 +188,8 @@ namespace DNDS::Cauchy
         /// Start the next accepted interval if due. Apply the live CFL and
         /// low-order positivity limits across the entire placement before
         /// any output-time snapping. Reports follow global domain order.
+        /// An exact transient resume reuses the saved trial duration and
+        /// reports no new limiter work until that attempt finishes.
         real SelectPhysicalStep(const TimeSettings &, std::vector<PhysicalStepLimit> &reports);
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;

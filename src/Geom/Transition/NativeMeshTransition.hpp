@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
 #include "Geom/Unstructured/OwnedMeshData.hpp"
 #include "Geom/Transition/MeshReorderTypes.hpp"
@@ -53,11 +54,11 @@ namespace DNDS::Geom
                              std::vector<std::unique_ptr<OwnedMove>> &moves);
         static NativeOwnedMeshTransitionResult BuildOwnedImpl(const NativeOwnedMeshData &source, const MPIInfo &mpi,
                                                               const ReorderInput &input,
-                                                              const std::vector<index> *cellOld2New,
+                                                              OptionalRef<const std::vector<index>> cellOld2New,
                                                               bool validateOwnedProvenance = false);
         static NativeMeshTransitionResult BuildImpl(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                     const ReorderInput &input, int ghostLayers,
-                                                    const std::vector<index> *cellOld2New);
+                                                    OptionalRef<const std::vector<index>> cellOld2New);
 
     public:
         /// A retained input is pinned by the caller. Validate sourceOrder

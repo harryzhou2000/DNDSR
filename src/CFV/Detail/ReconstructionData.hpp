@@ -428,9 +428,9 @@ namespace DNDS::CFV::Detail
 
     inline void Zero(FVField &field)
     {
-        for (auto *array : {&field.Owned(), &field.Ghost()})
+        for (Runtime::Array<real> &array : {std::ref(field.Owned()), std::ref(field.Ghost())})
         {
-            auto write = array->Write();
+            auto write = array.Write();
             const auto view = write.View<Runtime::UniformTableRows>();
             OMP::ForRows(0, view.RowCount(), [&](index iRow)
                          { std::fill(view[iRow].begin(), view[iRow].end(), 0.); });

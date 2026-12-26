@@ -87,7 +87,7 @@ namespace DNDS::Cauchy
                 // Keep its own solver checks when no rank controller is bound.
                 if (!rank)
                     result->inputs.settings.coordinatedLinear = false; });
-            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
+            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{std::cref(geometry), result->resources.equation.HasRANS(),
                                                                         result->inputs.settings.implicit.collectiveChecks}}))
                 EnsureDomainWallDistance(geometry.UnstructuredOwner(), result->inputs.settings, progress);
             const MPIInfo control(geometry.Communicator());
@@ -130,7 +130,7 @@ namespace DNDS::Cauchy
         const SimulationConfig &config, const DomainPlacement &placement, const std::shared_ptr<RankExecution> &rank,
         std::vector<std::optional<PreparedDomainGeometry>> sources,
         const std::vector<std::optional<Diagnostics::SetupProgress>> &progress,
-        std::vector<DomainSetupTimings> *timings)
+        OptionalRef<std::vector<DomainSetupTimings>> timings)
     {
         const auto control = placement.ControlContext();
         const auto members = placement.LocalDomains();
@@ -164,7 +164,7 @@ namespace DNDS::Cauchy
                 if(!progress.empty()) DNDS_check_throw_info(progress[id],"missing domain setup observer");
                 sources[id].value().Validate();
                 prepared[id].emplace(Domain::PendingSetup::Resolve(domain.placement.name, domain.settings, threadSupport));
-                activity[id]={&sources[id].value(),prepared[id]->resources.equation.HasRANS(),
+                activity[id]={std::cref(sources[id].value()),prepared[id]->resources.equation.HasRANS(),
                               prepared[id]->inputs.settings.implicit.collectiveChecks};
                 if(timings) timings->at(id).domainSetup=MPI_Wtime()-started;
             } }, "another rank rejected domain physics or initial data");
@@ -181,7 +181,7 @@ namespace DNDS::Cauchy
                     if(a.rans && !a.source->IsCartesian() && !a.source->Activity())
                         walls[id].emplace(DomainWallInput{*a.source->UnstructuredOwner(),prepared[id]->inputs.settings,observer(id)});
                 } });
-            EnsureDomainWallDistances(group, walls);
+            EnsureDomainWallDistances(group, walls, control);
         }
         // Retain the physical resources for all slots until the spatial
         // controller has admitted the complete boundary inventory.
@@ -219,7 +219,7 @@ namespace DNDS::Cauchy
         MPI::LocalStage(MPIInfo(control->Communicator()), [&]
                         {
             for(auto id:members)
-                local.push_back({size_t(id),*domains[id],observer(id),timings ? &timings->at(id).domainSetup : nullptr}); });
+                local.push_back({size_t(id),*domains[id],observer(id),timings ? OptionalRef<real>(timings->at(id).domainSetup) : nullptr}); });
         Complete(control, *rank, local, membership, gauges, config.Domains().front().settings.execution.nonlinearReduction == "nccl");
         return domains;
     }

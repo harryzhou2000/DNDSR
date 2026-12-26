@@ -315,7 +315,7 @@ namespace DNDS::CFV::Detail
 
     void SubmitCartesianGradient(std::shared_ptr<const CartesianGradientData>, const FiniteVolumePlan &,
                                  const CellRegionRows &, Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                                 const FVField &, const Runtime::Array<real> &, FVField &, FVField *,
+                                 const FVField &, const Runtime::Array<real> &, FVField &, OptionalRef<FVField>,
                                  const GradientWorkspace &, ReconstructionRegion);
     void SubmitCartesianGradientConversion(std::shared_ptr<const CartesianGradientData>, const FiniteVolumePlan &,
                                            const Runtime::LocalCompute &,

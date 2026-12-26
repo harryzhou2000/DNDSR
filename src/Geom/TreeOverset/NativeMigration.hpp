@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "PartitionPolicy.hpp"
 #include "ForegroundSnapshot.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
@@ -139,7 +140,7 @@ namespace DNDS::Geom::TreeOverset
         const std::shared_ptr<Runtime::CommunicationContext> &coupling,
         const std::vector<NativeMigrationInput> &inputs,
         const std::function<void(const char *)> &checkpoint = {}, int ghostLayers = 1,
-        std::vector<Runtime::RowTransferPlan> *cellRoutes = nullptr);
+        OptionalRef<std::vector<Runtime::RowTransferPlan>> cellRoutes = {});
 
     /// Agree the body communicator membership before entering domain-only
     /// collectives. Returns the domain-to-coupling map on every coupling rank.

@@ -201,7 +201,7 @@ namespace DNDS::Cauchy
                                                    !checkpoint || domain.settings.mesh.repartition); }, "another rank rejected immersed wall initialization");
         complete.clear();
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
-        _domains = DomainInitialization::Build(_config, _placement, _rank, std::move(sources), progressByDomain, &_setupTimings);
+        _domains = DomainInitialization::Build(_config, _placement, _rank, std::move(sources), progressByDomain, std::ref(_setupTimings));
         if (_awaitingOversetRestart || _awaitingImmersedRestart)
             for (auto id : members)
                 _domains[id]->_state.time = _domains[id]->_state.trialTime = _time;
@@ -282,7 +282,8 @@ namespace DNDS::Cauchy
                                 *input);
             };
             initialize(false);
-            gauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, domains, interfaces->DonorRows(), _pressureGauge.get());
+            gauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, domains, interfaces->DonorRows(),
+                                                             _pressureGauge ? OptionalRef<const ConnectedPressureGauge>(*_pressureGauge) : nullptr);
             // The pressure graph uses actual matched samples. Refresh the donor
             // means in the admitted gauge before reconstructing the first trace.
             if (gauge->Enabled())

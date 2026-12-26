@@ -433,10 +433,12 @@ namespace DNDS::Cauchy
                                 for (index k = 0; k < index(values.Layout().Width()); ++k)
                                     write.View()(row,k)=read.View()(row,k);
                         }
-                        const auto *previous=fields.at(item++).width ? &received.at(cursor++) : nullptr;
+                        OptionalRef<const Array> previous;
+                        if (fields.at(item++).width)
+                            previous.Emplace(received.at(cursor++));
                         if (next)
-                            next->Discretization().RestoreLocalReconstructionGuess(*next->_state.reconstruction,*warm[d],
-                                previous ? OptionalRef<const Array>(*previous) : OptionalRef<const Array>{},next->_execution.ComputeStream());
+                            next->Discretization().RestoreLocalReconstructionGuess(*next->_state.reconstruction, *warm[d],
+                                                                                  previous, next->_execution.ComputeStream());
                     }
                     DNDS_check_throw_info(item==fields.size() && cursor==received.size(), "unused warm-start fields");
                     }, "overset warm-start restoration failed on another rank");

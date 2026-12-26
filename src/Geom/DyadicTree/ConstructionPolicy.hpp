@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <cmath>
 #include <cstring>
@@ -60,7 +61,7 @@ namespace DNDS::Geom::DyadicTree
         /// SFC edge at an integer global leaf ordinal. Repeated end cuts
         /// reserve no interval for ranks outside the BG communicator.
         template <class Tree>
-        std::vector<uint64_t> Cuts(const Tree &tree, int owners, uint64_t total, const std::vector<uint8_t> *marks = nullptr)
+        std::vector<uint64_t> Cuts(const Tree &tree, int owners, uint64_t total, OptionalRef<const std::vector<uint8_t>> marks = {})
         {
             const uint64_t extra = tree.Topology().ChildCount - 1;
             const uint64_t n = uint64_t(tree.OwnedCount()) + (marks ? extra * std::count(marks->begin(), marks->end(), uint8_t(1)) : 0);
@@ -150,7 +151,7 @@ namespace DNDS::Geom::DyadicTree
         if (pre)
         {
             const auto start = MPI_Wtime();
-            auto cuts = ConstructionDetail::Cuts(input, owners, report.total, &marks);
+            auto cuts = ConstructionDetail::Cuts(input, owners, report.total, std::cref(marks));
             std::optional<Runtime::RowTransferPlan> route;
             source = input.Repartition(cuts, &route, &migration);
             report.precut = bool(route);

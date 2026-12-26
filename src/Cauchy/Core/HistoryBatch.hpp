@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Discretization/BoundaryFluxIntegral.hpp"
 #include <optional>
 #include <memory>
@@ -49,7 +51,7 @@ namespace DNDS::Cauchy
         static bool NeedsFlux(const Domain &, real previous);
         static std::vector<std::optional<PreparedVisualization>> Capture(const std::vector<Domain *> &, const NumericalReductions &, int, OutputStaging &, bool internal);
         static void Prepare(std::vector<Slot> &, const NumericalReductions &, SpatialBatch &);
-        static std::vector<HistorySample> Measure(std::vector<Slot> &, const NumericalReductions &, SpatialBatch &, bool bounds, AcceptedObservation *observation = nullptr);
+        static std::vector<HistorySample> Measure(std::vector<Slot> &, const NumericalReductions &, SpatialBatch &, bool bounds, OptionalRef<AcceptedObservation> observation = {});
 
     public:
         /// Called after all requested local measurements. The shape round
@@ -58,11 +60,11 @@ namespace DNDS::Cauchy
         /// One admitted IBM observation for all requested body IDs. The
         /// endpoint cache contains reduced loads only, never site payloads.
         static std::vector<ImmersedLoads> ObserveImmersed(Domain &, const std::vector<std::optional<index>> &bodies,
-                                                          std::vector<ImmersedSiteObservation> *rows = nullptr);
+                                                          OptionalRef<std::vector<ImmersedSiteObservation>> rows = {});
         static PreparedImmersedWall CaptureImmersedWall(Domain &, bool internal, index sequence);
         static std::vector<HistorySample> Accepted(Simulation &, const std::vector<int> &forceZones,
                                                    const std::vector<std::vector<int>> &fluxZones,
-                                                   bool record, bool bounds, AcceptedObservation *observation = nullptr);
+                                                   bool record, bool bounds, OptionalRef<AcceptedObservation> observation = {});
         static void PrepareVisualization(Simulation &);
         /// Observation is a controller phase. Only endpoint freshness and
         /// trace provenance require agreement. Running moments are local.

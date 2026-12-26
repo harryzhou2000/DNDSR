@@ -329,11 +329,11 @@ namespace DNDS::Geom
                             {
                 local.resize(inputs.size());
                 counts.resize(CheckedSize::Multiply(inputs.size(),size_t(control.size)));
-                for(auto *m:batch.members) local[m->slot]=m->missing; });
+                for(Recovery &m : batch.members) local[m.slot]=m.missing; });
             MPI::Allgather(local.data(), int(local.size()), DNDS_MPI_INDEX, counts.data(), int(local.size()), DNDS_MPI_INDEX, control.comm);
             MPI::LocalStage(control, [&]
                             {
-                for(auto *m:batch.members) m->Publish(counts,inputs.size()); });
+                for(Recovery &m : batch.members) m.Publish(counts,inputs.size()); });
         }
 
         /// One detached owned candidate per mesh. Communication lives in
@@ -784,8 +784,8 @@ namespace DNDS::Geom
             // references inside those rows. Provenance uses the first only.
             struct Target
             {
-                Array *values;
-                const RefreshMap *mapping;
+                Array &values;
+                const RefreshMap &mapping;
                 bool sortedUnique;
                 std::vector<index> globals;
                 Array fetched;
@@ -851,7 +851,7 @@ namespace DNDS::Geom
                     if (refresh.count(key.from))
                         SourceRows(values, refresh.at(key.from));
                     if (refresh.count(key.to))
-                        targets.push_back({&values, &refresh.at(key.to), key.order == RelationOrder::SortedUnique, {}, {}});
+                        targets.push_back({values, refresh.at(key.to), key.order == RelationOrder::SortedUnique, {}, {}});
                 }
                 if (data.provenance)
                     for (auto &[kind, values] : data.provenance->sourceIds)
@@ -864,7 +864,7 @@ namespace DNDS::Geom
                 for (auto &target : targets)
                 {
                     auto &globals = target.globals;
-                    const auto &values = *target.values;
+                    const auto &values = target.values;
                     auto read = values.Read();
                     for (size_t row = 0; row < values.RowCount(); ++row)
                         for (auto global : read.BorrowRow(row))
@@ -872,7 +872,7 @@ namespace DNDS::Geom
                                 globals.push_back(global);
                     std::sort(globals.begin(), globals.end());
                     globals.erase(std::unique(globals.begin(), globals.end()), globals.end());
-                    Pull(target.mapping->oldSpace, globals, {{target.mapping->oldToNew, target.fetched}});
+                    Pull(target.mapping.oldSpace, globals, {{target.mapping.oldToNew, target.fetched}});
                 }
             }
 
@@ -880,7 +880,7 @@ namespace DNDS::Geom
             {
                 for (auto &item : targets)
                 {
-                    const auto &values = *item.values;
+                    const auto &values = item.values;
                     const auto &globals = item.globals;
                     const auto &fetched = item.fetched;
                     const bool sortedUnique = item.sortedUnique;
@@ -910,7 +910,7 @@ namespace DNDS::Geom
                             std::sort(rows[row].begin(), rows[row].end());
                             rows[row].erase(std::unique(rows[row].begin(), rows[row].end()), rows[row].end());
                         } });
-                    *item.values = BuildIndexRows(rows);
+                    item.values = BuildIndexRows(rows);
                 }
             }
         };
@@ -927,17 +927,17 @@ namespace DNDS::Geom
             MPI::LocalStage(control, [&]
                             {
                 sources.resize(inputs.size());
-                for(auto *mesh:batch.members)
+                for(Topology &mesh : batch.members)
                 {
-                    mesh->Detach();
-                    sources[mesh->slot].emplace(CellClosureInput{mesh->data,mesh->mpi});
+                    mesh.Detach();
+                    sources[mesh.slot].emplace(CellClosureInput{mesh.data,mesh.mpi});
                 } });
             auto closures = BuildNativeCellClosures(control, batch.Context(), sources);
             std::vector<std::optional<Registry::InterpolationInput>> families;
             MPI::LocalStage(control, [&]
                             {
                 families.resize(2*inputs.size());
-                for(auto *mesh:batch.members) mesh->DescribeFamilies(closures[mesh->slot].value(),families); });
+                for(Topology &mesh : batch.members) mesh.DescribeFamilies(closures[mesh.slot].value(),families); });
             auto generated = Registry::InterpolateBatch(control, batch.context, families);
             std::vector<std::optional<Registry::InverseInput>> inverses;
             std::vector<std::optional<MeshAdjacencyRead>> reads;
@@ -945,26 +945,26 @@ namespace DNDS::Geom
                             {
                 inverses.resize(families.size());
                 reads.resize(families.size());
-                for(auto *mesh:batch.members)
+                for(Topology &mesh : batch.members)
                     for(size_t i=0;i<2;++i)
                     {
-                        const size_t k=2*mesh->slot+i;
+                        const size_t k=2*mesh.slot+i;
                         if(!generated[k]) continue;
-                        auto &family=mesh->families[i].emplace(std::move(*generated[k]));
+                        auto &family=mesh.families[i].emplace(std::move(*generated[k]));
                         reads[k].emplace(family.parent2entity.Read());
-                        inverses[k].emplace(Registry::InverseInput{*reads[k],mesh->mpi});
+                        inverses[k].emplace(Registry::InverseInput{*reads[k],mesh.mpi});
                     } });
             auto supports = Registry::InverseBatch(control, batch.context, inverses);
             MPI::LocalStage(control, [&]
                             {
-                for(auto *mesh:batch.members)
+                for(Topology &mesh : batch.members)
                 {
                     for(size_t i=0;i<2;++i)
-                        if(auto &support=supports[2*mesh->slot+i])
-                            mesh->inverse[i].emplace(std::move(*support));
-                    mesh->queries={};
-                    mesh->periodic.reset();
-                    mesh->cone.reset();
+                        if(auto &support=supports[2*mesh.slot+i])
+                            mesh.inverse[i].emplace(std::move(*support));
+                    mesh.queries={};
+                    mesh.periodic.reset();
+                    mesh.cone.reset();
                 } });
         }
     }
@@ -988,10 +988,10 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             recovery.resize(inputs.size()*2);
-            for(auto *mesh:batch.members)
+            for(Topology &mesh : batch.members)
             {
-                mesh->metadata.reset();
-                mesh->Install(recovery);
+                mesh.metadata.reset();
+                mesh.Install(recovery);
             }
             for(const auto &slot:recovery) active|=bool(slot); });
         if (MPI::AllreduceValue<MPI::Reduction::Max>(active, control.comm))
@@ -1005,10 +1005,10 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             results.resize(inputs.size());
-            for(auto *mesh:batch.members)
+            for(Topology &mesh : batch.members)
             {
-                mesh->Translate();
-                results[mesh->slot].emplace(std::move(mesh->data));
+                mesh.Translate();
+                results[mesh.slot].emplace(std::move(mesh.data));
             } });
         return results;
     }

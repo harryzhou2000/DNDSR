@@ -56,19 +56,19 @@ namespace DNDS::CFV::Detail
                               const Runtime::ExecutionStream &, const FVField &, const FVField &,
                               ReconstructionWorkspace &, const ReconstructionBoundaryValues &,
                               ReconstructionRegion, ReconstructionDeviceKernel,
-                              const FVField *target = nullptr, const Runtime::Array<real> *alpha = nullptr);
+                              OptionalRef<const FVField> target = {}, OptionalRef<const Runtime::Array<real>> alpha = {});
     void CartesianSubmitCommit(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
                                const Runtime::ExecutionStream &, FVField &, ReconstructionWorkspace &);
     void CartesianEvaluate(const std::shared_ptr<const ReconstructionData> &, const FVField &, const FVField &,
                            const Runtime::Array<index> &, const Runtime::Array<real> &, Runtime::Array<real> &, int);
     void CartesianSubmitLimiter(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
                                 const Runtime::ExecutionStream &, const FVField &, ReconstructionWorkspace &, int,
-                                FaceCharacteristicTransformRef, ReconstructionRegion, const Runtime::Array<real> *, real);
+                                FaceCharacteristicTransformRef, ReconstructionRegion, OptionalRef<const Runtime::Array<real>>, real);
     void CartesianValidateCharacteristics(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
                                           const Runtime::ExecutionStream &, const FaceCharacteristicTransform &, ReconstructionWorkspace &);
     void CartesianFinalizeCharacteristics(const std::shared_ptr<const ReconstructionData> &, const FaceCharacteristicTransform &);
     void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &, const ReconstructionWorkspace &);
     void CartesianLinear(const std::shared_ptr<const ReconstructionData> &, CartesianLinearOperation,
-                         const FVField &, FVField &, const FVField *, const ReconstructionBoundaryValues *, const std::vector<index> &);
+                         const FVField &, FVField &, OptionalRef<const FVField>, OptionalRef<const ReconstructionBoundaryValues>, const std::vector<index> &);
     HardEigen::SVDInverseDiagnostics CartesianInverseDiagnostics(const std::shared_ptr<const ReconstructionData> &, index);
 }

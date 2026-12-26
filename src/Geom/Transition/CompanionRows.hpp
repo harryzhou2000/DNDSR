@@ -68,8 +68,8 @@ namespace DNDS::Geom::FieldTransferDetail
             DNDS_check_throw_info(source.RowCount() == index(map.size()), "field source no longer matches mesh placement");
             if (!map.isLocalOnly)
             {
-                std::get<Columns<U>>(payloads).push_back({source, &output, &map.pushStart, &map.pushIndex,
-                                                          &input.incoming.at(kind), layout});
+                std::get<Columns<U>>(payloads).push_back({source, output, map.pushStart, map.pushIndex,
+                                                          input.incoming.at(kind), layout});
                 return;
             }
             DNDS::ValidatePermutation(map.localOld2New, source.RowCount(), "invalid local companion permutation");
