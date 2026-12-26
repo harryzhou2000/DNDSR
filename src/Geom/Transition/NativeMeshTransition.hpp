@@ -61,6 +61,16 @@ namespace DNDS::Geom
                                                     OptionalRef<const std::vector<index>> cellOld2New);
 
     public:
+        /// Local projection of a detached capture. Remove requested families
+        /// before placement, then use their ID floors for owned topology
+        /// generation. The published source and its fields remain untouched.
+        struct Recreation
+        {
+            ReorderInput retained;
+            std::map<EntityKind, index> starts;
+            Recreation(NativeOwnedMeshData &capture, const ReorderInput &request);
+        };
+
         /// A retained input is pinned by the caller. Validate sourceOrder
         /// against the published spaces before detaching their ghost maps.
         struct CapturedInput

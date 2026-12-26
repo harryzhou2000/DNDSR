@@ -2,6 +2,7 @@
 
 #include "CartesianSolid.hpp"
 #include "Geom/IO/ArchiveProtocol.hpp"
+#include <variant>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -19,6 +20,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     class CartesianSolidSnapshot
     {
+        friend class CartesianSolidSnapshotBatch;
         struct Data
         {
             std::shared_ptr<Runtime::CommunicationContext> context;
@@ -35,6 +37,8 @@ namespace DNDS::Geom::Cartesian
             void ValidateTarget(const CartesianCellSpace<dim> &space) const;
             void ValidateIO(const std::shared_ptr<Runtime::CommunicationContext> &io) const;
         };
+        static std::shared_ptr<const Data> CaptureRows(const CartesianCellSpace<dim> &,
+                                                       const CartesianSolidMask<dim> &, DyadicTree::BalanceMode);
         std::shared_ptr<const Data> _data;
         explicit CartesianSolidSnapshot(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
 
@@ -43,6 +47,12 @@ namespace DNDS::Geom::Cartesian
         static CartesianSolidSnapshot Capture(const CartesianCellSpace<dim> &space,
                                               const CartesianSolidMask<dim> &mask,
                                               DyadicTree::BalanceMode balance = DyadicTree::BalanceMode::Face);
+        /// Local checkpoint preparation on the immutable published mesh.
+        /// Its face balance includes periodic pairs. The caller must agree
+        /// the returned inventory across members before releasing the image
+        /// to a writer. Stronger balance claims require collective Capture.
+        static CartesianSolidSnapshot CaptureFaceLocal(const CartesianCellSpace<dim> &space,
+                                                       const CartesianSolidMask<dim> &mask, std::string &inventory);
         /// Rebuilds ordinary record/activity halos and active-face projection.
         /// The caller aligns all owned snapshot rows to the target exact keys.
         /// Pure ownership/order changes are permitted; no AMR projection is
@@ -75,6 +85,39 @@ namespace DNDS::Geom::Cartesian
     };
     extern template class CartesianSolidSnapshot<2>;
     extern template class CartesianSolidSnapshot<3>;
+
+    /// One placement-wide round for independent, face-balanced Cartesian
+    /// recuts. Slots have the same order on every control rank. A nonmember
+    /// supplies nullopt, even if it owns a different mesh in the same round.
+    class CartesianSolidSnapshotBatch
+    {
+        template <int>
+        friend class CartesianSolidSnapshot;
+        struct Batch;
+
+    public:
+        template <int dim>
+        struct Input
+        {
+            static constexpr int dimension = dim;
+            const CartesianCellSpace<dim> &source;
+            const CartesianSolidMask<dim> &mask;
+            const Runtime::RowTransferPlan &route;
+            const CartesianCellSpace<dim> &target;
+        };
+        using Slot = std::optional<std::variant<Input<2>, Input<3>>>;
+        using Snapshot = std::optional<std::variant<CartesianSolidSnapshot<2>, CartesianSolidSnapshot<3>>>;
+        using Mask = std::optional<std::variant<CartesianSolidMask<2>, CartesianSolidMask<3>>>;
+
+        /// Capture the admitted source and transfer all records by exact leaf key.
+        /// Reuse the admitted control context when available.
+        static std::vector<Snapshot> Routed(const MPIInfo &control, const std::vector<Slot> &slots,
+                                            std::shared_ptr<Runtime::CommunicationContext> context = {});
+        /// Publish on the same destinations. Only the routed images and target
+        /// spaces are read. One typed record halo also supplies ghost activity.
+        static std::vector<Mask> Replay(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                        const std::vector<Slot> &slots, const std::vector<Snapshot> &routed);
+    };
 }
 
 namespace DNDS::Runtime

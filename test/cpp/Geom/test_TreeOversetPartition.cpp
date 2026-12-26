@@ -26,6 +26,79 @@ static DNDS::MPIInfo world;
 
 namespace
 {
+    // Observe real MPI calls between joint admission and the FG capture
+    // checkpoint. The production coordinator has no tracing callback.
+    struct MigrationTrace
+    {
+        MPI_Comm comm = MPI_COMM_NULL;
+        MPI_Request counts = MPI_REQUEST_NULL;
+        int width = 0, starts = 0, earlyWaits = 0;
+        bool membershipInFlight = false, captured = false;
+
+        void Membership(MPI_Comm group)
+        {
+            if (comm == group && counts != MPI_REQUEST_NULL)
+                membershipInFlight = true;
+        }
+    };
+    thread_local MigrationTrace placementTrace;
+
+    struct TracePlacement
+    {
+        explicit TracePlacement(MPI_Comm comm) { placementTrace = MigrationTrace{comm}; }
+        ~TracePlacement() { placementTrace = {}; }
+    };
+}
+
+extern "C" int MPI_Ialltoall(const void *send, int sendCount, MPI_Datatype sendType, void *receive, int receiveCount,
+                             MPI_Datatype receiveType, MPI_Comm comm, MPI_Request *request)
+{
+    const auto status = PMPI_Ialltoall(send, sendCount, sendType, receive, receiveCount, receiveType, comm, request);
+    if (placementTrace.comm == comm && !placementTrace.width && send == MPI_IN_PLACE && receiveType == DNDS::DNDS_MPI_INDEX)
+    {
+        placementTrace.width = receiveCount;
+        placementTrace.counts = *request;
+    }
+    return status;
+}
+
+extern "C" int MPI_Allgather(const void *send, int sendCount, MPI_Datatype sendType, void *receive, int receiveCount,
+                             MPI_Datatype receiveType, MPI_Comm comm)
+{
+    placementTrace.Membership(comm);
+    return PMPI_Allgather(send, sendCount, sendType, receive, receiveCount, receiveType, comm);
+}
+
+extern "C" int MPI_Iallgather(const void *send, int sendCount, MPI_Datatype sendType, void *receive, int receiveCount,
+                              MPI_Datatype receiveType, MPI_Comm comm, MPI_Request *request)
+{
+    placementTrace.Membership(comm);
+    return PMPI_Iallgather(send, sendCount, sendType, receive, receiveCount, receiveType, comm, request);
+}
+
+extern "C" int MPI_Wait(MPI_Request *request, MPI_Status *status)
+{
+    if (placementTrace.comm != MPI_COMM_NULL && placementTrace.counts == *request)
+        placementTrace.counts = MPI_REQUEST_NULL;
+    return PMPI_Wait(request, status);
+}
+
+extern "C" int MPI_Startall(int count, MPI_Request requests[])
+{
+    if (placementTrace.comm != MPI_COMM_NULL && !placementTrace.captured && count)
+        ++placementTrace.starts;
+    return PMPI_Startall(count, requests);
+}
+
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (placementTrace.comm != MPI_COMM_NULL && !placementTrace.captured && placementTrace.starts)
+        ++placementTrace.earlyWaits;
+    return PMPI_Waitall(count, requests, statuses);
+}
+
+namespace
+{
     struct PhaseProbe
     {
         using Counts = G::Setup::PartitionCounts<2>;
@@ -518,8 +591,14 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
                 initialActivity[size_t(snapshot.cells[row].persistentId - 100)] = read.View()(row, 0);
         }
         DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(initialActivity, world.comm);
-        const auto proposal = O::UnifiedPartition<2>::Prepare(initial);
-        const O::PartitionWeights weights;
+        O::PartitionWeights weights;
+        // Break the centered fixture's symmetry on the second pass to
+        // guarantee real BG migration for every multi-rank run.
+        if (order == D::SfcOrdering::Hilbert)
+            weights.solidBase = 1000000;
+        const auto proposal = O::UnifiedPartition<2>::Prepare(initial, weights);
+        if (order == D::SfcOrdering::Hilbert && world.size > 1)
+            REQUIRE(proposal.Cuts() != tree.Directory().Cuts());
         const auto activeFG = weights.foregroundBase + weights.foregroundActive;
         const auto activeBG = weights.backgroundBase + weights.backgroundActive;
         CHECK(activeBG == .75 * activeFG);
@@ -560,7 +639,40 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         CHECK(proposal.Decide(policy, 0, {}, true).action == O::PartitionAction::Repartition);
         const auto targets = O::NativeForegroundTargets(proposal, snapshot);
         const auto sourcePublication = fixture.mesh->CurrentNativeState();
-        auto migrated = O::PrepareNativeMigration(context, 0, fixture.mesh, fixture.fields, targets);
+        const std::vector<O::NativeMigrationInput> inputs{{0, fixture.mesh, fixture.fields, targets}};
+        // Reject once with counts in flight, then after both real payloads
+        // have started. Retrying on the same context must remain possible.
+        auto wrong = targets;
+        if (world.rank == 0)
+            wrong.push_back(-1);
+        CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, {{0, fixture.mesh, fixture.fields, wrong}}, 1, true));
+        CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](const char *phase)
+                                                     {
+            if (world.rank == 0 && std::string(phase) == "cloned")
+                throw std::runtime_error("rejected with pending placement"); }));
+        CHECK(fixture.mesh->CurrentNativeState() == sourcePublication);
+        CheckFields(fixture);
+        auto joined = [&]
+        {
+            const TracePlacement probe(context->Communicator());
+            auto result = O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](const char *phase)
+                                                          {
+                if (std::string(phase) == "cloned")
+                    placementTrace.captured = true; });
+            CHECK(placementTrace.captured);
+            CHECK(placementTrace.membershipInFlight);
+            CHECK(placementTrace.width == 1 + int(bool(result.leaves)));
+            const int starts = int(result.solidMigration.issuedRows > 0) + int(!result.solid.empty()) +
+                               int(result.backgroundMigration.issuedRows > 0) + int(result.leaves && result.tree.OwnedCount());
+            CHECK(placementTrace.starts == starts);
+            CHECK(placementTrace.earlyWaits == 0);
+            return result;
+        }();
+        REQUIRE(joined.foreground.size() == 1);
+        REQUIRE(joined.cells.size() == 1);
+        auto &migrated = joined.foreground.front();
+        CHECK(joined.cells.front().SourceRows() == fixture.mesh->NumCell());
+        CHECK(joined.cells.front().DestinationRows() == migrated.mesh->NumCell());
         CHECK(fixture.mesh->CurrentNativeState() == sourcePublication);
         CHECK(migrated.movedCells == proposal.Migration().foreground);
         CheckFields(fixture);
@@ -568,7 +680,14 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         CheckFields(next);
         const auto nextSnapshot = Capture(next);
         auto nextMaterial = nextSnapshot.cells;
-        const auto nextSolid = proposal.MigrateSolid();
+        G::Setup::ExchangeCounters solidCost, treeCost;
+        const auto nextSolid = proposal.MigrateSolid(&solidCost);
+        REQUIRE(nextSolid.size() == joined.solid.size());
+        for (size_t i = 0; i < nextSolid.size(); ++i)
+            CHECK(O::MaterialPayload::EncodeSolid(nextSolid[i]) == O::MaterialPayload::EncodeSolid(joined.solid[i]));
+        CHECK(joined.solidMigration.issuedRows == solidCost.issuedRows);
+        CHECK(joined.solidMigration.sentBytes == solidCost.sentBytes);
+        CHECK(joined.solidMigration.receivedBytes == solidCost.receivedBytes);
         CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(nextSolid.size()), world.comm) == 2);
         for (const auto &cell : nextSolid)
         {
@@ -578,9 +697,25 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         }
         nextMaterial.insert(nextMaterial.end(), nextSolid.begin(), nextSolid.end());
         std::optional<R::RowTransferPlan> route;
-        const auto nextTree = tree.Repartition(proposal.Cuts(), &route);
+        const auto nextTree = tree.Repartition(proposal.Cuts(), &route, &treeCost);
+        REQUIRE(bool(joined.leaves) == bool(route));
+        CHECK(joined.tree.Directory().Cuts() == nextTree.Directory().Cuts());
+        CHECK(joined.tree.Generation() == nextTree.Generation());
+        REQUIRE(joined.tree.OwnedCount() == nextTree.OwnedCount());
+        for (DNDS::index row = 0; row < nextTree.OwnedCount(); ++row)
+            CHECK(joined.tree.OwnedNode(row) == nextTree.OwnedNode(row));
+        CHECK(joined.backgroundMigration.issuedRows == treeCost.issuedRows);
+        CHECK(joined.backgroundMigration.sentBytes == treeCost.sentBytes);
+        CHECK(joined.backgroundMigration.receivedBytes == treeCost.receivedBytes);
+        if (route)
+        {
+            CHECK(joined.leaves->SendRows() == route->SendRows());
+            CHECK(joined.leaves->ReceiveRows() == route->ReceiveRows());
+        }
+        else
+            CHECK(joined.tree.PublicationIdentity() == tree.PublicationIdentity());
         const auto rebuilt = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(nextTree, {}, nextMaterial, padding, 2), margins);
-        const auto measured = O::UnifiedPartition<2>::Prepare(rebuilt, {}, false);
+        const auto measured = O::UnifiedPartition<2>::Prepare(rebuilt, weights, false);
         CHECK(measured.Current().rankWork == proposal.Candidate().rankWork);
         CHECK(measured.Current().foregroundIncidences == proposal.Current().foregroundIncidences);
         CHECK(measured.Current().remoteForegroundIncidences == proposal.Candidate().remoteForegroundIncidences);
@@ -639,7 +774,9 @@ TEST_CASE("SFC redistribution preserves live foreground transfers on the shared 
         checkExchange(10);
         // Other retired transfers need not release their leases in lockstep.
         const auto held = world.rank == 0 ? shared->Reserve(2) : nullptr;
-        auto migrated = O::PrepareNativeMigration(context, 0, fixture.mesh, fixture.fields, targets);
+        auto joined = O::UnifiedMigration<2>::Prepare(context, proposal, {{0, fixture.mesh, fixture.fields, targets}}, 1, false);
+        CHECK(joined.cells.empty());
+        auto &migrated = joined.foreground.front();
         CHECK(migrated.movedCells == proposal.Migration().foreground);
         if (world.size > 1)
             CHECK(migrated.movedCells > 0);

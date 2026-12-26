@@ -107,9 +107,9 @@ namespace DNDS::Geom
         /// a request exactly on the members of its established mesh group.
         /// All handles and field destinations must be distinct. Sources must
         /// remain serialized against unrelated writers through publication.
-        /// Joint attachment batches use retained topology and native host
-        /// scalar fields. Standalone Prepare also supports custom callbacks,
-        /// device fields and explicit face/edge recreation.
+        /// Face and edge recreation shares the topology round. Native host
+        /// scalar attachments may follow surviving families only. Standalone
+        /// Prepare also supports custom callbacks and device fields.
         static Batch PrepareBatch(const MPIInfo &control, const std::vector<std::optional<Request>> &requests,
                                   const std::function<void(const char *)> &checkpoint = {});
         /// Reuse an existing matching namespace for the combined setup routes.

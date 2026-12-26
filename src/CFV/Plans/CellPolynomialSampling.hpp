@@ -123,8 +123,10 @@ namespace DNDS::CFV
         }
 
     public:
+        /// A staged import must remain private until its parent columns arrive.
         CellPolynomialSampling(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction, int order, int derivativeOrder,
-                               const CellPolynomialSampling *source = nullptr, DerivedDataTransfer *transfer = nullptr);
+                               OptionalRef<const CellPolynomialSampling> source = {}, OptionalRef<DerivedDataTransfer> transfer = {},
+                               OptionalRef<Detail::ParentColumns> columns = {});
         CellPolynomialSampling Placed(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
                                       Runtime::ExecutionContext context) const;
         void Validate() const

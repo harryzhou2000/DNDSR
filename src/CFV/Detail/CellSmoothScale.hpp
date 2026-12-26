@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 
 namespace DNDS::CFV::Detail
@@ -15,8 +17,9 @@ namespace DNDS::CFV::Detail
     {
         ssp<Geom::UnstructuredMesh> _mesh;
         FiniteVolumeMetricOptions _options;
-        DerivedDataTransfer *_rebuild = nullptr;
-        real *_seconds = nullptr;
+        OptionalRef<DerivedDataTransfer> _transition;
+        OptionalRef<const FiniteVolumePlan> _import;
+        OptionalRef<real> _seconds = nullptr;
         std::shared_ptr<FiniteVolumeData> _data;
         bool _ready = false;
 
@@ -24,12 +27,12 @@ namespace DNDS::CFV::Detail
         /// Describe the local input only. No communicator action or metric
         /// evaluation occurs until Finalize admits all participating groups.
         CellSmoothScalePreparation(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
-                                   real *seconds = nullptr);
-        /// Rebuild policy only. The controller validates source and transfer
-        /// membership before entering the destination provider. The transfer
+                                   OptionalRef<real> seconds = nullptr);
+        /// Rebuild locally or register the accepted source rows for import.
+        /// Members agree before entering the destination provider. The transfer
         /// and optional timing accumulator must live through Finalize.
         CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer,
-                                   real *seconds = nullptr);
+                                   OptionalRef<real> seconds = nullptr, bool importOwned = false);
         CellSmoothScalePreparation(CellSmoothScalePreparation &&) = default;
         CellSmoothScalePreparation &operator=(CellSmoothScalePreparation &&) = default;
 

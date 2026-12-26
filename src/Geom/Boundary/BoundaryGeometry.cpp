@@ -25,6 +25,15 @@ namespace DNDS::Geom
                                                             sourcePieces, 1, {});
     }
 
+    BoundaryGeometry BoundaryGeometry::FromOwnedPatchGroups(
+        int dimension, Runtime::Array<real> coordinates,
+        std::shared_ptr<Runtime::CommunicationContext> context,
+        size_t groups, const std::vector<index> &groupIds)
+    {
+        return Detail::BoundaryGeometryBuilder::PatchGroups(dimension, std::move(coordinates), std::move(context),
+                                                            {}, groups, groupIds);
+    }
+
     BoundaryGeometry Detail::BoundaryGeometryBuilder::PatchGroups(
         int dimension, Runtime::Array<real> coordinates,
         std::shared_ptr<Runtime::CommunicationContext> context,

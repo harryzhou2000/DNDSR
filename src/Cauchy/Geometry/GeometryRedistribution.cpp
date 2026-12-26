@@ -1,6 +1,6 @@
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Cartesian/CartesianRecut.hpp"
 #include <array>
 
 namespace DNDS::Cauchy
@@ -38,7 +38,8 @@ namespace DNDS::Cauchy
         std::vector<std::shared_ptr<R::CommunicationContext>> meshDomains;
         std::vector<MPI::GroupDescription> descriptions;
         const std::vector<Geom::CompanionEntry> fields;
-        std::vector<size_t> trees;
+        using Recut = Geom::Cartesian::CartesianRecut;
+        std::vector<std::optional<Recut::Input>> trees;
         std::array<int, 2> needed{}; // unstructured, Cartesian
         control->LocalStage([&]
                             {
@@ -47,6 +48,7 @@ namespace DNDS::Cauchy
             result->handles.resize(count);
             result->transfers.resize(count);
             meshRequests.resize(count);
+            trees.resize(count);
             meshDomains.resize(count);
             descriptions.resize(count);
             for(size_t k=0;k<count;++k)
@@ -66,7 +68,24 @@ namespace DNDS::Cauchy
                 if(tree)
                 {
                     needed[1]=1;
-                    trees.push_back(k);
+                    DNDS_check_throw_info(ghostLayers == 1, "Cartesian redistribution uses one numerical query closure");
+                    DNDS_check_throw_info((tree->mode == CartesianSfcRedistribution::Mode::Cuts && tree->ownedWeights.empty()) ||
+                                          (tree->mode == CartesianSfcRedistribution::Mode::Weighted && tree->cuts.empty()),
+                                          "choose only explicit SFC cuts or owned positive weights");
+                    source.VisitSource([&](const auto &geometry)
+                    {
+                        using Geometry = std::decay_t<decltype(geometry)>;
+                        if constexpr (!std::is_same_v<Geometry, ssp<Geom::UnstructuredMesh>>)
+                        {
+                            constexpr int dim = std::is_same_v<Geometry, CartesianDomainSource<2>> ? 2 : 3;
+                            if (tree->mode == CartesianSfcRedistribution::Mode::Weighted)
+                                trees[k].emplace(Recut::Request<dim>{geometry.space, geometry.solid, geometry.numbering,
+                                                                    Recut::Weighted{tree->ownedWeights, tree->cutRule}});
+                            else
+                                trees[k].emplace(Recut::Request<dim>{geometry.space, geometry.solid, geometry.numbering,
+                                                                    Recut::Cuts{tree->cuts}});
+                        }
+                    });
                     continue;
                 }
                 needed[0]=1;
@@ -88,51 +107,15 @@ namespace DNDS::Cauchy
                         result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(*result->unstructured, k); });
         }
 
-        // Cartesian tree construction and compact numbering remain
-        // member-group providers. Retain all detached meshes through publication.
         if (needed[1])
-            Geom::Setup::PrepareGroups(control, trees, [&](size_t k)
-                                       {
-            const auto &source=requests[k]->source;
-            const auto &input=requests[k]->input;
-            const auto ghostLayers=requests[k]->ghostLayers;
-            auto &transfer=result->transfers[k];
-            source.VisitSource([&](const auto &geometry)
-                               {
-                if constexpr (!std::is_same_v<std::decay_t<decltype(geometry)>, ssp<Geom::UnstructuredMesh>>)
-                {
-                    const auto &request = std::get<CartesianSfcRedistribution>(input);
-                    const auto &tree = geometry.space.Mesh().Topology();
-                    const auto treeContext = tree.Context();
-                    treeContext->LocalStage([&]
-                    {
-                        DNDS_check_throw_info(ghostLayers == 1, "Cartesian redistribution uses its numerical query closure; explicit ghost layers must be one");
-                        DNDS_check_throw_info((request.mode == CartesianSfcRedistribution::Mode::Cuts && request.ownedWeights.empty()) ||
-                            (request.mode == CartesianSfcRedistribution::Mode::Weighted && request.cuts.empty()),
-                            "choose only explicit SFC cuts or owned positive weights");
-                    });
-                    const auto cuts = request.mode == CartesianSfcRedistribution::Mode::Weighted
-                        ? tree.WeightedCuts(request.ownedWeights, request.cutRule) : request.cuts;
-                    std::optional<R::RowTransferPlan> route;
-                    auto destinationTree = tree.Repartition(cuts, &route);
-                    auto destination = geometry.space;
-                    if (route)
-                        destination = std::decay_t<decltype(destination)>::Build(geometry.space.Mesh().Rebuilt(std::move(destinationTree)));
-                    else
-                    {
-                        const MPIInfo mpi(treeContext->Communicator());
-                        std::vector<std::vector<index>> send(size_t(mpi.size)), receive(size_t(mpi.size));
-                        treeContext->LocalStage([&]
-                        {
-                            send[size_t(mpi.rank)].resize(size_t(tree.OwnedCount()));
-                            std::iota(send[size_t(mpi.rank)].begin(), send[size_t(mpi.rank)].end(), index(0));
-                            receive[size_t(mpi.rank)] = send[size_t(mpi.rank)];
-                        });
-                        route.emplace(R::RowTransferPlan::Known(treeContext, tree.OwnedCount(), tree.OwnedCount(), std::move(send), std::move(receive)));
-                    }
-                    transfer = std::make_unique<CFV::DerivedDataTransfer>(geometry.space, geometry.solid, destination,
-                                                                                  std::move(*route), geometry.numbering);
-                } }); }, "geometry redistribution failed on another group");
+        {
+            auto plans = Recut::PrepareBatch(mpi, control, trees);
+            control->LocalStage([&]
+                                {
+                for (size_t k = 0; k < count; ++k)
+                    if (plans[k])
+                        result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(std::move(*plans[k])); });
+        }
         return std::unique_ptr<PreparedGeometryRedistribution>(new PreparedGeometryRedistribution(std::move(result)));
     }
 

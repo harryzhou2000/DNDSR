@@ -124,6 +124,7 @@ namespace DNDS::CFV
 
     namespace Detail
     {
+        class ParentColumns;
         class CellSmoothScalePreparation;
         class ReconstructionPreparation;
         class CartesianMetricPreparation;
@@ -356,10 +357,10 @@ namespace DNDS::CFV
         friend class Detail::CartesianMetricPreparation;
         static void PrepareCellQuadratures(Detail::FiniteVolumeData &, const std::vector<CellQuadratureRequest> &, index firstCell = 0);
         static FiniteVolumePlan ConstructMetricsImpl(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions,
-                                                     const FiniteVolumePlan *, DerivedDataTransfer *);
+                                                     OptionalRef<const FiniteVolumePlan>, OptionalRef<DerivedDataTransfer>);
         static std::shared_ptr<Detail::FiniteVolumeData> ConstructMetricsData(
-            ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions, const FiniteVolumePlan *, DerivedDataTransfer *,
-            std::shared_ptr<Runtime::CommunicationContext> admitted);
+            ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions, OptionalRef<const FiniteVolumePlan>, OptionalRef<DerivedDataTransfer>,
+            std::shared_ptr<Runtime::CommunicationContext> admitted, OptionalRef<Detail::ParentColumns> columns = {});
         FiniteVolumePlan PlacedReconstructionGeometry(Runtime::Device, Runtime::ExecutionContext,
                                                       bool full, bool centers, bool facePrefix, bool mirror) const;
 

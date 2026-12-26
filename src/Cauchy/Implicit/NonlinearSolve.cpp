@@ -664,8 +664,18 @@ namespace DNDS::Cauchy
         }
     }
 
+    bool NonlinearSolveGroup::CanCorrect() const
+    {
+        if (rankLinear || independentLinear)
+            return communication && (bool(rankLinear) != bool(independentLinear)) && (!independentLinear || spatial);
+        // Standalone solvers own their communication. Custom groups without
+        // spatial operators may use callbacks explicitly declared local.
+        return (!communication && domains.size() == 1) || (!spatial && CanObserve());
+    }
+
     void NonlinearSolveGroup::Correct()
     {
+        DNDS_check_throw_info(CanCorrect(), "invalid group correction providers");
         if (!rankLinear && !independentLinear)
         {
             for (NonlinearSession &session : domains)
@@ -678,9 +688,6 @@ namespace DNDS::Cauchy
 
     void NonlinearSolveGroup::ApplyLinear(std::optional<int> coupledStage)
     {
-        DNDS_check_throw_info(communication && (bool(rankLinear) != bool(independentLinear)) &&
-                                  (!independentLinear || spatial),
-                              "invalid group correction providers");
         std::vector<DomainLinearRows> rows;
         RunLocalStage(MPIInfo(communication->Communicator()), collectiveChecks, [&]
                       {
@@ -707,6 +714,7 @@ namespace DNDS::Cauchy
 
     void NonlinearSolveGroup::AdvanceCoupledStage(int coupledStage)
     {
+        DNDS_check_throw_info(CanCorrect(), "invalid group correction providers");
         RefreshInterfaces(coupledStage, _iteration);
         if ((rankLinear || independentLinear) && _iteration > 0)
         {
@@ -825,7 +833,7 @@ namespace DNDS::Cauchy
         // unambiguous, including control ranks with no local domain. This is
         // required algorithmic ordering, independent of optional diagnostics.
         index bounds[]{1, 1, std::numeric_limits<index>::max(),
-                       std::numeric_limits<index>::max(), index(!group.HasLocalHistory()), index(group.CanObserve())};
+                       std::numeric_limits<index>::max(), index(!group.HasLocalHistory()), index(group.CanObserve()), index(group.CanCorrect())};
         for (auto reference : group.domains)
         {
             const auto &session = reference.get();
@@ -838,8 +846,9 @@ namespace DNDS::Cauchy
             bounds[3] = std::min(bounds[3], -session.NextIteration());
         }
         if (group.communication)
-            (group.reductions ? *group.reductions : NumericalReductions(group.communication->Communicator())).Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 6});
+            (group.reductions ? *group.reductions : NumericalReductions(group.communication->Communicator())).Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 7});
         DNDS_check_throw_info(bounds[5], "coordinated residuals require a spatial batch or local reports");
+        DNDS_check_throw_info(bounds[6], "invalid group correction providers");
         group._measureHistory = group.spatial && !bounds[4];
         DNDS_check_throw_info((bounds[0] || bounds[1]) &&
                                   bounds[2] != std::numeric_limits<index>::max() &&

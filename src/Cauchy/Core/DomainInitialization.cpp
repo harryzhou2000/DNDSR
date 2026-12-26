@@ -192,7 +192,7 @@ namespace DNDS::Cauchy
             for (auto id : members)
             {
                 auto &input = pending[id].emplace(prepared[id]->SpatialInput(std::move(sources[id].value()), config.Time(), observer(id), rank));
-                if (timings) input.seconds = &timings->at(id).domainSetup;
+                if (timings) input.seconds = std::ref(timings->at(id).domainSetup);
             } });
         auto plans = FiniteVolumePreparation::Build(*control, *rank, std::move(pending));
         // Component detection and device providers have their own protocols.

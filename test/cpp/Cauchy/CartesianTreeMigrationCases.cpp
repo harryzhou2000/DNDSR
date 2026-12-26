@@ -3,6 +3,7 @@
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include <numeric>
 
 namespace
 {
@@ -392,4 +393,225 @@ TEST_CASE("Common Cartesian Simulation migration retains fixed-work BDF DITR pMG
     Trajectory<3>(false, 0);
     Trajectory<2>(false, 1);
     Trajectory<2>(false, 2);
+}
+
+namespace
+{
+    // Count only blocking member reductions, scoped to the batch. Control
+    // agreement and the explicitly grouped nonblocking route posts are legal.
+    thread_local MPI_Comm recutControl = MPI_COMM_NULL;
+    thread_local int recutMemberReductions = 0;
+    struct RecutProbe
+    {
+        explicit RecutProbe(MPI_Comm control)
+        {
+            recutMemberReductions = 0;
+            recutControl = control;
+        }
+        ~RecutProbe() { recutControl = MPI_COMM_NULL; }
+    };
+
+    template <int dim>
+    C::PreparedDomainGeometry RecutSource(const std::shared_ptr<R::CommunicationContext> &context, bool exhausted = false)
+    {
+        using Tree = T::D::DistributedDyadicTree<dim>;
+        constexpr auto order = dim == 2 ? T::D::SfcOrdering::Morton : T::D::SfcOrdering::Hilbert;
+        auto tree = Tree::Uniform(context, 4, 2, order);
+        if constexpr (dim == 3)
+        {
+            // Equal leaf totals keep round zero an identity. Refine one
+            // corner per member to exercise hanging and periodic contacts.
+            std::vector<uint8_t> flags(size_t(tree.OwnedCount()));
+            flags.front() = 1;
+            tree = tree.RefineOwned(flags);
+        }
+        if (exhausted)
+            tree = Tree::FromOwnedArray(context, 4, order, tree.OwnedKeys(), UINT64_MAX);
+        T::T::PeriodicAxes<dim> periodic;
+        periodic.enabled[1] = true;
+        auto space = T::T::CartesianCellSpace<dim>::Build(T::T::CartesianTreeMesh<dim>::Build(tree, {}, nullptr, {}, periodic));
+        return C::PreparedDomainGeometry(space, T::Fixture<dim>::BuildMask(space, T::Solid::Low, 0)).PrepareNumericalSpace();
+    }
+
+    template <int dim>
+    void CheckRebuilt(const T::T::CartesianCellSpace<dim> &source, const T::T::CartesianCellSpace<dim> &target,
+                      const T::T::CartesianSolidMask<dim> &mask, const std::vector<uint64_t> &cuts)
+    {
+        // Standalone rebuild rediscovers contacts and ghosts from the
+        // redistributed keys. Reclassify the analytic solid independently.
+        const auto tree = source.Mesh().Topology().Repartition(cuts);
+        const auto reference = T::T::CartesianCellSpace<dim>::Build(source.Mesh().Rebuilt(tree));
+        const auto expected = T::Fixture<dim>::BuildMask(reference, T::Solid::Low, 0);
+        const auto actualRead = target.Mesh().AcquireRead(), expectedRead = reference.Mesh().AcquireRead();
+        const auto a = actualRead.HostView(), b = expectedRead.HostView();
+        const auto maskRead = mask.AcquireRead(), solidRead = expected.AcquireRead();
+        REQUIRE(a.localCells == b.localCells);
+        REQUIRE(a.ownedCells == b.ownedCells);
+        REQUIRE(a.localFaces == b.localFaces);
+        CHECK(a.ownedFaces == b.ownedFaces);
+        for (I row = 0; row < a.localCells; ++row)
+        {
+            CHECK(a.CellKey(row) == b.CellKey(row));
+            for (int side = 0; side < 2; ++side)
+                CHECK(a.cellOwners(row, side) == b.cellOwners(row, side));
+            const auto got = maskRead.HostView().Record(row), want = solidRead.HostView().Record(row);
+            CHECK(got.kind == want.kind);
+            CHECK(got.body == want.body);
+            CHECK(got.zone == want.zone);
+            if (row >= a.ownedCells)
+                continue;
+            REQUIRE(a.CellFaces(row).size() == b.CellFaces(row).size());
+            for (I slot = 0; slot < I(a.CellFaces(row).size()); ++slot)
+            {
+                CHECK(a.CellFaces(row)[slot] == b.CellFaces(row)[slot]);
+                CHECK(a.FaceParentSlot(row, slot) == b.FaceParentSlot(row, slot));
+            }
+        }
+        for (I face = 0; face < a.localFaces; ++face)
+        {
+            for (int j = 0; j < dim + 2; ++j)
+                CHECK(a.faceKeys(face, j) == b.faceKeys(face, j));
+            for (int j = 0; j < 4; ++j)
+                CHECK(a.parentMaps(face, j) == b.parentMaps(face, j));
+            for (int side = 0; side < 2; ++side)
+                CHECK(a.faceCells(face, side) == b.faceCells(face, side));
+            CHECK(a.normalSigns(face, 0) == b.normalSigns(face, 0));
+            CHECK(a.faceOwners(face, 0) == b.faceOwners(face, 0));
+            CHECK(a.GetFaceZone(face) == b.GetFaceZone(face));
+        }
+    }
+
+    void RequireRecut(DNDS::CFV::DerivedDataTransfer &transfer, const std::vector<uint64_t> &cuts)
+    {
+        transfer.VisitCartesian([&](const auto &geometry)
+                                {
+            const auto &before = geometry.sourceSpace.Mesh().Topology();
+            const auto &after = geometry.destinationSpace.Mesh().Topology();
+            const auto &from = *geometry.sourceNumbering;
+            const auto &to = *geometry.destinationNumbering;
+            const bool unchanged = before.Directory().Cuts() == cuts;
+            CHECK(after.Directory().Cuts() == cuts);
+            CHECK(after.Generation() == before.Generation() + !unchanged);
+            CHECK(geometry.destinationSpace.Mesh().Periodic() == geometry.sourceSpace.Mesh().Periodic());
+            CHECK((geometry.sourceSpace.Publication() == geometry.destinationSpace.Publication()) == unchanged);
+            CHECK((geometry.sourceSolid.Publication() == geometry.destinationSolid.Publication()) == unchanged);
+            CHECK((from.Publication() == to.Publication()) == unchanged);
+
+            if (!unchanged)
+                CheckRebuilt(geometry.sourceSpace, geometry.destinationSpace, geometry.destinationSolid, cuts);
+            const auto &cells = transfer.Cells();
+            CHECK(cells.SourceRows() == from.Cells().NumOwned());
+            CHECK(cells.DestinationRows() == to.Cells().NumOwned());
+            if (unchanged)
+            {
+                std::vector<I> self(size_t(cells.SourceRows()));
+                std::iota(self.begin(), self.end(), I(0));
+                CHECK(cells.SendRows()[size_t(before.Rank())] == self);
+                CHECK(cells.ReceiveRows() == cells.SendRows());
+            }
+            R::Array<uint64_t> source(R::RowLayout::Dense(cells.SourceRows(), 1));
+            R::Array<uint64_t> destination(R::RowLayout::Dense(cells.DestinationRows(), 1));
+            {
+                auto write = source.Write();
+                for (I i = 0; i < cells.SourceRows(); ++i)
+                    write.View()(i, 0) = before.Codec().Interval(before.OwnedNode(from.CellToLeaf(i))).begin;
+            }
+            transfer.CopyCells(source, destination, 1, "compact key");
+            const auto read = destination.Read();
+            const auto mask = geometry.destinationSolid.AcquireRead();
+            for (I leaf = 0; leaf < after.OwnedCount(); ++leaf)
+            {
+                const auto cell = to.LeafToCell(leaf);
+                CHECK((cell != DNDS::UnInitIndex) == mask.HostView().IsActive(leaf));
+                if (cell != DNDS::UnInitIndex)
+                    CHECK(read.View()(cell, 0) == after.Codec().Interval(after.OwnedNode(leaf)).begin);
+            } });
+    }
+}
+
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (recutControl != MPI_COMM_NULL && comm != recutControl)
+        ++recutMemberReductions;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+TEST_CASE("Cartesian recut preserves identity and groups mixed overlapping SFC memberships")
+{
+    using Batch = C::PreparedGeometryRedistribution;
+    using Selection = C::CartesianSfcRedistribution;
+    const DNDS::MPIInfo world(MPI_COMM_WORLD);
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    std::vector<std::optional<Batch::Request>> slots(2);
+    std::array<std::optional<C::PreparedDomainGeometry>, 2> sources;
+    std::array<C::DomainRedistributionInput, 2> inputs{Selection{}, Selection{}};
+    std::array<std::vector<uint64_t>, 2> expected;
+    for (size_t k = 0; k < slots.size(); ++k)
+    {
+        // At np4 one rank has no geometry. Rank one belongs to both,
+        // and the 2D membership runs in reverse control rank order.
+        const bool member = world.size <= 2 || (k ? world.rank == 1 || world.rank == 2 : world.rank < 2);
+        MPI_Comm comm = MPI_COMM_NULL;
+        MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, k ? world.rank : -world.rank, &comm);
+        if (!member)
+            continue;
+        const auto context = R::CommunicationContext::Duplicate(comm);
+        MPI_Comm_free(&comm);
+        sources[k].emplace(k ? RecutSource<3>(context) : RecutSource<2>(context));
+        slots[k].emplace(Batch::Request{*sources[k], inputs[k], 1, context});
+    }
+
+    for (int round = 0; round < 3; ++round)
+    {
+        for (size_t k = 0; k < slots.size(); ++k)
+            if (slots[k])
+                sources[k]->VisitSource([&](const auto &geometry)
+                                        {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(geometry)>, DNDS::ssp<DNDS::Geom::UnstructuredMesh>>)
+                    {
+                        auto &request = std::get<Selection>(inputs[k]);
+                        const auto &tree = geometry.space.Mesh().Topology();
+                        if (!k && round < 2)
+                        {
+                            expected[k] = request.cuts = tree.Directory().Cuts();
+                            return;
+                        }
+                        request.mode = Selection::Mode::Weighted;
+                        request.cuts.clear();
+                        request.cutRule = k ? T::D::CutRule::NearestPrefix : T::D::CutRule::FirstCrossing;
+                        request.ownedWeights.assign(size_t(tree.OwnedCount()), round && !tree.Rank() ? 3. : 1.);
+                        expected[k] = tree.WeightedCuts(request.ownedWeights, request.cutRule);
+                    } });
+        if (!round && world.size > 1)
+        {
+            // Individually valid but inconsistent cuts must reject on the
+            // whole control group before any rank chooses the identity path.
+            if (world.rank == 0)
+                std::get<Selection>(inputs[0]).cuts[1] = 0;
+            CHECK_THROWS(Batch::PrepareBatch(control, slots));
+            if (world.rank == 0)
+                std::get<Selection>(inputs[0]).cuts = expected[0];
+        }
+        std::unique_ptr<Batch> plan;
+        {
+            RecutProbe probe(control->Communicator());
+            plan = Batch::PrepareBatch(control, slots);
+            CHECK(recutMemberReductions == 0);
+        }
+        for (size_t k = 0; k < slots.size(); ++k)
+            if (slots[k])
+                RequireRecut(plan->Transfer(k), expected[k]);
+            else
+                CHECK_THROWS(plan->Transfer(k));
+        plan->Publish();
+    }
+
+    // An unchanged cut must not hide an exhausted generation.
+    const auto exhausted = RecutSource<2>(control, true);
+    Selection same;
+    exhausted.VisitSource([&](const auto &geometry)
+                          {
+        if constexpr (std::is_same_v<std::decay_t<decltype(geometry)>, C::CartesianDomainSource<2>>)
+            same.cuts = geometry.space.Mesh().Topology().Directory().Cuts(); });
+    CHECK_THROWS(Batch::Prepare(exhausted, same, 1, control));
 }

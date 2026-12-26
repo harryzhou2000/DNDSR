@@ -155,23 +155,7 @@ namespace DNDS::Geom
             {
                 const auto &space = registry._spaces.at(kind);
                 const auto &route = routes[size_t(kind)];
-                const auto first = space._global->ROffsets()[mpi.rank];
-                auto map = std::make_shared<OffsetAscendIndexMapping>(first, space.NumOwned(),
-                                                                      OffsetAscendIndexMapping::OwnedOnly{mpi.size});
-                map->ghostIndex = std::move(globals[kind]);
-                for (int r = 0; r < mpi.size; ++r)
-                {
-                    map->ghostStart[r + 1] = CheckedSize::Cast<int>(route.incoming[r + 1]);
-                    map->pushIndexStarts[r + 1] = CheckedSize::Cast<int>(route.sendOffsets[r + 1]);
-                    map->ghostSizes[r] = map->ghostStart[r + 1] - map->ghostStart[r];
-                    map->pushIndexSizes[r] = map->pushIndexStarts[r + 1] - map->pushIndexStarts[r];
-                }
-                map->pushingIndexGlobal.reserve(route.sendRows.size());
-                for (auto row : route.sendRows)
-                {
-                    DNDS_check_throw_info(row >= 0 && row < space.NumOwned(), "invalid ghost owner row");
-                    map->pushingIndexGlobal.push_back(first + row);
-                }
+                auto map = route.Publish(space._global->ROffsets()[mpi.rank], space.NumOwned(), std::move(globals[kind]));
                 result.spaces.emplace(kind, space.WithGhostMap(std::move(map)));
             }
             for (size_t i = 0; i < relations.size(); ++i)

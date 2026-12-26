@@ -30,6 +30,21 @@ namespace DNDS::Cauchy
             } });
     }
 
+    DomainGeometryArchive DomainGeometryArchive::CaptureLocal(const PreparedDomainGeometry &geometry, std::string &inventory)
+    {
+        return geometry.VisitSource([&](const auto &source) -> DomainGeometryArchive
+                                    {
+            using Source = std::decay_t<decltype(source)>;
+            if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                return CaptureMaterialLocal(geometry, inventory);
+            else
+            {
+                constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                return DomainGeometryArchive(std::make_shared<Data>(
+                    Geom::Cartesian::CartesianSolidSnapshot<dim>::CaptureFaceLocal(source.space, source.solid, inventory)));
+            } });
+    }
+
     DomainGeometryArchive DomainGeometryArchive::CaptureMaterialLocal(
         const PreparedDomainGeometry &geometry, std::string &inventory)
     {

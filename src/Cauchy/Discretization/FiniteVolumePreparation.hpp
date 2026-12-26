@@ -38,7 +38,7 @@ namespace DNDS::Cauchy
             std::optional<CFV::FiniteVolumePlan> preparedMetrics{};
             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction{};
             OptionalRef<const Redistribution> redistribution;
-            real *seconds = nullptr; ///< Owner's setup time, excluding shared agreement.
+            OptionalRef<real> seconds = nullptr; ///< Owner's setup time, excluding shared agreement.
         };
         static std::vector<std::optional<FiniteVolume>> Build(
             const MPIInfo &control, std::vector<std::optional<Input>> inputs);

@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CFV/Transition/ParentRangeTransfer.hpp"
+#include "CFV/Detail/ParentColumns.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Plans/CellPolynomialSampling.hpp"
 #include "CFV/Detail/CellSmoothScale.hpp"
@@ -65,6 +66,49 @@ TEST_CASE("Parent range migration preserves empty children and independent physi
     CheckPayload<I>(route, R::RowLayout::ColMajor(prefix.back(), 2), 2);
     CheckPayload<I>(route, R::RowLayout::TiledColMajor(prefix.back(), 2, 4), 2);
     CheckPayload<double>(route, R::RowLayout::Padded(std::vector<size_t>(prefix.back(), 2), 4), 2);
+}
+
+TEST_CASE("Grouped parent columns retain ghost suffixes and reject an incorrect child count collectively")
+{
+    const int next = (mpi.rank + 1) % mpi.size, previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    auto context = std::make_shared<R::CommunicationContext>(mpi.comm, true);
+    std::vector<std::vector<I>> send(mpi.size), receive(mpi.size);
+    send[next] = {1, 0};
+    receive[previous] = {0, 1};
+    auto route = R::RowTransferPlan::Known(context, 2, 2, send, receive);
+    R::Array<I> owners(R::RowLayout::Dense(2, 1)), ids(R::RowLayout::Dense(2, 1));
+    R::Array<float> input(R::RowLayout::TiledColMajor(3, 2, 4)), output(R::RowLayout::Dense(4, 2, 3));
+    {
+        auto write = input.Write();
+        auto origin = owners.Write();
+        auto initial = output.Write();
+        for (I i = 0; i < 2; ++i)
+            origin.View()(i, 0) = mpi.rank * 2 + i;
+        for (I i = 0; i < 3; ++i)
+            for (I j = 0; j < 2; ++j)
+                write.View()(i, j) = float(10 * mpi.rank + 2 * i + j);
+        initial.View()(3, 0) = -1;
+    }
+    const auto attempt = [&](bool corrupt)
+    {
+        std::vector<DNDS::CFV::Detail::ParentColumns> pending(3);
+        pending[0].Assign(route);
+        pending[0].Add(owners, ids, 1);
+        pending[2].Assign(route);
+        const std::vector<I> from{0, 0, 3}, to{0, corrupt && !mpi.rank ? 2 : 3, 3};
+        pending[2].Add(input, output, 2, std::cref(from), std::cref(to));
+        DNDS::CFV::Detail::ParentColumns::Exchange(mpi, pending);
+    };
+    CHECK_THROWS(attempt(true));
+    attempt(false);
+    const auto read = output.Read();
+    const auto parent = ids.Read();
+    for (I i = 0; i < 2; ++i)
+        CHECK(parent.View()(i, 0) == previous * 2 + 1 - i);
+    for (I i = 0; i < 3; ++i)
+        for (I j = 0; j < 2; ++j)
+            CHECK(read.View()(i, j) == float(10 * previous + 2 * i + j));
+    CHECK(read.View()(3, 0) == -1);
 }
 
 TEST_CASE("Parent range migration permits rank-local destination strides with collective checks")

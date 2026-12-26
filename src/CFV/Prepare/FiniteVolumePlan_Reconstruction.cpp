@@ -1,6 +1,7 @@
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/Detail/InverseSummaries.hpp"
 #include "CFV/Detail/ReconstructionPreparation.hpp"
+#include "CFV/Detail/ParentColumns.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Transition/ReconstructionMigration.hpp"
 #include "CFV/Math/ReconstructionMatrixAccess.hpp"
@@ -757,13 +758,15 @@ namespace DNDS::CFV
         const MPIInfo &control, const std::vector<std::optional<Input>> &slots)
     {
         const int n = slots.size() <= size_t(INT_MAX / 4) ? int(slots.size()) : -1;
-        std::array<int, 4> extent{n, -n, 1, 1};
+        std::array<int, 5> extent{n, -n, 1, 1, 1};
         for (const auto &slot : slots)
             if (slot)
             {
                 extent[2] = 0;
                 if (slot->capabilities.inverseDiagnostics)
                     extent[3] = 0;
+                if (slot->migrationSource)
+                    extent[4] = 0;
             }
         MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
         DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "inconsistent VR preparation slot count");
@@ -772,6 +775,8 @@ namespace DNDS::CFV
         std::vector<std::shared_ptr<ReconstructionData>> data;
         std::vector<std::optional<PreparationMode>> modes;
         std::vector<MPI::GroupDescription> groups;
+        std::vector<std::unique_ptr<ReconstructionMigration>> migrations;
+        std::vector<ParentColumns> columns;
         Detail::InverseSummaries summaries;
         MPI::LocalStage(control, [&]
                         {
@@ -780,6 +785,8 @@ namespace DNDS::CFV
             data.resize(slots.size());
             modes.resize(slots.size());
             groups.resize(slots.size());
+            migrations.resize(slots.size());
+            if (!extent[4]) columns.resize(slots.size());
             if (!extent[3]) summaries.Prepare(slots.size());
             for (size_t i = 0; i < slots.size(); ++i)
                 if (const auto &input = slots[i])
@@ -790,17 +797,31 @@ namespace DNDS::CFV
                         (!input->rebuild->IsCartesian() && input->rebuild->Mesh().DestinationMesh() == metrics.MeshOwner())),
                         "grouped VR requires the prepared unstructured destination");
                     const MPIInfo group(metrics.Communicator());
-                    const auto &mode = modes[i].emplace(*input, nullptr);
+                    if (input->migrationSource)
+                    {
+                        const auto started = MPI_Wtime();
+                        migrations[i] = PrepareMigration(*input, columns[i]);
+                        if (input->seconds) *input->seconds += MPI_Wtime() - started;
+                    }
+                    const auto &mode = modes[i].emplace(*input, migrations[i].get());
                     auto &g = groups[i];
                     g.members = group.size;
                     g.leader = group.rank == 0;
-                    g.bytes = std::to_string(mode.mask) + (input->rebuild ? "/rebuild" : "/fresh");
+                    g.bytes = std::to_string(mode.mask);
+                    if (migrations[i])
+                        g.bytes += "/migrate" + migrations[i]->signature;
+                    else
+                        g.bytes += input->migrationSource ? "/fallback" : input->rebuild ? "/rebuild" : "/fresh";
                     for (const int rank : MPI::ControlRanks(group.comm, group.size, control.comm))
                         g.bytes += "/" + std::to_string(rank);
                 } }, "invalid unstructured VR inputs on another rank");
         if (extent[2])
             return result;
         MPI::AgreeGroupDescriptions(control, groups);
+        // Every control rank enters the same round, including ranks with
+        // only rebuilt domains or no local member of a migrating mesh.
+        if (!extent[4])
+            ParentColumns::Exchange(control, columns);
         MPI::LocalStage(control, [&]
                         {
             for (size_t i = 0; i < slots.size(); ++i)
@@ -808,15 +829,20 @@ namespace DNDS::CFV
                 {
                     const auto started = MPI_Wtime();
                     auto completeStage = input->progress.Stage("VR/complete");
-                    if (input->rebuild)
+                    auto &migration = migrations[i];
+                    if (migration)
+                        migration->Finish(*input->rebuild);
+                    else if (input->rebuild && !input->migrationSource)
                         input->rebuild->Record("CFV/VR/operators", 0, false, "operator rebuild policy");
                     const auto &geometry = input->metrics._data;
-                    data[i] = Assemble(*input, geometry, *modes[i], nullptr);
+                    data[i] = Assemble(*input, geometry, *modes[i], migration.get());
                     {
                         auto setupStage = input->progress.Stage("VR/face-basis");
                         PrepareFaceBasis(*data[i], *geometry);
                     }
-                    if (input->capabilities.inverseDiagnostics)
+                    if (migration && migration->aggregateDiagnostics)
+                        data[i]->inverseDiagnostics = *migration->aggregateDiagnostics;
+                    else if (input->capabilities.inverseDiagnostics)
                         summaries.Add(i, data[i]->inverseDiagnostics);
                     if (input->seconds) *input->seconds += MPI_Wtime() - started;
                 } }, "unstructured VR assembly failed on another rank");

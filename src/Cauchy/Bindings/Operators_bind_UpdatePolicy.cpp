@@ -63,11 +63,10 @@ namespace DNDS::Cauchy::Bindings
         using Released = py::call_guard<py::gil_scoped_release>;
         m.def("_prepare_python_step", [](Domain &domain, real dt)
         {
+            // Reject an invalid borrowed domain before the fatal MPI boundary.
+            StageCoordinator::RequireStandaloneStep(domain);
             const auto comm = domain.Communicator();
             MPI::SolverFailureScope failure(comm);
-            DNDS_check_throw_info(!domain.Discretization().HasInterfaces() &&
-                                      !domain.Discretization().PreparedGeometry().Immersed(),
-                                  "interface and immersed domains advance through their Simulation");
             try
             {
                 return StageCoordinator(domain).PrepareStandalone(dt, [](const UpdatePolicyDescriptor &descriptor)

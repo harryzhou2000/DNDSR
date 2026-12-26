@@ -512,8 +512,8 @@ TEST_CASE("Prepared duplication posts overlapping groups before waiting and owns
             batch.Post(3, first);
             batch.Wait();
             CHECK(countPosts == expected);
-            CHECK(countWaits == int(member));
-            CHECK(postsBeforeWait == expected);
+            CHECK(countWaits == 2 * int(member));
+            CHECK(postsBeforeWait == int(member) + int(subset));
             CHECK(subgroupAgreements == 0);
             CHECK(reductionNumber == 1);
             // The last duplicate stays with the batch as on a rejected
@@ -548,13 +548,56 @@ TEST_CASE("Prepared duplication posts overlapping groups before waiting and owns
     MPI_Comm_free(&reversed);
 }
 
+TEST_CASE("Prepared duplication posts independent parents even after a repeated slot")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    // Three overlapping edges of a triangle. Ranks beyond the third are
+    // idle. Distinct singleton communicators also remain independent.
+    MPI_Comm parents[3];
+    for (int edge = 0; edge < 3; ++edge)
+    {
+        const bool member = control.size == 1 || control.rank == edge || control.rank == (edge + 1) % 3;
+        MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &parents[edge]);
+    }
+    constexpr int order[] = {0, 0, 1, 2, 1, 0, 2, 0};
+    const int distinct = (parents[0] != MPI_COMM_NULL) + (parents[1] != MPI_COMM_NULL) + (parents[2] != MPI_COMM_NULL);
+    const int depth = parents[0] != MPI_COMM_NULL ? 4 : distinct ? 2
+                                                                 : 0;
+    PreparedContextBatch batch(control.comm);
+    batch.Prepare(std::size(order));
+    {
+        CountReductions counts;
+        for (size_t i = 0; i < std::size(order); ++i)
+            batch.Post(i, parents[order[i]]);
+        CHECK(countPosts == distinct);
+        CHECK(countWaits == 0);
+        batch.Wait();
+        CHECK(postsBeforeWait == distinct);
+        CHECK(countWaits == depth);
+        CHECK(countPosts == 2 * distinct + 2 * int(parents[0] != MPI_COMM_NULL));
+        CHECK(reductionNumber == 0);
+    }
+    for (size_t i = 0; i < std::size(order); ++i)
+        if (const auto parent = parents[order[i]]; parent != MPI_COMM_NULL)
+        {
+            const auto owner = batch.Take(i);
+            const DNDS::MPIInfo group(owner->Communicator());
+            int relation = MPI_UNEQUAL;
+            MPI_Comm_compare(parent, group.comm, &relation);
+            CHECK(relation == MPI_CONGRUENT);
+            const auto total = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(int(i + 1), group.comm);
+            CHECK(total == group.size * int(i + 1));
+        }
+    for (auto &parent : parents)
+        if (parent != MPI_COMM_NULL)
+            MPI_Comm_free(&parent);
+}
+
 TEST_CASE("Prepared group adoption does not vote inside local classification")
 {
     MPI_Comm first = MPI_COMM_NULL, second = MPI_COMM_NULL;
-    MPI_Request requests[2];
-    MPI_Comm_idup(MPI_COMM_WORLD, &first, requests);
-    MPI_Comm_idup(MPI_COMM_WORLD, &second, requests + 1);
-    MPI_Waitall(2, requests, MPI_STATUSES_IGNORE);
+    MPI_Comm_dup(MPI_COMM_WORLD, &first);
+    MPI_Comm_dup(MPI_COMM_WORLD, &second);
     CountReductions counts;
     const auto a = CommunicationContext::AdoptPreparedChecked(first);
     const auto b = CommunicationContext::AdoptPreparedChecked(second);
@@ -661,8 +704,8 @@ TEST_CASE("Group policy agreement admits raw fallbacks before duplicating any co
     CountReductions count;
     const auto contexts = CommunicationPolicies::Prepare(control, inputs);
     CHECK(countPosts == 2);
-    CHECK(postsBeforeWait == 2);
-    CHECK(countWaits == 1);
+    CHECK(postsBeforeWait == 1);
+    CHECK(countWaits == 2);
     CHECK(subgroupAgreements == 0);
     CHECK(contexts[0]->SharesResource(*full));
     CHECK_FALSE(contexts[2]);

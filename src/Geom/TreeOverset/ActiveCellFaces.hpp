@@ -8,6 +8,9 @@
 namespace DNDS::Geom::Cartesian
 {
     class CartesianCellNumbering;
+    class CartesianSolidSnapshotBatch;
+    template <int dim>
+    class CartesianSolidMask;
 }
 
 namespace DNDS::Geom::TreeOverset
@@ -36,6 +39,13 @@ namespace DNDS::Geom::TreeOverset
     /// itself requires only local incidence and completed ghost flags.
     class ActiveCellFaces
     {
+        // These builders have authoritative ghost flags, from the shared
+        // activity round, the replayed records, or an all-fluid tree.
+        template <int dim>
+        friend class ActiveAssembly;
+        template <int dim>
+        friend class Cartesian::CartesianSolidMask;
+        friend class Cartesian::CartesianSolidSnapshotBatch;
         struct State;
         std::shared_ptr<const State> _state;
         explicit ActiveCellFaces(std::shared_ptr<const State> state) : _state(std::move(state)) {}

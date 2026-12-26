@@ -2,6 +2,7 @@
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/AST/TypeLoc.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Tooling/CommonOptionsParser.h>
 #include <clang/Tooling/Tooling.h>
@@ -24,14 +25,20 @@ namespace
     llvm::cl::opt<bool> direct("top-level", llvm::cl::desc("Do not inspect elements in arrays or standard wrappers"), llvm::cl::cat(category));
     llvm::cl::opt<bool> unique("unique-sites", llvm::cl::desc("Collapse template variants at each source declaration"), llvm::cl::cat(category));
     llvm::cl::opt<bool> locals("locals", llvm::cl::desc("Also inspect explicitly declared local variables"), llvm::cl::cat(category));
+    llvm::cl::opt<bool> details("policy-details", llvm::cl::desc("Append container classification and written type line range"), llvm::cl::cat(category));
     llvm::cl::list<std::string> scopes("scope", llvm::cl::desc("Only declarations in this file or subtree (repeatable)"),
                                        llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 
     struct Inventory
     {
+        struct Record
+        {
+            std::string text;
+            bool container = false;
+        };
         std::map<std::string, bool> roots;
         std::set<std::string> checked;
-        std::map<std::string, std::string> findings, exemptions;
+        std::map<std::string, Record> findings, exemptions;
     };
 
     std::string realPath(llvm::StringRef path)
@@ -90,28 +97,29 @@ namespace
         }
     };
 
-    bool forbidden(QualType type);
-    bool containsPointer(const TemplateArgument &argument)
+    bool forbidden(QualType type, bool onlyContainers);
+    bool containsPointer(const TemplateArgument &argument, bool onlyContainers)
     {
         if (argument.getKind() == TemplateArgument::Type)
-            return forbidden(argument.getAsType());
+            return forbidden(argument.getAsType(), onlyContainers);
         if (argument.getKind() == TemplateArgument::Pack)
-            return llvm::any_of(argument.pack_elements(), containsPointer);
+            return llvm::any_of(argument.pack_elements(), [=](const auto &element)
+                                { return containsPointer(element, onlyContainers); });
         return false;
     }
 
     // Semantic types prevent typedefs, using declarations, namespace aliases
     // and references to pointers from hiding a borrow.
-    bool forbidden(QualType type)
+    bool forbidden(QualType type, bool onlyContainers)
     {
         if (type.isNull())
             return false;
         auto value = type.getCanonicalType().getNonReferenceType();
         if (const auto *pack = value->getAs<PackExpansionType>())
-            return forbidden(pack->getPattern());
+            return forbidden(pack->getPattern(), onlyContainers);
         if (value->isPointerType())
         {
-            if (!containers)
+            if (!onlyContainers)
                 return true;
             do
                 value = value->getPointeeType();
@@ -124,11 +132,14 @@ namespace
         // A std::function stores the callback signature as a type argument.
         // Also inspect a C-style callback's signature for container borrows.
         if (const auto *signature = value->getAs<FunctionProtoType>())
-            return forbidden(signature->getReturnType()) || llvm::any_of(signature->param_types(), forbidden);
+            return forbidden(signature->getReturnType(), onlyContainers) ||
+                   llvm::any_of(signature->param_types(), [=](QualType parameter)
+                                { return forbidden(parameter, onlyContainers); });
         if (const auto *array = dyn_cast<ArrayType>(value.getTypePtr()))
-            return forbidden(array->getElementType());
+            return forbidden(array->getElementType(), onlyContainers);
         const Template wrapper(value);
-        return wrapper.Wrapper() && llvm::any_of(wrapper.arguments, containsPointer);
+        return wrapper.Wrapper() && llvm::any_of(wrapper.arguments, [=](const auto &argument)
+                                                 { return containsPointer(argument, onlyContainers); });
     }
 
     // Only an annotation directly attached to this declaration can justify
@@ -184,7 +195,29 @@ namespace
             return source;
         }
 
-        void inspect(const NamedDecl &decl, QualType type, const std::string &role, const std::string &api)
+        // Do not include parameters, initializers or a function body in a
+        // result's changed-line footprint. A trailing return has its own
+        // TypeLoc after the parameter list. Macros use the expansion site.
+        SourceRange writtenType(const DeclaratorDecl &decl, SourceLocation site) const
+        {
+            if (!decl.getTypeSourceInfo())
+                return site;
+            auto type = decl.getTypeSourceInfo()->getTypeLoc();
+            if (isa<FunctionDecl>(decl))
+            {
+                const auto fn = type.getAsAdjusted<FunctionTypeLoc>();
+                if (!fn)
+                    return site;
+                type = fn.getReturnLoc();
+            }
+            const auto begin = sm.getExpansionLoc(type.getBeginLoc());
+            const auto end = sm.getExpansionLoc(type.getEndLoc());
+            if (begin.isInvalid() || end.isInvalid() || !sm.isWrittenInSameFile(site, begin) || !sm.isWrittenInSameFile(site, end))
+                return site;
+            return {begin, end};
+        }
+
+        void inspect(const DeclaratorDecl &decl, QualType type, const std::string &role, const std::string &api)
         {
             const auto loc = sm.getExpansionLoc(decl.getLocation());
             if (loc.isInvalid() || decl.isImplicit() || decl.getDeclContext()->isExternCContext())
@@ -200,15 +233,28 @@ namespace
             // in just one specialization. Check all variants before merging.
             const auto key = site + (unique ? decl.getNameAsString() : api);
             results.checked.insert(key);
-            if (!forbidden(type))
+            if (!forbidden(type, containers))
                 return;
             const auto spelled = type.getAsString();
             const auto canonical = type.getCanonicalType().getAsString();
-            const auto text = site + api + " type=" + spelled + (spelled == canonical ? "" : " (canonical: " + canonical + ")");
-            if (const auto reason = exception(decl); !reason.empty())
-                results.exemptions.try_emplace(key, text + " [" + reason + "]");
-            else
-                results.findings.try_emplace(key, text);
+            auto text = site + api + " type=" + spelled + (spelled == canonical ? "" : " (canonical: " + canonical + ")");
+            const auto reason = exception(decl);
+            auto &records = reason.empty() ? results.findings : results.exemptions;
+            if (!reason.empty())
+                text += " [" + reason + "]";
+            const bool container = details && (containers || forbidden(type, true));
+            if (details)
+            {
+                const auto range = writtenType(decl, loc);
+                text += container ? " policy=container:" : " policy=raw:";
+                text += std::to_string(sm.getSpellingLineNumber(range.getBegin())) + ":" +
+                        std::to_string(sm.getSpellingLineNumber(range.getEnd()));
+            }
+            // Prefer the first container violation, even when a raw
+            // specialization appeared earlier at the same coalesced site.
+            auto &record = records[key];
+            if (record.text.empty() || (container && !record.container))
+                record = {std::move(text), container};
         }
 
         static bool device(const FunctionDecl &f)
@@ -342,9 +388,9 @@ int main(int argc, const char **argv)
             return 2;
         }
     for (const auto &entry : out.exemptions)
-        llvm::outs() << "EXEMPT " << entry.second << '\n';
+        llvm::outs() << "EXEMPT " << entry.second.text << '\n';
     for (const auto &entry : out.findings)
-        llvm::outs() << "POINTER " << entry.second << '\n';
+        llvm::outs() << "POINTER " << entry.second.text << '\n';
     llvm::outs() << "SUMMARY declarations=" << out.checked.size() << " findings=" << out.findings.size()
                  << " exemptions=" << out.exemptions.size() << '\n';
     return fail && !out.findings.empty() ? 1 : 0;

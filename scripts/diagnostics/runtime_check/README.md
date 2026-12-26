@@ -68,14 +68,33 @@ entries and container pointers in selected native solver, mesh and algebra
 entries. Removing coverage of a required setup header fails the job.
 The second command checks container pointers in the production modules
 across the CPU source database. Add `--since REV` to reject other raw
-pointers on new lines under `src`, including parsed untracked files.
-An unparsed header or a CUDA-only instantiation is outside this check.
+pointers on changed lines under `src`, including parsed untracked files.
+That mode keeps both existing policies. Each host translation unit is
+parsed once, including the setup entries. Both the name and the written
+type count, even when a return type follows the parameter list. Edits to a
+function body alone do not bring an unchanged signature into scope.
 
 ```bash
 export CPLUS_INCLUDE_PATH="$(mpicxx --showme:incdirs | tr ' ' ':')${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
 python3 scripts/diagnostics/runtime_check/check_pointers.py --checker "$tool_build/dnds-pointer-check" --database "$host_build" --ci
 python3 scripts/diagnostics/runtime_check/check_pointers.py --checker "$tool_build/dnds-pointer-check" --database "$host_build" --jobs 8
 ```
+
+For a fast review of new API declarations only, build the affected host
+targets with Ninja and use the same command with `--ninja-since REV`.
+Supply a revision that exists in this checkout, typically the merge base.
+The runner uses the compilation database for changed C++ sources and
+selects one known host includer per changed header from `ninja -t deps`.
+It reuses selected sources when possible. Missing source commands,
+headers without a valid provider and files with no matching host
+declarations fail coverage. The inspected suffixes are `.cpp`, `.cc`, `.cxx`, `.h`, `.hh`, `.hpp`, `.hxx`, `.inc`, `.inl`, `.ipp` and `.tpp`.
+This optional mode does not run the existing setup and container gates.
+Retain the full audit for other template instantiations and build variants.
+
+Both differential modes use the declaration site in the parsed source.
+An edit confined to a type alias, a macro definition, or an expression
+that changes a deduced type can affect an untouched declaration elsewhere.
+Unparsed headers and CUDA-only instantiations remain outside the CPU audit.
 
 For a wider inventory, supply more source files from the compilation
 database. The checker reports declarations seen through these translation
@@ -88,6 +107,7 @@ across batches before counting. A failed parse leaves that batch incomplete.
 | `--container-only` | Flag pointers to `DNDS::Runtime::ArrayHandle` and `ArrayPairHandle` (including `Array` and `ArrayPair`), standard sequence and associative containers, strings and container adaptors. |
 | `--top-level` | Check the declared type after desugaring and removing references. Skip nested elements. Combined with `--container-only`, this catches `const std::vector<int> *` and `Array<T> *const &`, while leaving collections of pointers to the wider report. |
 | `--unique-sites` | Collapse repeated instantiations by source location, role, parameter number and unqualified declaration name. Keep the first failing type. All instantiations are still checked. |
+| `--policy-details` | Append `policy=raw:FIRST:LAST` or `policy=container:FIRST:LAST` to each record, giving inclusive written type lines. A missing or cross-file type location falls back to the name. A container finding takes precedence when coalescing variants at a site. |
 | `--locals` | Include explicit local variable declarations, including deduced pointer types. |
 | `--scope=path` | Restrict the report to one file or directory tree, resolved from the invoking directory. Repeat for several scopes. Each scope must contribute at least one inspected declaration. |
 | `--fail-on-findings` | Exit 1 if any unsuppressed finding remains. A completed advisory report exits 0. Invalid inputs, missing scope coverage or compiler failures exit 2. |

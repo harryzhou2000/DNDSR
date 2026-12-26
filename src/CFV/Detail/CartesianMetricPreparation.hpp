@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 
 namespace DNDS::CFV::Detail
@@ -22,7 +24,7 @@ namespace DNDS::CFV::Detail
         {
             std::variant<Geometry<2>, Geometry<3>> geometry;
             FiniteVolumeMetricOptions options;
-            real *seconds = nullptr;
+            OptionalRef<real> seconds = nullptr;
         };
 
         /// Local validation and option rebinding only. A recut already

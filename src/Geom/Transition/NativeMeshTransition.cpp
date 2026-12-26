@@ -263,6 +263,55 @@ namespace DNDS::Geom
         }
     }
 
+    NativeMeshTransition::Recreation::Recreation(NativeOwnedMeshData &capture, const ReorderInput &request)
+        : retained(request)
+    {
+        const auto &bindings = Bindings();
+        for (auto kind : request.destroyKinds)
+        {
+            DNDS_check_throw_info((kind == EntityKind::Face || kind == EntityKind::Edge) && capture.spaces.count(kind),
+                                  "only existing native Face or Edge families can be reconstructed");
+            starts.emplace(kind, capture.identity.nextIds.at(kind));
+            capture.spaces.erase(kind);
+            capture.ids.erase(kind);
+            capture.identity.nextIds.erase(kind);
+            for (size_t slot = 0; slot < capture.relations.size(); ++slot)
+                if (bindings[slot].from == kind || bindings[slot].to == kind)
+                    capture.relations[slot].reset();
+            for (auto item = capture.namedRelations.begin(); item != capture.namedRelations.end();)
+            {
+                const auto path = item->first.Path();
+                if (std::find(path.begin(), path.end(), kind) != path.end())
+                    item = capture.namedRelations.erase(item);
+                else
+                    ++item;
+            }
+            if (capture.provenance)
+            {
+                capture.provenance->sourceIds.erase(kind);
+                capture.provenance->sourceKinds.erase(kind);
+                if (capture.provenance->sourceIds.empty())
+                    capture.provenance.reset();
+            }
+            if (kind == EntityKind::Face)
+            {
+                capture.faceInfo.reset();
+                capture.cellFacesPbi.reset();
+                capture.faceNodesPbi.reset();
+                capture.relations[size_t(MeshRelation::CellFaceCells)].reset();
+                capture.requirements.faces = capture.requirements.cellFaceNeighbors = capture.requirements.allFaceCellsLocal = false;
+            }
+            else
+            {
+                capture.edgeInfo.reset();
+                capture.cellEdgesPbi.reset();
+                capture.edgeNodesPbi.reset();
+                capture.requirements.edges = false;
+            }
+        }
+        retained.destroyKinds.clear();
+    }
+
     NativeMeshTransitionResult NativeMeshTransition::Build(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                            const ReorderInput &input, int ghostLayers)
     {
@@ -292,43 +341,11 @@ namespace DNDS::Geom
         Agree(mpi, reconstruction, source.PreparationCommunication());
         if (input.destroyKinds.empty())
             return BuildImpl(source, mpi, input, ghostLayers, nullptr);
-        auto stripped = NativeMeshAssembler::CaptureOwned(source, mpi);
-        const auto &bindings = Bindings();
-        std::map<EntityKind, index> starts;
+        auto capture = NativeMeshAssembler::CaptureOwned(source, mpi);
+        std::optional<Recreation> recreation;
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
-                                        {
-            for (auto kind : requested)
-            {
-                starts.emplace(kind,source.NextEntityId(kind));
-                stripped.spaces.erase(kind); stripped.ids.erase(kind); stripped.identity.nextIds.erase(kind);
-                for (size_t slot = 0; slot < stripped.relations.size(); ++slot)
-                    if (bindings[slot].from == kind || bindings[slot].to == kind) stripped.relations[slot].reset();
-                for (auto item = stripped.namedRelations.begin(); item != stripped.namedRelations.end();)
-                {
-                    const auto path = item->first.Path();
-                    if (std::find(path.begin(),path.end(),kind) != path.end()) item = stripped.namedRelations.erase(item);
-                    else ++item;
-                }
-                if (stripped.provenance)
-                {
-                    stripped.provenance->sourceIds.erase(kind); stripped.provenance->sourceKinds.erase(kind);
-                    if (stripped.provenance->sourceIds.empty()) stripped.provenance.reset();
-                }
-                if (kind == EntityKind::Face)
-                {
-                    stripped.faceInfo.reset(); stripped.cellFacesPbi.reset(); stripped.faceNodesPbi.reset();
-                    stripped.relations[size_t(MeshRelation::CellFaceCells)].reset();
-                    stripped.requirements.faces = stripped.requirements.cellFaceNeighbors = stripped.requirements.allFaceCellsLocal = false;
-                }
-                else
-                {
-                    stripped.edgeInfo.reset(); stripped.cellEdgesPbi.reset(); stripped.edgeNodesPbi.reset();
-                    stripped.requirements.edges = false;
-                }
-            } });
-        auto retained = input;
-        retained.destroyKinds.clear();
-        auto moved = BuildOwnedImpl(stripped, mpi, retained, nullptr);
+                                        { recreation.emplace(capture, input); });
+        auto moved = BuildOwnedImpl(capture, mpi, recreation->retained, nullptr);
         // Field source associations are the original publication, not the
         // temporary owned-family projection with equivalent numbering.
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
@@ -336,7 +353,7 @@ namespace DNDS::Geom
             moved.sourceSpaces.clear();
             for (const auto &[kind,family] : source._spaces) moved.sourceSpaces.emplace(kind,family.identity); });
         moved.owned = NativeMeshTopology::Build(std::move(moved.owned), mpi, input.destroyKinds.count(EntityKind::Face),
-                                                input.destroyKinds.count(EntityKind::Edge), starts);
+                                                input.destroyKinds.count(EntityKind::Edge), recreation->starts);
         NativeMeshTransitionResult result;
         result.transfers = std::move(moved.transfers);
         result.incoming = std::move(moved.incoming);

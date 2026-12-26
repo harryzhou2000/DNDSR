@@ -130,6 +130,13 @@ namespace DNDS::Geom
             int dimension, Runtime::Array<real> coordinates,
             std::shared_ptr<Runtime::CommunicationContext> context,
             const std::vector<std::pair<index, index>> &sourcePieces = {});
+        /// Same coordinate layout as FromOwnedPatchUnion. Each row belongs
+        /// to one group in [0, groups). A query names its group by body ID.
+        /// Empty groups and locally absent sources are valid.
+        static BoundaryGeometry FromOwnedPatchGroups(
+            int dimension, Runtime::Array<real> coordinates,
+            std::shared_ptr<Runtime::CommunicationContext> context,
+            size_t groups, const std::vector<index> &groupIds);
         bool SupportsClassification() const;
         int PhysicalDimension() const;
         index Size() const;

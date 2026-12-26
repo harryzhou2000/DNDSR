@@ -48,6 +48,9 @@ namespace DNDS::Cauchy
         StepResult CheckRates(const std::vector<EquationDofs *> &rates, bool initial);
 
     public:
+        /// Local admission before creating a standalone schedule or reserving
+        /// a commit. Simulation owns every grouped implicit correction.
+        static void RequireStandaloneStep(const Domain &);
         explicit StageCoordinator(Domain &);
         StageCoordinator(const Slots &, const std::unique_ptr<SpatialBatch> &,
                          const NumericalReductions &, MPI_Comm, int root, const TimeSettings &);

@@ -148,6 +148,7 @@ namespace DNDS::Cauchy
         bool _interrupted = false;
         bool _measureHistory = false;
         bool CanObserve() const;
+        bool CanCorrect() const;
         bool HasLocalHistory() const;
         void CombineHistory();
         void ApplyLinear(std::optional<int> coupledStage);

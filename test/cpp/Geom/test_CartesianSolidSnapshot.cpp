@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Geom/Cartesian/CartesianActiveComponents.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include <filesystem>
@@ -16,12 +17,38 @@ namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 
+// Catch a return to member-by-member metadata agreement or balance search
+// without deliberately stranding any peers in a mismatched schedule.
+static thread_local size_t collectives = 0, memberCollectives = 0;
+static thread_local bool observeMembers = false;
+static void RecordCollective(MPI_Comm comm)
+{
+    ++collectives;
+    if (observeMembers)
+    {
+        int relation = MPI_UNEQUAL;
+        PMPI_Comm_compare(comm, mpi.comm, &relation);
+        memberCollectives += relation != MPI_IDENT && relation != MPI_CONGRUENT;
+    }
+}
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    RecordCollective(comm);
+    return PMPI_Allreduce(send, receive, count, type, op, comm);
+}
+extern "C" int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, MPI_Comm comm)
+{
+    RecordCollective(comm);
+    return PMPI_Bcast(buffer, count, type, root, comm);
+}
+
 namespace
 {
     template <int dim>
-    C::CartesianCellSpace<dim> Space(D::SfcOrdering order, unsigned level, bool periodic, bool rotated = false, bool adaptive = false)
+    C::CartesianCellSpace<dim> Space(D::SfcOrdering order, unsigned level, bool periodic, bool rotated = false, bool adaptive = false,
+                                     MPI_Comm group = MPI_COMM_NULL)
     {
-        auto context = R::CommunicationContext::Duplicate(mpi.comm);
+        auto context = R::CommunicationContext::Duplicate(group == MPI_COMM_NULL ? mpi.comm : group);
         auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 6, level, order);
         if (adaptive)
         {
@@ -106,6 +133,73 @@ namespace
     }
 
     template <int dim>
+    struct SnapshotRecut
+    {
+        using Batch = C::CartesianSolidSnapshotBatch;
+        C::CartesianCellSpace<dim> source;
+        C::CartesianSolidMask<dim> mask;
+        C::CartesianCellSpace<dim> target;
+        std::optional<R::RowTransferPlan> route;
+
+        explicit SnapshotRecut(MPI_Comm group)
+            : source(Space<dim>(D::SfcOrdering::Hilbert, 2, true, true, true, group)),
+              mask(C::CartesianSolidMask<dim>::Prepare(source, {Body()})), target(source)
+        {
+            const DNDS::MPIInfo ranks(group);
+            const auto &tree = source.Mesh().Topology();
+            if (dim == 2)
+            {
+                // Leave zero-row members while the other mesh retains ghosts.
+                std::vector<uint64_t> cuts(size_t(ranks.size) + 1, tree.Topology().RootEnd());
+                cuts[0] = 0;
+                auto moved = tree.Repartition(cuts, &route);
+                target = C::CartesianCellSpace<dim>::Build(source.Mesh().Rebuilt(std::move(moved)));
+            }
+            if (!route)
+            {
+                std::vector<std::vector<I>> rows(size_t(ranks.size));
+                for (I row = 0; row < tree.OwnedCount(); ++row)
+                    rows[ranks.rank].push_back(row);
+                route.emplace(R::RowTransferPlan::Known(tree.Context(), tree.OwnedCount(), tree.OwnedCount(), rows, rows));
+            }
+        }
+
+        static C::SolidBodyCertificate Body()
+        {
+            auto body = Slab<dim>(0, .55);
+            body.faceZoneDefinition = "vary-by-dimension-and-y";
+            body.faceZone = [](I, const G::ElementsGeometry::QueryBox &bounds, const G::ElementsGeometry::GeometryPoint &)
+            { return int32_t(10 * dim + (bounds.lower[1] >= .5 ? 1 : 0)); };
+            return body;
+        }
+
+        Batch::Input<dim> Input() const { return {source, mask, *route, target}; }
+
+        void Check(const Batch::Snapshot &image, const Batch::Mask &restored) const
+        {
+            const auto &snapshot = std::get<C::CartesianSolidSnapshot<dim>>(image.value());
+            const auto &actual = std::get<C::CartesianSolidMask<dim>>(restored.value());
+            SameSolid(snapshot, target, actual);
+            // Reclassify independently, including the zone callbacks and
+            // the ordinary separate body and activity halos.
+            const auto expected = C::CartesianSolidMask<dim>::Prepare(target, {Body()});
+            SameSolid(snapshot, target, expected);
+            CHECK(expected.Summary().cells == actual.Summary().cells);
+            CHECK(expected.Summary().volumeUnits == actual.Summary().volumeUnits);
+            const auto fresh = expected.AcquireRead();
+            const auto replay = actual.AcquireRead();
+            const auto a = fresh.HostView(), b = replay.HostView();
+            for (I cell = target.Cells().NumOwned(); cell < target.Cells().NumLocal(); ++cell)
+            {
+                CHECK(a.Record(cell).kind == b.Record(cell).kind);
+                CHECK(a.Record(cell).body == b.Record(cell).body);
+                CHECK(a.Record(cell).zone == b.Record(cell).zone);
+                CHECK(a.faces.IsActive(cell) == b.faces.IsActive(cell));
+            }
+        }
+    };
+
+    template <int dim>
     void RoundTrip(D::SfcOrdering order)
     {
         auto space = Space<dim>(order, 2, true, true, true);
@@ -119,6 +213,13 @@ namespace
         C::SolidGuardSettings guards;
         guards.generation = 39;
         auto mask = C::CartesianSolidMask<dim>::Prepare(space, {body}, guards);
+        std::string inventory;
+        const auto before = collectives;
+        const auto local = C::CartesianSolidSnapshot<dim>::CaptureFaceLocal(space, mask, inventory);
+        CHECK(collectives == before);
+        CHECK_FALSE(inventory.empty());
+        DNDS::MPI::AgreeGroupDescriptions(mpi, {{mpi.size, mpi.rank == 0, inventory}});
+        SameSolid(local, space, mask);
         const auto snapshot = C::CartesianSolidSnapshot<dim>::Capture(space, mask, D::BalanceMode::Full);
         CHECK(snapshot.Generation() == 39);
         CHECK(mask.Summary().cells[size_t(C::SolidCellKind::ForcingBand)] > 0);
@@ -278,6 +379,85 @@ TEST_CASE("Cartesian static solid snapshots preserve labels and replay without g
     {
         RoundTrip<2>(order);
         RoundTrip<3>(order);
+    }
+}
+
+TEST_CASE("Solid migration groups 2D and 3D snapshots with permuted memberships")
+{
+    using Batch = C::CartesianSolidSnapshotBatch;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm reversed = MPI_COMM_NULL, subset = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, 0, -mpi.rank, &reversed);
+    MPI_Comm_split(mpi.comm, mpi.size == 1 || mpi.rank + 1 < mpi.size ? 0 : MPI_UNDEFINED, -mpi.rank, &subset);
+    {
+        SnapshotRecut<3> volume(reversed);
+        std::optional<SnapshotRecut<2>> plane;
+        std::vector<Batch::Slot> slots(3);
+        if (subset != MPI_COMM_NULL)
+            slots[0].emplace(plane.emplace(subset).Input());
+        slots[2].emplace(volume.Input());
+        const auto before = memberCollectives;
+        observeMembers = true;
+        auto images = Batch::Routed(mpi, slots, control);
+        const auto restored = Batch::Replay(control, slots, images);
+        observeMembers = false;
+        CHECK(memberCollectives == before);
+        CHECK(bool(images[0]) == bool(plane));
+        CHECK(bool(restored[0]) == bool(plane));
+        CHECK_FALSE(images[1]);
+        CHECK_FALSE(restored[1]);
+        if (plane)
+            plane->Check(images[0], restored[0]);
+        volume.Check(images[2], restored[2]);
+        // A local replay input mismatch must fail on all control ranks before
+        // the next round can begin, even for nonmembers of the offending slot.
+        if (mpi.rank == 0)
+            images[0].reset();
+        CHECK_THROWS(Batch::Replay(control, slots, images));
+    }
+    if (subset != MPI_COMM_NULL)
+        MPI_Comm_free(&subset);
+    MPI_Comm_free(&reversed);
+}
+
+TEST_CASE("Periodic face balance certifies only face-level checkpoint captures")
+{
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = D::DistributedDyadicTree<2>::Uniform(context, 3, 1, D::SfcOrdering::Hilbert);
+    // Leave the lower-left quadrant at level one. A level-three leaf
+    // touches it only at the center corner, even with both axes periodic.
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        std::vector<uint8_t> flags(size_t(tree.OwnedCount()));
+        for (I row = 0; row < tree.OwnedCount(); ++row)
+        {
+            const auto key = tree.OwnedNode(row);
+            flags[size_t(row)] = pass == 0 ? key.anchor[0] || key.anchor[1]
+                                           : key.anchor[0] == 4 && key.anchor[1] == 4;
+        }
+        tree = tree.RefineOwned(flags);
+    }
+    C::PeriodicAxes<2> periodic;
+    periodic.enabled.fill(true);
+    const auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, {}, nullptr, {}, periodic));
+    const auto mask = C::CartesianSolidMask<2>::Prepare(space, {});
+    std::string inventory;
+    const auto image = C::CartesianSolidSnapshot<2>::CaptureFaceLocal(space, mask, inventory);
+    CHECK(image.Keys().Identity() == tree.OwnedKeys().Identity());
+    CHECK_NOTHROW(C::CartesianSolidSnapshot<2>::Capture(space, mask));
+    CHECK_THROWS(C::CartesianSolidSnapshot<2>::Capture(space, mask, D::BalanceMode::FaceEdge));
+    CHECK_THROWS(C::CartesianSolidSnapshot<2>::Capture(space, mask, D::BalanceMode::Full));
+
+    C::SolidGuardSettings guards;
+    guards.generation = mask.Generation() + 1;
+    const auto replacement = C::CartesianSolidMask<2>::Prepare(space, {}, guards);
+    std::string next;
+    C::CartesianSolidSnapshot<2>::CaptureFaceLocal(space, replacement, next);
+    CHECK(next != inventory);
+    if (mpi.size > 1)
+    {
+        std::vector<DNDS::MPI::GroupDescription> mixed{{mpi.size, mpi.rank == 0, mpi.rank ? next : inventory}};
+        CHECK_THROWS(DNDS::MPI::AgreeGroupDescriptions(mpi, mixed));
     }
 }
 

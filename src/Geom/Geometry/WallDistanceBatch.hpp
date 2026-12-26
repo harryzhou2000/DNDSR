@@ -19,8 +19,8 @@ namespace DNDS::Geom
 
         /// The default replicated search keeps member rank order. Each phase
         /// posts all required gathers before waiting. Point queries share the
-        /// prepared service by dimension. Explicit distributed BVH retains its
-        /// own per-membership adaptive protocol. All paths share one reverse
+        /// prepared service by dimension. Distributed BVH shares bounded
+        /// descent and primitive pulls. All paths share one reverse
         /// wall-mark transfer and one forward vector transfer on control.
         static void Build(const std::shared_ptr<Runtime::CommunicationContext> &control,
                           const std::vector<std::optional<Input>> &inputs);

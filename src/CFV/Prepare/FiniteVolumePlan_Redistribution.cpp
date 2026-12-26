@@ -47,6 +47,6 @@ namespace DNDS::CFV
         DNDS_check_throw_info(transfer.Mesh().SourceMesh() == _data->Unstructured().mesh,
                               "FV migration source differs");
         return ConstructMetricsImpl(transfer.Mesh().DestinationMesh(), _data->options,
-                                    policy == DerivedDataPolicy::Rebuild ? nullptr : this, &transfer);
+                                    policy == DerivedDataPolicy::Rebuild ? OptionalRef<const FiniteVolumePlan>{} : std::cref(*this), std::ref(transfer));
     }
 }

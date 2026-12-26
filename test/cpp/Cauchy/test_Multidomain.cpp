@@ -16,6 +16,7 @@
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/TreeOverset/MaterialWallDistance.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include "../CFV/CartesianFVFixture.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
@@ -253,6 +254,69 @@ TEST_CASE("Fresh unstructured RANS walls gather by phase and publish all halos t
         }
     C::EnsureDomainWallDistances(control, inputs, placement.ControlContext());
     verify();
+    for (auto slot : placement.LocalDomains())
+        if (slot < 2)
+        {
+            auto &search = settings[slot].mesh.wallSearch;
+            search.backend = "distributedBVH";
+            search.prefixDepth = 0;
+            search.replyBytes = slot == 0 ? 208 : 832;
+            search.requestBytes = 8;
+        }
+    wallRounds = {placement.Control()};
+    C::EnsureDomainWallDistances(control, inputs, placement.ControlContext());
+    wallRounds.control = MPI_COMM_NULL;
+    CHECK(wallRounds.blocking == 0);
+    CHECK(wallRounds.counts == (mpi.rank < 2 ? 2 : 0));
+    CHECK(wallRounds.patches == (mpi.rank < 2 ? 2 : 0));
+    CHECK(wallRounds.joins == (mpi.rank < 2 ? 2 : 0));
+    CHECK_FALSE(wallRounds.pending);
+    verify();
+
+    // The first fitted mesh has two different represented walls. The
+    // second has two zone lists but just one represented wall. Each
+    // physical selection should contribute exactly one directory.
+    namespace O = DNDS::Geom::TreeOverset;
+    std::vector<std::optional<O::MaterialWallInput>> material(groups.size());
+    for (auto slot : placement.LocalDomains())
+        if (slot < 2)
+        {
+            O::WallDistanceInput request;
+            request.domain = groups[slot].name;
+            request.competition = {8, slot == 0 ? 7 : 99};
+            request.noSlip = {8};
+            request.search = settings[slot].mesh.wallSearch;
+            material[slot].emplace(O::MaterialWallInput{*meshes[slot], std::move(request), true});
+        }
+    wallRounds = {placement.Control()};
+    const auto fitted = O::MaterialWallDistance::PrepareBatch(placement.ControlContext(), 3, std::move(material));
+    wallRounds.control = MPI_COMM_NULL;
+    CHECK(wallRounds.blocking == 0);
+    CHECK(wallRounds.counts == (mpi.rank < 2 ? 3 : 0));
+    CHECK(wallRounds.patches == (mpi.rank < 2 ? 3 : 0));
+    CHECK(wallRounds.joins == (mpi.rank < 2 ? 2 : 0));
+    CHECK_FALSE(wallRounds.pending);
+    for (auto slot : placement.LocalDomains())
+        if (slot < 2)
+        {
+            const auto &mesh = *meshes[slot];
+            REQUIRE(fitted[slot]);
+            const auto distances = fitted[slot]->nodal.Read();
+            const auto owned = fitted[slot]->numerical.Read(), ghost = fitted[slot]->numericalGhost.Read();
+            for (I i = 0; i < mesh.NumNodeProc(); ++i)
+            {
+                const auto point = mesh.Coord(i);
+                if (i < mesh.NumNode())
+                {
+                    const auto nearest = std::min(point.minCoeff(), 1 - point.maxCoeff());
+                    CHECK(distances.View()(i, 0) == (slot == 0 ? nearest : point[1]));
+                    CHECK(distances.View()(i, 2) == point[1]);
+                }
+                for (I d = 0; d < 3; ++d)
+                    CHECK((i < mesh.NumNode() ? owned.View()(i, d) : ghost.View()(i - mesh.NumNode(), d)) ==
+                          mesh.NodeWallDist(i)[d]);
+            }
+        }
 }
 
 TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dependency rounds")
@@ -679,11 +743,19 @@ TEST_CASE("Complementary domain work precedes one packed nonlinear observation")
             sessions.push_back(C::NonlinearSession::Prepare(setup, 0, std::move(problem)));
         }
         for (auto &session : sessions)
+            group.domains.emplace_back(session);
+        // This fixture only supplies observations. A native solve cannot
+        // enter a per-session correction, even from a custom DITR policy.
+        group.policy = setup.policy;
+        group.communication = placement.ControlContext();
+        CHECK_THROWS_WITH_AS(C::SolveNonlinearGroup(group), doctest::Contains("correction providers"), std::exception);
+        CHECK_THROWS_WITH_AS(group.Correct(), doctest::Contains("correction providers"), std::exception);
+        CHECK_THROWS_WITH_AS(group.AdvanceCoupledStage(0), doctest::Contains("correction providers"), std::exception);
+        for (auto &session : sessions)
         {
             session.BeginIteration();
             session.AdvanceStage(0);
             session.AdvanceStage(1);
-            group.domains.emplace_back(session);
         }
         blockingNormVotes = postedNormVotes = 0;
         countingNorms = true;
@@ -2033,6 +2105,36 @@ TEST_CASE("Checked DITR midpoint and exact retry admit all polynomial domains to
         for (auto i : run.Placement().LocalDomains())
             if (i >= 2)
                 CHECK(Values(run.GetDomain(i)) == Values(run.GetDomain(i % 2)));
+    }
+}
+
+TEST_CASE("Borrowed implicit domains reject standalone steps before admission or mutation")
+{
+    for (const auto *coupling : {"perDomain", "rankLocal"})
+    {
+        CAPTURE(coupling);
+        C::Json input{{"domains", Domains(mpi.size > 1)}, {"time", {{"method", "bdf1"}}}, {"linearCoupling", coupling}};
+        input["defaults"]["numerics"] = {{"reconstruction", "constant"}, {"flux", "rusanov"}};
+        input["defaults"]["implicit"] = {{"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"iterations", 2}, {"stopping", "fixedCount"}}}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                          { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+        for (auto slot : run.Placement().LocalDomains())
+        {
+            auto &domain = run.GetDomain(slot);
+            const auto trial = domain.TrialIdentifier();
+            blockingNormVotes = postedNormVotes = 0;
+            countingNorms = true;
+            CHECK_THROWS_WITH_AS((void)domain.BeginStep(.001), doctest::Contains("managed implicit"), std::exception);
+            CHECK_THROWS_WITH_AS((void)domain.PrepareStep(.001), doctest::Contains("managed implicit"), std::exception);
+            CHECK_THROWS_WITH_AS((void)domain.Advance(.001), doctest::Contains("managed implicit"), std::exception);
+            CHECK_THROWS_WITH_AS(domain.CommitStep(), doctest::Contains("managed implicit"), std::exception);
+            countingNorms = false;
+            CHECK(blockingNormVotes.load() == 0);
+            CHECK(postedNormVotes.load() == 0);
+            CHECK(domain.TrialIdentifier() == trial);
+        }
+        REQUIRE(run.Advance(.001).accepted);
     }
 }
 

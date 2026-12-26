@@ -9,6 +9,7 @@
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Core/Algorithm.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "CFV/Detail/ParentColumns.hpp"
 
 namespace DNDS::CFV
 {
@@ -107,7 +108,7 @@ namespace DNDS::CFV
         // Fresh and rebuilt geometry need only the completed wall flags.
         // An imported cache can additionally move owned samples via transfer.
         void ConstructWallSamples(Detail::FiniteVolumeData &data, OptionalRef<const R::ArrayPair<uint8_t>> flags,
-                                  const WallDistanceSamples *source = nullptr, DerivedDataTransfer *transfer = nullptr)
+                                  OptionalRef<const WallDistanceSamples> source = {}, OptionalRef<DerivedDataTransfer> transfer = {}, OptionalRef<Detail::ParentColumns> columns = {})
         {
             const auto &wall = data.options.wallDistance.value();
             auto &geometry = data.Unstructured();
@@ -116,7 +117,7 @@ namespace DNDS::CFV
                 wall.retainFirstLayer, wall.replaceFirstLayerSamples, wall.centerQuadratureSamples,
                 &geometry.cellQuadratures.at(wall.integrationOrder).PointLayout(),
                 wall.integrationOrder == data.faceIntOrder ? &geometry.faceOffsets : nullptr,
-                source, transfer));
+                source, transfer, columns));
         }
 
         struct CellScaleWork
@@ -207,18 +208,20 @@ namespace DNDS::CFV
     }
 
     Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
-                                                                   real *seconds)
+                                                                   OptionalRef<real> seconds)
         : _mesh(std::move(mesh)), _options(std::move(options)), _seconds(seconds) {}
 
     Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer,
-                                                                   real *seconds)
+                                                                   OptionalRef<real> seconds, bool importOwned)
     {
         source.Validate();
         DNDS_check_throw_info(!source.IsCartesian() && !transfer.IsCartesian() && transfer.Mesh().SourceMesh() == source.MeshOwner(),
                               "FV cell metric rebuild source differs");
         _mesh = transfer.Mesh().DestinationMesh();
         _options = source._data->options;
-        _rebuild = &transfer;
+        _transition = std::ref(transfer);
+        if (importOwned)
+            _import = std::cref(source);
         _seconds = seconds;
     }
 
@@ -233,19 +236,23 @@ namespace DNDS::CFV
         std::vector<std::optional<CellSmoothScalePreparation>> &slots)
     {
         const MPIInfo mpi(control.Communicator());
-        int localRounds = -1;
+        std::array<int, 3> schedule{-1, 0, 0};
+        auto &localRounds = schedule[0];
         size_t maskCount = 0;
         for (const auto &slot : slots)
             if (slot)
             {
-                localRounds = std::max({localRounds, 0, slot->_options.nIterCellSmoothScale});
+                localRounds = std::max({localRounds, 0, slot->_import ? 0 : slot->_options.nIterCellSmoothScale});
+                schedule[1] |= int(bool(slot->_import));
+                schedule[2] |= int(slot->_import && slot->_options.wallDistance && NeedsFirstLayer(slot->_options));
                 if (NeedsFirstLayer(slot->_options))
                     ++maskCount;
             }
         // A first-layer-only domain still exchanges one row per cell.
         if (maskCount)
             localRounds = std::max(localRounds, 1);
-        const int rounds = MPI::AllreduceValue<MPI::Reduction::Max>(localRounds, mpi.comm);
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
+        const int rounds = schedule[0];
         if (rounds < 0)
             return false;
 
@@ -268,8 +275,8 @@ namespace DNDS::CFV
                     else
                         entry.duplicate = group;
                     entry.collectivePreflight = slot->_options.collectivePreflight;
-                    entry.protocol = slot->_rebuild ? "rebuild" : "fresh";
-                    for (auto field : DescribeMetrics(slot->_options, false, true))
+                    entry.protocol = slot->_import ? "import" : slot->_transition ? "rebuild" : "fresh";
+                    for (auto field : DescribeMetrics(slot->_options, bool(slot->_import), true))
                         entry.protocol += "/" + std::to_string(field);
                 } }, "invalid FV metric source on another rank");
         auto contexts = R::CommunicationPolicies::Prepare(mpi, settings);
@@ -278,16 +285,33 @@ namespace DNDS::CFV
         // The entity kind is fixed by this operator on every participating
         // rank. KnownGroups admits the exact membership and version stamps.
         std::vector<R::RowTransferPlan::KnownGroup> groups;
+        std::vector<ParentColumns> imports;
+        const auto walls = [&](size_t i, OptionalRef<const R::ArrayPair<uint8_t>> flags)
+        {
+            auto &slot = *slots[i];
+            if (!slot._import)
+                return ConstructWallSamples(*slot._data, flags);
+            const auto &source = slot._import->WallDistance();
+            DNDS_check_throw_info(source, "wall samples missing on metric import");
+            ConstructWallSamples(*slot._data, flags, std::cref(*source), slot._transition, std::ref(imports[i]));
+        };
         MPI::LocalStage(mpi, [&]
                         {
             groups.resize(slots.size());
+            if(schedule[1]) imports.resize(slots.size());
             for (size_t i = 0; i < slots.size(); ++i)
                 if (auto &slot = slots[i])
                 {
                     const auto start = MPI_Wtime();
                     DNDS_check_throw_info(contexts[i], "missing admitted FV metric context");
+                    OptionalRef<ParentColumns> columns;
+                    if(slot->_import)
+                    {
+                        imports[i].Assign(slot->_transition->Cells());
+                        columns = std::ref(imports[i]);
+                    }
                     slot->_data = FiniteVolumePlan::ConstructMetricsData(std::move(slot->_mesh), std::move(slot->_options),
-                                                                         nullptr, slot->_rebuild, std::move(contexts[i]));
+                                                                         slot->_import, slot->_transition, std::move(contexts[i]),columns);
                     if (slot->_seconds) *slot->_seconds += MPI_Wtime() - start;
                     DNDS_check_throw_info(!slot->_data->halo && slot->_data->cells.Kind() == EntityKind::Cell,
                                           "invalid or previously admitted FV cell metrics");
@@ -295,11 +319,27 @@ namespace DNDS::CFV
                     // and can finish even if this batch has no halo rounds.
                     const auto &options = slot->_data->options;
                     if (options.wallDistance && !NeedsFirstLayer(options))
-                        ConstructWallSamples(*slot->_data, {});
+                        walls(i, {});
                     auto &group = groups[i];
                     group.context = slot->_data->communication;
                     group.rows.push_back(slot->_data->cells.DescribeRowTransfer(*group.context));
                 } }, "FV cell route preparation failed on another rank");
+        if (schedule[1])
+        {
+            ParentColumns::Exchange(mpi, imports);
+            MPI::LocalStage(mpi, [&]
+                            {
+                if (schedule[2]) imports.resize(slots.size());
+                for (size_t i=0;i<slots.size();++i)
+                    if (auto &slot=slots[i];slot && slot->_import)
+                    {
+                        // Face penalties read the just-imported cell geometry.
+                        if (slot->_data->options.facePenaltyDistances)
+                            ConstructFacePenaltyDistances(FiniteVolumePlan(slot->_data),slot->_data->Unstructured().facePenaltyDistances);
+                        if (NeedsFirstLayer(slot->_data->options))
+                            imports[i].Assign(slot->_transition->Cells());
+                    } }, "imported FV penalties failed on another rank");
+        }
         auto routes = R::RowTransferPlan::KnownGroups(mpi, std::move(groups));
         for (size_t i = 0; i < slots.size(); ++i)
             if (auto &slot = slots[i])
@@ -325,7 +365,7 @@ namespace DNDS::CFV
                 {
                     auto &data = *slot->_data;
                     const FiniteVolumePlan plan(slot->_data);
-                    if (data.options.nIterCellSmoothScale)
+                    if (data.options.nIterCellSmoothScale && !slot->_import)
                     {
                         auto &member = work[i].emplace(plan, data.Unstructured().cellSmoothScaleFactors);
                         // Include pass counts even for unchecked mesh setup.
@@ -411,7 +451,9 @@ namespace DNDS::CFV
                 std::rethrow_exception(failure);
             produce(rounds);
             for (const auto &[slot, flags] : masks)
-                ConstructWallSamples(*slots[slot]->_data, std::cref(flags)); }, "FV cell scale or wall sampling failed on another rank");
+                walls(slot, std::cref(flags)); }, "FV cell scale or wall sampling failed on another rank");
+        if (schedule[2])
+            ParentColumns::Exchange(mpi, imports);
         for (auto &slot : slots)
             if (slot)
                 slot->_ready = true;
@@ -445,13 +487,13 @@ namespace DNDS::CFV
         return ConstructMetricsImpl(std::move(mesh), std::move(options), nullptr, nullptr);
     }
     FiniteVolumePlan FiniteVolumePlan::ConstructMetricsImpl(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
-                                                            const FiniteVolumePlan *source, DerivedDataTransfer *transfer)
+                                                            OptionalRef<const FiniteVolumePlan> source, OptionalRef<DerivedDataTransfer> transfer)
     {
         return FiniteVolumePlan(ConstructMetricsData(std::move(mesh), std::move(options), source, transfer, {}));
     }
     std::shared_ptr<Detail::FiniteVolumeData> FiniteVolumePlan::ConstructMetricsData(
-        ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options, const FiniteVolumePlan *source,
-        DerivedDataTransfer *transfer, std::shared_ptr<R::CommunicationContext> admitted)
+        ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options, OptionalRef<const FiniteVolumePlan> source,
+        OptionalRef<DerivedDataTransfer> transfer, std::shared_ptr<R::CommunicationContext> admitted, OptionalRef<Detail::ParentColumns> columns)
     {
         auto setupStage = options.progress.Stage("FV/metrics");
         DNDS_check_throw_info(mesh, "finite-volume metrics require a mesh");
@@ -469,8 +511,8 @@ namespace DNDS::CFV
                                               : R::CommunicationContext::Duplicate(mpi.comm, options.collectivePreflight);
         }
         else
-            DNDS_check_throw_info(!source && communication->ChecksCollectivePreflight() == options.collectivePreflight,
-                                  "grouped FV metrics require an admitted fresh or rebuilt plan");
+            DNDS_check_throw_info(bool(source) == bool(columns) && communication->ChecksCollectivePreflight() == options.collectivePreflight,
+                                  "grouped FV metrics require an admitted plan and explicit import columns");
         // The grouped caller admits all local exceptions once before the
         // route round. Only standalone callers vote on the mesh communicator.
         const auto local = [&](auto &&prepare)
@@ -714,7 +756,12 @@ namespace DNDS::CFV
         if (source)
         {
             const auto move = [&](const R::Array<real> &old, R::Array<real> &next, index width, const char *name)
-            { transfer->CopyCells(old, next, width, name); };
+            {
+                if (!columns)
+                    return transfer->CopyCells(old, next, width, name);
+                columns->Add(old, next, width);
+                transfer->Record(name, IndexBounds::Multiply<uint64_t>(transfer->Cells().DestinationRows(), width * sizeof(real), "cell metric bytes"), true);
+            };
             move(source->_data->Unstructured().cellVolume, data->Unstructured().cellVolume, 1, "FV/cellVolume");
             move(source->_data->Unstructured().cellCent, data->Unstructured().cellCent, 3, "FV/cellCent");
             move(source->_data->Unstructured().cellBary, data->Unstructured().cellBary, 3, "FV/cellBary");
@@ -789,12 +836,25 @@ namespace DNDS::CFV
             for (auto &[order, quadrature] : data->Unstructured().cellQuadratures)
             {
                 const auto &old = source->VolumeQuadrature(order);
+                const auto label = "FV/volumeQ" + std::to_string(order);
+                if (columns)
+                {
+                    const auto queue = [&](const auto &before, auto &after, index width, const char *name)
+                    {
+                        const auto n = columns->AddChildren(before, after, width, old.Offsets(), quadrature.Offsets());
+                        transfer->Record(label + "/" + name, IndexBounds::Multiply<uint64_t>(n, width * sizeof(real), "volume sample bytes"), true);
+                    };
+                    if (quadrature._request.coordinates)
+                        queue(old.Points(), quadrature._points, 3, "points");
+                    if (quadrature._request.weights)
+                        queue(old.Weights(), quadrature._weights, 1, "weights");
+                    continue;
+                }
                 const auto oldOffsets = old.Offsets().To(R::Device::Host());
                 const auto read = oldOffsets.Read();
                 std::vector<index> prefix(size_t(source->NumCell()) + 1);
                 for (index i = 0; i <= source->NumCell(); ++i)
                     prefix[i] = read.View()(i, 0);
-                const auto label = "FV/volumeQ" + std::to_string(order);
                 const auto &ranges = transfer->CellChildren(label, std::move(prefix));
                 const auto move = [&](const auto &input, auto &output, index width, const char *name)
                 {
@@ -813,12 +873,17 @@ namespace DNDS::CFV
                 transfer->Record("FV/cellGeometry", 0, false, "rebuild policy");
             transfer->Record("FV/faceGeometry", 0, false, "rebuild canonical face order and active sides");
         }
-        if (options.facePenaltyDistances)
+        if (options.facePenaltyDistances && !columns)
             local([&]
                   { ConstructFacePenaltyDistances(plan, data->Unstructured().facePenaltyDistances); });
         if (options.nIterCellSmoothScale)
         {
-            if (source)
+            if (columns)
+            {
+                columns->Add(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1);
+                transfer->Record("FV/cellSmoothScaleFactors", IndexBounds::Multiply<uint64_t>(plan.NumCell(), sizeof(real), "smooth scale bytes"), true);
+            }
+            else if (source)
                 transfer->CopyCells(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1, "FV/cellSmoothScaleFactors");
             else if (!grouped)
                 ConstructCellSmoothScale(plan, data->Unstructured().cellSmoothScaleFactors, options.nIterCellSmoothScale);
@@ -832,7 +897,7 @@ namespace DNDS::CFV
             const auto prepareWall = [&]
             {
                 ConstructWallSamples(*data, firstLayer ? OptionalRef<const R::ArrayPair<uint8_t>>(*firstLayer) : OptionalRef<const R::ArrayPair<uint8_t>>{},
-                                     source ? &*source->WallDistance() : nullptr, transfer);
+                                     source ? OptionalRef<const WallDistanceSamples>(*source->WallDistance()) : OptionalRef<const WallDistanceSamples>{}, transfer);
             };
             if (transfer)
                 prepareWall();

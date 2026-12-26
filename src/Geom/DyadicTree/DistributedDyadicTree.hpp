@@ -9,12 +9,43 @@
 #include <cmath>
 #include <map>
 
+namespace DNDS::Geom::Cartesian
+{
+    class CartesianSpaceBatch;
+}
+
 namespace DNDS::Geom::DyadicTree
 {
     enum class CutRule : uint8_t
     {
         FirstCrossing,
         NearestPrefix
+    };
+
+    /// Rank-local leaf weights in existing SFC order. Both standalone
+    /// and multi-tree coordinators gather only the final rank totals.
+    class WeightedPrefix
+    {
+        template <int>
+        friend class DistributedDyadicTree;
+        std::vector<double> _prefix;
+        CutRule _rule;
+
+    public:
+        WeightedPrefix(index rows, const std::vector<double> &weights, CutRule rule) : _rule(rule)
+        {
+            DNDS_check_throw_info(rule == CutRule::FirstCrossing || rule == CutRule::NearestPrefix, "unknown weighted cut rule");
+            DNDS_check_throw_info(weights.size() == size_t(rows), "weight extent differs from owned tree");
+            _prefix.assign(weights.size() + 1, 0);
+            for (size_t row = 0; row < weights.size(); ++row)
+            {
+                DNDS_check_throw_info(weights[row] > 0 && std::isfinite(weights[row]), "tree weights must be finite and positive");
+                _prefix[row + 1] = _prefix[row] + weights[row];
+                DNDS_check_throw_info(std::isfinite(_prefix[row + 1]) && _prefix[row + 1] > _prefix[row],
+                                      "tree weight sum overflow or lost positive increment");
+            }
+        }
+        double Total() const { return _prefix.back(); }
     };
 
     /// Maximum contact codimension constrained to one level of difference.
@@ -114,6 +145,7 @@ namespace DNDS::Geom::DyadicTree
     class LeafFaceContacts
     {
         friend class DistributedDyadicTree<dim>;
+        friend class Cartesian::CartesianSpaceBatch;
         struct Side
         {
             std::array<LeafLocation<dim>, 1u << (dim - 1)> neighbors;
@@ -140,6 +172,8 @@ namespace DNDS::Geom::DyadicTree
     template <int dim>
     class DistributedDyadicTree
     {
+        friend class LeafRepartition;
+        friend class Cartesian::CartesianSpaceBatch;
         using Key = DyadicNodeKey<dim>;
         struct State
         {
@@ -484,6 +518,57 @@ namespace DNDS::Geom::DyadicTree
             return result;
         }
 
+        // Both initial import and a grouped recut validate the actual
+        // received keys locally. Only the source of rank metadata differs.
+        static std::shared_ptr<State> PrepareOwned(std::shared_ptr<Runtime::CommunicationContext> context,
+                                                   SfcCodec<dim> codec, Runtime::Array<uint32_t> owned,
+                                                   uint64_t generation)
+        {
+            DNDS_check_throw_info(owned.GetDevice() == Runtime::Device::Host() &&
+                                      owned.Layout().Kind() == Runtime::RowLayoutKind::Table && owned.Layout().Width() == dim + 1,
+                                  "tree keys require a host table with anchor/level columns");
+            auto state = std::make_shared<State>(std::move(context), codec, generation, std::move(owned));
+            state->starts.reserve(size_t(state->Count()));
+            uint64_t previousEnd = 0;
+            for (index row = 0; row < state->Count(); ++row)
+            {
+                const auto interval = codec.Interval(KeyAt(*state, row));
+                DNDS_check_throw_info(!row || interval.begin == previousEnd, "owned leaves must be sorted and tile a contiguous curve interval");
+                state->starts.push_back(interval.begin);
+                previousEnd = interval.end;
+            }
+            return state;
+        }
+
+        static std::array<uint64_t, 3> OwnedExtent(const State &state)
+        {
+            const auto count = state.Count();
+            const uint64_t first = count ? state.starts.front() : 0;
+            const uint64_t end = count ? state.codec.Interval(KeyAt(state, count - 1)).end : 0;
+            return {first, end, uint64_t(count)};
+        }
+
+        static void PrepareDirectory(State &state)
+        {
+            DNDS_check_throw_info(state.rankExtents.size() == size_t(state.mpi.size) &&
+                                      state.rankExtents[size_t(state.mpi.rank)] == OwnedExtent(state),
+                                  "owned keys differ from rank leaf interval");
+            std::vector<uint64_t> cuts(size_t(state.mpi.size) + 1, 0);
+            uint64_t next = 0;
+            for (int rank = 0; rank < state.mpi.size; ++rank)
+            {
+                cuts[size_t(rank)] = next;
+                const auto &extent = state.rankExtents[size_t(rank)];
+                if (extent[2])
+                {
+                    DNDS_check_throw_info(extent[0] == next && extent[1] > next, "rank leaf intervals have a gap, overlap or wrong order");
+                    next = extent[1];
+                }
+            }
+            cuts.back() = next;
+            state.directory.emplace(std::move(cuts), state.codec.Topology().RootEnd());
+        }
+
     public:
         static DistributedDyadicTree FromOwnedArray(std::shared_ptr<Runtime::CommunicationContext> context,
                                                     unsigned height, SfcOrdering ordering,
@@ -492,41 +577,11 @@ namespace DNDS::Geom::DyadicTree
             DNDS_check_throw_info(context, "distributed tree requires a communication context");
             std::shared_ptr<State> state;
             context->LocalStage([&]
-                                {
-                const SfcCodec<dim> codec(height, ordering);
-                DNDS_check_throw_info(owned.GetDevice() == Runtime::Device::Host() &&
-                    owned.Layout().Kind() == Runtime::RowLayoutKind::Table && owned.Layout().Width() == dim + 1,
-                    "tree keys require a host table with anchor/level columns");
-                state = std::make_shared<State>(context, codec, generation, std::move(owned));
-                state->starts.reserve(size_t(state->Count()));
-                uint64_t previousEnd = 0;
-                for (index row = 0; row < state->Count(); ++row)
-                {
-                    const auto interval = codec.Interval(KeyAt(*state, row));
-                    DNDS_check_throw_info(!row || interval.begin == previousEnd, "owned leaves must be sorted and tile a contiguous curve interval");
-                    state->starts.push_back(interval.begin); previousEnd = interval.end;
-                } });
+                                { state = PrepareOwned(context, SfcCodec<dim>(height, ordering), std::move(owned), generation); });
             Setup::AgreeControl(context, std::array<uint64_t, 4>{dim, height, uint64_t(ordering), generation});
-            const auto count = state->Count();
-            const uint64_t first = count ? state->starts.front() : 0;
-            const uint64_t end = count ? state->codec.Interval(KeyAt(*state, count - 1)).end : 0;
-            state->rankExtents = Setup::GatherRankMetadata(context, std::array<uint64_t, 3>{first, end, uint64_t(count)});
+            state->rankExtents = Setup::GatherRankMetadata(context, OwnedExtent(*state));
             context->LocalStage([&]
-                                {
-                std::vector<uint64_t> cuts(size_t(state->mpi.size) + 1, 0);
-                uint64_t next = 0;
-                for (int rank = 0; rank < state->mpi.size; ++rank)
-                {
-                    cuts[size_t(rank)] = next;
-                    const auto &extent = state->rankExtents[size_t(rank)];
-                    if (extent[2])
-                    {
-                        DNDS_check_throw_info(extent[0] == next && extent[1] > next, "rank leaf intervals have a gap, overlap or wrong order");
-                        next = extent[1];
-                    }
-                }
-                cuts.back() = next;
-                state->directory.emplace(std::move(cuts), state->codec.Topology().RootEnd()); });
+                                { PrepareDirectory(*state); });
             return DistributedDyadicTree(std::move(state));
         }
 
@@ -777,54 +832,63 @@ namespace DNDS::Geom::DyadicTree
             return next;
         }
 
+        /// One candidate per cut on the rank straddling the target. Supply
+        /// totals in this tree's rank order, including empty ranks. The
+        /// coordinator takes the minimum of corresponding candidate edges.
+        std::vector<uint64_t> LocalCutCandidates(const WeightedPrefix &weights, const std::vector<double> &rankWeights) const
+        {
+            const auto &prefix = weights._prefix;
+            DNDS_check_throw_info(prefix.size() == size_t(OwnedCount()) + 1 && rankWeights.size() == size_t(Size()) &&
+                                      rankWeights[size_t(Rank())] == weights.Total(),
+                                  "tree weight prefix belongs to another partition");
+            std::vector<double> rankPrefix(size_t(Size()) + 1, 0);
+            for (int rank = 0; rank < Size(); ++rank)
+            {
+                rankPrefix[size_t(rank) + 1] = rankPrefix[size_t(rank)] + rankWeights[size_t(rank)];
+                DNDS_check_throw_info(std::isfinite(rankPrefix[size_t(rank) + 1]) &&
+                                          (!rankWeights[size_t(rank)] || rankPrefix[size_t(rank) + 1] > rankPrefix[size_t(rank)]),
+                                      "invalid global tree weight sum");
+            }
+            DNDS_check_throw_info(rankPrefix.back() > 0, "tree partition has no positive work");
+            std::vector<uint64_t> cuts(size_t(Size()) + 1, Topology().RootEnd());
+            cuts.front() = 0;
+            for (int cut = 1; cut < Size(); ++cut)
+            {
+                const long double target = static_cast<long double>(rankPrefix.back()) * cut / Size();
+                if (target >= rankPrefix[size_t(Rank())] && target < rankPrefix[size_t(Rank()) + 1])
+                {
+                    // Midpoint ties go to the earlier prefix, including
+                    // when a candidate lies on a rank boundary.
+                    const auto local = target - rankPrefix[size_t(Rank())];
+                    const auto found = std::lower_bound(prefix.begin(), prefix.end(), local);
+                    auto row = std::min(prefix.size() - 1, size_t(found - prefix.begin()));
+                    if (weights._rule == CutRule::NearestPrefix && row && local - prefix[row - 1] <= prefix[row] - local)
+                        --row;
+                    cuts[size_t(cut)] = row < _state->starts.size() ? _state->starts[row] : Directory().RankInterval(Rank()).end;
+                }
+            }
+            return cuts;
+        }
+
         /// Positive indivisible leaf weights. Every cut is an actual leaf edge;
         /// one heavy leaf can make a requested load target infeasible. The
         /// returned cuts do not claim that an arbitrary target was achieved.
         std::vector<uint64_t> WeightedCuts(const std::vector<double> &weights, CutRule rule = CutRule::FirstCrossing) const
         {
             Setup::AgreeControl(Context(), std::array<uint64_t, 4>{dim, Generation(), 5, uint64_t(rule)});
-            std::vector<double> prefix, rankWeights, rankPrefix;
+            std::optional<WeightedPrefix> prefix;
+            std::vector<double> rankWeights;
             Context()->LocalStage([&]
                                   {
-                DNDS_check_throw_info(rule == CutRule::FirstCrossing || rule == CutRule::NearestPrefix, "unknown weighted cut rule");
-                DNDS_check_throw_info(weights.size() == size_t(OwnedCount()), "weight extent differs from owned tree");
-                prefix.assign(weights.size() + 1, 0);
-                rankWeights.resize(size_t(Size())); rankPrefix.assign(size_t(Size()) + 1, 0);
-                for (size_t row = 0; row < weights.size(); ++row)
-                {
-                    DNDS_check_throw_info(weights[row] > 0 && std::isfinite(weights[row]), "tree weights must be finite and positive");
-                    prefix[row + 1] = prefix[row] + weights[row];
-                    DNDS_check_throw_info(std::isfinite(prefix[row + 1]) && prefix[row + 1] > prefix[row], "tree weight sum overflow or lost positive increment");
-                } });
-            DNDS_check_throw_info(MPI::Allgather(&prefix.back(), 1, MPI_DOUBLE, rankWeights.data(), 1, MPI_DOUBLE,
+                prefix.emplace(OwnedCount(), weights, rule);
+                rankWeights.resize(size_t(Size())); });
+            const double weight = prefix->Total();
+            DNDS_check_throw_info(MPI::Allgather(&weight, 1, MPI_DOUBLE, rankWeights.data(), 1, MPI_DOUBLE,
                                                  Context()->Communicator()) == MPI_SUCCESS,
                                   "tree rank weight exchange failed");
             std::vector<uint64_t> cuts;
             Context()->LocalStage([&]
-                                  {
-                for (int rank = 0; rank < Size(); ++rank)
-                {
-                    rankPrefix[size_t(rank) + 1] = rankPrefix[size_t(rank)] + rankWeights[size_t(rank)];
-                    DNDS_check_throw_info(std::isfinite(rankPrefix[size_t(rank) + 1]) &&
-                        (!rankWeights[size_t(rank)] || rankPrefix[size_t(rank) + 1] > rankPrefix[size_t(rank)]), "invalid global tree weight sum");
-                }
-                DNDS_check_throw_info(rankPrefix.back() > 0, "tree partition has no positive work");
-                cuts.assign(size_t(Size()) + 1, Topology().RootEnd()); cuts.front() = 0;
-                for (int cut = 1; cut < Size(); ++cut)
-                {
-                    const long double target = static_cast<long double>(rankPrefix.back()) * cut / Size();
-                    if (target >= rankPrefix[size_t(Rank())] && target < rankPrefix[size_t(Rank()) + 1])
-                    {
-                        // The unique nonempty rank straddling the target owns both
-                        // candidate edges, including its two rank boundaries.
-                        const auto local = target - rankPrefix[size_t(Rank())];
-                        const auto found = std::lower_bound(prefix.begin(), prefix.end(), local);
-                        auto row = std::min(weights.size(), size_t(found - prefix.begin()));
-                        if (rule == CutRule::NearestPrefix && row && local - prefix[row - 1] <= prefix[row] - local)
-                            --row; // midpoint ties go to the earlier prefix
-                        cuts[size_t(cut)] = row < _state->starts.size() ? _state->starts[row] : Directory().RankInterval(Rank()).end;
-                    }
-                } });
+                                  { cuts = LocalCutCandidates(*prefix, rankWeights); });
             MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<uint64_t>{cuts.data(), cuts.size()}, Context()->Communicator());
             return cuts;
         }
@@ -1053,6 +1117,8 @@ namespace DNDS::Geom::DyadicTree
         const SfcPartition &Directory() const { return *_state->directory; }
         const Runtime::Array<uint32_t> &OwnedKeys() const { return _state->leaves; }
         index OwnedCount() const { return _state->Count(); }
+        /// Published count in tree rank order, even for an empty interval.
+        index RankLeafCount(int rank) const { return index(_state->rankExtents.at(size_t(rank))[2]); }
         int Rank() const { return _state->mpi.rank; }
         int Size() const { return _state->mpi.size; }
         uint64_t Generation() const { return _state->generation; }

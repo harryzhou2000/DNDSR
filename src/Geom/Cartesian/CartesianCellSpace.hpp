@@ -139,6 +139,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     class CartesianCellSpace
     {
+        friend class CartesianSpaceBatch;
         struct State
         {
             std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);

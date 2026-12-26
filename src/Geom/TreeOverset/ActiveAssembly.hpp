@@ -123,6 +123,38 @@ namespace DNDS::Geom::TreeOverset
             binding.Begin().Wait();
             return ActiveAssembly(std::move(result));
         }
+        /// Reclassify inactive BG neighbors on the numerical communicator.
+        /// The coupling halo already contains authoritative active flags.
+        /// The ordered owner prefix may drop empty ranks, but every owned
+        /// and ghost leaf must keep its row. The zone resolver is local.
+        ActiveCellFaces ProjectBackground(const Cartesian::CartesianCellSpace<dim> &space,
+                                          const InactiveBoundaryPolicy &policy) const
+        {
+            Validate();
+            const auto &mesh = space.Mesh();
+            const auto &cells = space.Cells();
+            space.ValidateFor(mesh);
+            DNDS_check_throw_info(policy.kind == InactiveBoundaryPolicy::Kind::Classified && policy.physicalZone,
+                                  "background projection requires classified interface zones");
+            const auto oldMesh = _state->epoch.Background().AcquireRead();
+            const auto read = mesh.AcquireRead();
+            const auto source = oldMesh.HostView(), target = read.HostView();
+            const auto activity = Background().AcquireRead();
+            const auto flags = activity.HostView();
+            DNDS_check_throw_info(source.ownedCells == target.ownedCells && source.localCells == target.localCells &&
+                                      flags.ownedCells == target.ownedCells && flags.localCells == target.localCells &&
+                                      source.localFaces == target.localFaces && source.periodic.Mask() == target.periodic.Mask(),
+                                  "background projection changed cell closure");
+            std::vector<uint8_t> active(size_t(flags.localCells));
+            for (index cell = 0; cell < flags.localCells; ++cell)
+            {
+                DNDS_check_throw_info(source.CellKey(cell) == target.CellKey(cell), "background SFC or ghost order changed");
+                active[size_t(cell)] = flags.IsActive(cell);
+            }
+            ActiveCellFaces::Input input{mesh.Topology().Context()->Communicator(), cells, target.Incidence(), {}, mesh.Publication(), Publication(), [assembly = *this]
+                                         { assembly.Validate(); }};
+            return ActiveCellFaces::Classify(input, {}, active, policy);
+        }
         const Epoch &AssemblyEpoch() const { return _state->epoch; }
         const ActiveCellFaces &Background() const { return _state->background; }
         Cartesian::CellActivity BackgroundActivity() const

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "CFV/Plans/GradientPlan.hpp"
 
 namespace DNDS::CFV::Detail
@@ -15,7 +17,7 @@ namespace DNDS::CFV::Detail
             ReconstructionSettings settings;
             ReconstructionCapabilities capabilities;
             bool packRawMatricesOnHost = false;
-            DerivedDataTransfer *rebuild = nullptr; ///< Record the rebuilt shared template palette on a recut.
+            OptionalRef<DerivedDataTransfer> rebuild = nullptr; ///< Record the rebuilt shared template palette on a recut.
         };
         struct Input
         {
@@ -25,7 +27,7 @@ namespace DNDS::CFV::Detail
             LeastSquaresWeights weighting;
             std::vector<int> extrapolatedZones;
             Diagnostics::SetupProgress progress;
-            real *seconds = nullptr; ///< Only local template construction, excluding control decisions.
+            OptionalRef<real> seconds = nullptr; ///< Only local template construction, excluding control decisions.
             std::optional<VR> vr{};
         };
         struct Result

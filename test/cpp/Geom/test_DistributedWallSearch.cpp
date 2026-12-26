@@ -107,6 +107,100 @@ TEST_CASE("Joint point search keeps repeated facet IDs and query groups separate
     MPI_Comm_free(&part);
 }
 
+TEST_CASE("Joint BVH preserves mesh order and certified ties with independent budgets")
+{
+    namespace W = G::WallSearchDetail;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm forward = MPI_COMM_NULL, reverse = MPI_COMM_NULL;
+    const int color = mpi.rank < 2 ? 0 : MPI_UNDEFINED;
+    MPI_Comm_split(mpi.comm, color, mpi.rank, &forward);
+    MPI_Comm_split(mpi.comm, color, mpi.size - mpi.rank, &reverse);
+    {
+        // The same identities represent different walls in two reversed
+        // memberships. Only rank 0 queries. Extra ranks have no mesh at all.
+        G::WallSelection lower{"a", 2, {}}, upper{"b", 2, {}}, absent{"empty", 2, {}};
+        if (mpi.rank == std::min(1, mpi.size - 1))
+            for (int id = 23; id > 0; --id)
+            {
+                lower.patches.push_back(Patch(id, Point(0, 0), Point(1, 0)));
+                upper.patches.push_back(Patch(id, Point(0, 2), Point(1, 2)));
+            }
+        std::vector<P> points;
+        if (!mpi.rank)
+            points = {Point(.25, .5), Point(.75, 0)};
+        G::WallSearchOptions small, wide;
+        small.prefixDepth = 0;
+        small.requestBytes = 8;
+        small.replyBytes = 208;
+        wide.prefixDepth = 1;
+        wide.replyBytes = 832;
+        std::vector<std::optional<W::DistributedSource>> inputs(4);
+        if (mpi.rank < 2)
+        {
+            const DNDS::MPIInfo a(forward), b(reverse);
+            inputs[0].emplace(W::DistributedSource{a, lower, points, small, 0, 1});
+            inputs[2].emplace(W::DistributedSource{b, upper, points, wide, 1});
+            inputs[3].emplace(W::DistributedSource{b, absent, points, wide, 0});
+        }
+        G::WallSearchCounters joint;
+        // Reject an undersized prefix and mismatched member metadata,
+        // then retry all groups on the same control context.
+        wide.prefixBytes = 8;
+        CHECK_THROWS(W::DistributedBatch(control, inputs, joint));
+        wide.prefixBytes = 832;
+        if (mpi.size > 1)
+        {
+            small.replyDepth = mpi.rank ? 1 : 2;
+            CHECK_THROWS(W::DistributedBatch(control, inputs, joint));
+            small.replyDepth = 2;
+        }
+        const auto result = W::DistributedBatch(control, inputs, joint);
+        REQUIRE(result.size() == inputs.size());
+        CHECK(result[1].owned.empty());
+        CHECK(joint.requestBytes == result[0].counters.requestBytes + result[2].counters.requestBytes);
+        CHECK(joint.replyBytes == result[0].counters.replyBytes + result[2].counters.replyBytes);
+        CHECK(result[0].counters.peakOwnerBytes <= uint64_t(small.replyBytes));
+        CHECK(result[2].counters.peakOwnerBytes <= uint64_t(wide.replyBytes));
+        CHECK(joint.peakOwnerBytes <= uint64_t(wide.replyBytes));
+        if (mpi.rank < 2)
+            for (size_t slot : {0, 2, 3})
+            {
+                const auto &input = *inputs[slot];
+                const auto one = W::Distributed(R::CommunicationContext::Duplicate(input.mpi.comm), input.wall, input.points,
+                                                input.options, input.concurrency, input.pointBatchSize);
+                REQUIRE(result[slot].owned.size() == points.size());
+                REQUIRE(one.owned.size() == points.size());
+                for (size_t i = 0; i < points.size(); ++i)
+                {
+                    const auto &hit = result[slot].owned[i], &expected = one.owned[i];
+                    CHECK(hit.source == expected.source);
+                    CHECK(hit.piece == expected.piece);
+                    CHECK(hit.displacement == expected.displacement);
+                    CHECK(hit.distance == expected.distance);
+                    CHECK(hit.absoluteError == expected.absoluteError);
+                    if (slot == 3)
+                        CHECK_FALSE(hit.Available());
+                    else
+                    {
+                        CHECK(hit.Certified());
+                        CHECK(hit.source == 1);
+                        CHECK(hit.distance == std::abs(points[i][1] - double(slot)));
+                    }
+                }
+            }
+        if (!mpi.rank && mpi.size > 1)
+        {
+            CHECK(result[0].counters.peakRemoteFacets == 2);
+            CHECK(result[0].counters.acquiredFacets == 46);
+            CHECK(result[2].counters.acquiredFacets == 23);
+        }
+    }
+    if (forward != MPI_COMM_NULL)
+        MPI_Comm_free(&forward);
+    if (reverse != MPI_COMM_NULL)
+        MPI_Comm_free(&reverse);
+}
+
 static void Exercise(const std::vector<G::WallPatch> &all, int vertices)
 {
     auto context = R::CommunicationContext::Duplicate(mpi.comm);

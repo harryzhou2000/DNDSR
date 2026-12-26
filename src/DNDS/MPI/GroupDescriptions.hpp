@@ -63,8 +63,9 @@ namespace DNDS::MPI
             {
                 const auto *row=header.data()+4*i;
                 DNDS_check_throw_info(row[0]==row[2] && row[1]==int(row[0]!=0) &&
-                    (!groups[i].members || (groups[i].members==row[2] && (destination || index(groups[i].bytes.size())==row[3]))),
-                    "incomplete group membership or description length mismatch");
+                    (!groups[i].members || groups[i].members==row[2]), "incomplete mesh group membership");
+                DNDS_check_throw_info(destination || !groups[i].members || index(groups[i].bytes.size())==row[3],
+                    "mesh group descriptions differ in length");
                 DNDS_check_throw_info(row[3]<=std::numeric_limits<int>::max()-index(total),"mesh group descriptions exceed MPI count");
                 total+=size_t(row[3]);
             }
@@ -75,7 +76,7 @@ namespace DNDS::MPI
                 const auto &g=groups[i];
                 if(g.leader) std::copy(g.bytes.begin(),g.bytes.end(),canonical.begin()+offset);
                 offset+=size_t(header[4*i+3]);
-            } });
+            } }, "mesh group descriptions differ or could not be prepared on another rank");
         if (canonical.empty())
             return;
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<unsigned char>{canonical.data(), canonical.size()}, control.comm);
@@ -91,7 +92,7 @@ namespace DNDS::MPI
                     DNDS_check_throw_info(std::equal(g.bytes.begin(),g.bytes.end(),canonical.begin()+offset,
                         [](unsigned char a,unsigned char b){return a==b;}),"mesh group descriptions differ");
                 offset+=size_t(header[4*i+3]);
-            } });
+            } }, "mesh group descriptions differ or could not be read on another rank");
     }
 
     inline void AgreeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups)

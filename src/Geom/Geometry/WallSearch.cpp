@@ -10,6 +10,19 @@ namespace DNDS::Geom
 {
     namespace WallSearchDetail
     {
+        bool SamePatches(const WallSelection &a, const WallSelection &b)
+        {
+            if (a.vertices != b.vertices || a.patches.size() != b.patches.size())
+                return false;
+            for (size_t k = 0; k < a.patches.size(); ++k)
+            {
+                const auto &x = a.patches[k], &y = b.patches[k];
+                if (x.source != y.source || x.piece != y.piece || !(x.xyz == y.xyz))
+                    return false;
+            }
+            return true;
+        }
+
         namespace
         {
             struct PointLane : Setup::MeshMember
@@ -221,13 +234,7 @@ namespace DNDS::Geom
             bool reused = false;
             for (size_t j = 0; j < i; ++j)
             {
-                const auto &other = selections[j];
-                bool equal = source.vertices == other.vertices && source.patches.size() == other.patches.size();
-                for (size_t k = 0; equal && k < source.patches.size(); ++k)
-                {
-                    const auto &a = source.patches[k], &b = other.patches[k];
-                    equal = a.source == b.source && a.piece == b.piece && a.xyz == b.xyz;
-                }
+                const auto equal = WallSearchDetail::SamePatches(source, selections[j]);
                 if (!MPI::AllreduceValue<MPI::Reduction::Min>(int(equal), mpi.comm))
                     continue;
                 context->LocalStage([&]

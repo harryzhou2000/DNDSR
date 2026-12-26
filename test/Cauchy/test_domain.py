@@ -352,6 +352,14 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
     assert simulation.local(local)
     domain = simulation.domain(local)
     assert domain.time == simulation.time
+    # Both native entry points and the Python policy must fail locally,
+    # before MPI trial admission or the Python solver's fatal error handler.
+    for attempt in (domain.advance, domain.prepare_step, lambda dt: advance_domain(domain, dt)):
+        with pytest.raises(RuntimeError, match="managed implicit"):
+            attempt(.001)
+    with pytest.raises(RuntimeError, match="managed implicit"):
+        domain.commit_step()
+    assert domain.step == simulation.step == 2
 
     # Reverse the relative posting order across ranks. The solver CFL
     # collective and the queued sum must match within their own namespaces.

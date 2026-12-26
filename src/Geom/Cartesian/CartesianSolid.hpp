@@ -88,7 +88,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     class CartesianSolidMask
     {
-        friend class CartesianSolidSnapshot<dim>;
+        friend class CartesianSolidSnapshotBatch;
         struct Masks
         {
             std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
@@ -126,8 +126,7 @@ namespace DNDS::Geom::Cartesian
 
         static CartesianSolidMask PublishRecords(CartesianCellSpace<dim> space,
                                                  std::vector<SolidCellRecord> records, std::vector<uint8_t> active,
-                                                 std::vector<SolidBodyCertificate> bodies, SolidMaskSummary summary, uint64_t generation,
-                                                 std::function<int32_t(index, index, index)> replayZone = {})
+                                                 std::vector<SolidBodyCertificate> bodies, SolidMaskSummary summary, uint64_t generation)
         {
             const auto &mesh = space.Mesh();
             const auto &tree = mesh.Topology();
@@ -165,10 +164,8 @@ namespace DNDS::Geom::Cartesian
             TreeOverset::InactiveBoundaryPolicy policy;
             policy.kind = TreeOverset::InactiveBoundaryPolicy::Kind::PhysicalSolid;
             policy.identity = generation;
-            policy.physicalZone = [recordView, masks, meshView, geometry, replayZone](index cell, index face, index other)
+            policy.physicalZone = [recordView, masks, meshView, geometry](index cell, index face, index other)
             {
-                if (replayZone)
-                    return replayZone(cell, face, other);
                 const auto &record = recordView(other, 0);
                 DNDS_check_throw_info(record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0,
                                       "physical-solid neighbor lacks its body/BC identity");
@@ -271,6 +268,42 @@ namespace DNDS::Geom::Cartesian
                 _completion.Wait();
             }
         };
+
+        /// No represented solid. All owned and ghost records are known,
+        /// and the validated space supplies the exact global leaf count.
+        /// This local path supplies the material mask beneath an overset
+        /// activity projection. Configured bodies and guards use Prepare.
+        static CartesianSolidMask AllFluidLocal(const CartesianCellSpace<dim> &space)
+        {
+            const auto &mesh = space.Mesh();
+            space.ValidateFor(mesh);
+            const auto &tree = mesh.Topology();
+            const auto &cells = space.Cells();
+            SolidMaskSummary summary;
+            summary.cells[0] = uint64_t(cells.NumGlobal());
+            summary.volumeUnits[0] = summary.rootVolumeUnits = uint64_t(1) << (dim * tree.Topology().Height());
+            const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
+            (void)geometry.CellBounds(tree.Topology().Root());
+            summary.rootVolume = 1;
+            for (int axis = 0; axis < dim; ++axis)
+                summary.rootVolume *= mesh.Root().side;
+            (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
+            DNDS_check_throw_info(summary.rootVolume > 0, "Cartesian root measure is unrepresentable");
+
+            auto records = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t)
+                                                                    { return size_t(1); }, [](size_t, auto out)
+                                                                    { out[0] = SolidCellRecord{}; }, 1);
+            records.SetName("Geom/Cartesian/SolidMask/localCellRecords", DNDS_ALLOCATION_SITE());
+            std::vector<uint8_t> active(size_t(cells.NumOwned()), 1);
+            auto masks = std::make_shared<const Masks>(space, active, std::move(records), std::vector<SolidBodyCertificate>{},
+                                                       summary, SolidGuardSettings{}.generation);
+            active.resize(size_t(cells.NumLocal()), 1);
+            const auto read = mesh.AcquireRead();
+            TreeOverset::ActiveCellFaces::Input input{tree.Context()->Communicator(), cells, read.HostView().Incidence(), {}, mesh.Publication(), masks->identity, [masks]
+                                                      { masks->Validate(); }};
+            auto faces = TreeOverset::ActiveCellFaces::Classify(input, {}, active, {});
+            return CartesianSolidMask(std::make_shared<const State>(std::move(masks), std::move(faces)));
+        }
 
         static CartesianSolidMask Prepare(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
                                           SolidGuardSettings settings = {})

@@ -62,6 +62,33 @@ namespace DNDS::Geom::Setup
                 }
         }
 
+        /// Publish a resolved pull as the canonical bidirectional ghost
+        /// map. Reuse exactly the request order from the sparse round.
+        std::shared_ptr<OffsetAscendIndexMapping> Publish(index first, index owned, std::vector<index> globals) const
+        {
+            DNDS_check_throw_info(!incoming.empty() && incoming.size() == sendOffsets.size() &&
+                                      incoming.back() == index(globals.size()) && sendOffsets.back() == index(sendRows.size()),
+                                  "inconsistent resolved ghost rows");
+            const auto peers = CheckedSize::Cast<int>(incoming.size() - 1);
+            auto map = std::make_shared<OffsetAscendIndexMapping>(first, owned,
+                                                                  OffsetAscendIndexMapping::OwnedOnly{peers});
+            map->ghostIndex = std::move(globals);
+            for (int r = 0; r < peers; ++r)
+            {
+                map->ghostStart[r + 1] = CheckedSize::Cast<int>(incoming[r + 1]);
+                map->pushIndexStarts[r + 1] = CheckedSize::Cast<int>(sendOffsets[r + 1]);
+                map->ghostSizes[r] = map->ghostStart[r + 1] - map->ghostStart[r];
+                map->pushIndexSizes[r] = map->pushIndexStarts[r + 1] - map->pushIndexStarts[r];
+            }
+            map->pushingIndexGlobal.reserve(sendRows.size());
+            for (auto row : sendRows)
+            {
+                DNDS_check_throw_info(row >= 0 && row < owned, "invalid ghost owner row");
+                map->pushingIndexGlobal.push_back(first + row);
+            }
+            return map;
+        }
+
         bool Empty() const
         {
             DNDS_check_throw_info(!incoming.empty(), "missing ghost request map");

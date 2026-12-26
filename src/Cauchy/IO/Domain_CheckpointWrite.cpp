@@ -4,7 +4,6 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/CheckpointBatch.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 
@@ -58,7 +57,6 @@ namespace DNDS::Cauchy
         std::vector<std::optional<Slot>> slots;
         std::vector<MPI::GroupDescription> sections;
         std::vector<uint64_t> hashes;
-        std::vector<size_t> trees;
 
         void Resize(size_t count)
         {
@@ -111,14 +109,13 @@ namespace DNDS::Cauchy
             hashes[2 * id + 1] = envelope.localHashes[1];
 
             std::string inventory;
-            if (geometry.IsCartesian())
-                trees.push_back(id);
-            else if (fv.Settings().checkpointFullMesh)
+            if (geometry.IsCartesian() || fv.Settings().checkpointFullMesh)
                 envelope.archive = std::make_shared<DomainGeometryArchive>(
-                    DomainGeometryArchive::CaptureMaterialLocal(geometry, inventory));
+                    DomainGeometryArchive::CaptureLocal(geometry, inventory));
 
-            // Compare the collective file schedule and exact native inventory.
-            // Row counts, local mesh hashes and diagnostic values may differ.
+            // The inventory covers the material schema or the complete
+            // Cartesian tree metadata and solid generation. Local counts,
+            // mesh hashes and diagnostic values may differ between owners.
             const Json schema = Json::array({snapshot.Name(), snapshot.Time(), snapshot.Epoch().acceptedStep,
                                              metadata.at("restart_scope"), metadata.at("geometry_kind"), metadata.at("time_method"),
                                              metadata.at("state_storage"), includeReconstruction ? metadata.at("reconstruction_storage") : Json(),
@@ -136,14 +133,6 @@ namespace DNDS::Cauchy
             MPI::AllreduceInPlace<MPI::Reduction::BitXor>(
                 MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, control.comm);
 
-            // The Cartesian solid snapshot validates balance by distributed
-            // tree search. Finish these geometry providers on the foreground
-            // controller, never from the asynchronous file writer.
-            Geom::Setup::PrepareGroups(control, trees, [&](size_t id)
-                                       {
-                auto &slot = *slots[id];
-                slot.envelope.archive = std::make_shared<DomainGeometryArchive>(
-                    DomainGeometryArchive::Capture(slot.domain.Discretization().PreparedGeometry())); }, "another domain failed to capture Cartesian checkpoint geometry");
             Images images;
             MPI::LocalStage(control, [&]
                             {

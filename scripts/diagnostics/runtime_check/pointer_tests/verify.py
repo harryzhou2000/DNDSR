@@ -108,4 +108,24 @@ assert len(selected) == 2, selected
 assert str(exposed) + ':1:' in selected[0] and 'Plan::owner' in selected[0], selected
 assert str(exposed) + ':3:' in selected[1] and 'Plan::indices' in selected[1], selected
 assert len(findings(run(coverage, options=('--scope=' + str(coverage),)))) == 10
+
+# Keep identifier locations stable while also checking declaration types.
+# The return of Fetch follows all its arguments, so a range from name to
+# return type would incorrectly blame edits to the count parameter.
+multiline = root / 'multiline.cpp'
+source = multiline.read_text().splitlines()
+policy = findings(run(multiline, options=(*strict, '--unique-sites', '--policy-details'), status=1))
+assert len(policy) == 5, policy
+for api, kind, begin, end in (
+        ('field API::field', 'raw', 'int *', 'int *'),
+        ('result API::Read', 'raw', 'const int *', 'const int *'),
+        ('parameter #1 API::Read::input', 'container', 'Values *', 'Values *'),
+        ('result API::Fetch', 'raw', 'const double', '*;'),
+        ('::value', 'container', 'T value;', 'T value;')):
+    first, last = (next(i for i, line in enumerate(source, 1) if line.strip() == token) for token in (begin, end))
+    assert any(api + ' type=' in line and line.endswith(f' policy={kind}:{first}:{last}')
+               for line in policy), (api, policy)
+assert ' policy=' not in run(multiline)
+both = findings(run(coverage, options=('--unique-sites', '--policy-details')))
+assert sorted(s.rsplit(' policy=', 1)[0] for s in both if ' policy=container:' in s) == sorted(wrapped)
 print('Host declarations, aliases, templates, selective gates, exemptions and CUDA exclusions passed.')

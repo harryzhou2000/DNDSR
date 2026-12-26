@@ -7,6 +7,7 @@
 #include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
 #include "CFV/Detail/CellSmoothScale.hpp"
+#include "CFV/Detail/ParentColumns.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/FlowErrorOperator.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
@@ -294,7 +295,7 @@ namespace DNDS::Cauchy
                 const auto &old = request->source._data->reconstruction;
                 DNDS_check_throw_info(old, "missing Cartesian VR rebuild source");
                 old->Validate();
-                result.vr.emplace(TreeOperators::VR{old->Settings(), old->Capabilities(), settings.execution.device == "cpu", &request->transfer});
+                result.vr.emplace(TreeOperators::VR{old->Settings(), old->Capabilities(), settings.execution.device == "cpu", std::ref(request->transfer)});
             }
             else
                 result.vr.emplace(TreeOperators::VR{settings.numerics.cfv, FiniteVolume::Data::SweepCapabilities(settings),
@@ -302,13 +303,14 @@ namespace DNDS::Cauchy
             return result;
         }
 
-        void PrepareUnstructured(std::optional<CFV::Detail::CellSmoothScalePreparation> *pending)
+        void PrepareUnstructured(OptionalRef<std::optional<CFV::Detail::CellSmoothScalePreparation>> pending)
         {
             auto &geometry = input.geometry;
             if (const auto request = input.redistribution)
             {
-                if (pending && request->policy == CFV::DerivedDataPolicy::Rebuild)
-                    pending->emplace(request->source.Metrics(), request->transfer, input.seconds);
+                if (pending)
+                    pending->emplace(request->source.Metrics(), request->transfer, input.seconds,
+                                     request->policy != CFV::DerivedDataPolicy::Rebuild);
                 else
                     input.preparedMetrics.emplace(request->source.Metrics().Redistribute(request->transfer, request->policy));
             }
@@ -321,8 +323,8 @@ namespace DNDS::Cauchy
                 PrepareOperators();
         }
 
-        /// Only fresh and rebuilt unstructured slots enter this round.
-        /// Imported operators use the corresponding transition's export path.
+        /// All unstructured slots enter the common VR provider. The old
+        /// plan is an optional export source only for the migrate policy.
         void PrepareSweep(std::optional<CFV::Detail::ReconstructionPreparation::Input> &slot)
         {
             const auto &settings = input.settings;
@@ -331,12 +333,13 @@ namespace DNDS::Cauchy
             if (const auto request = input.redistribution)
             {
                 const auto &old = request->source._data->reconstruction;
-                DNDS_check_throw_info(old && request->policy == CFV::DerivedDataPolicy::Rebuild,
-                                      "missing VR rebuild source");
+                DNDS_check_throw_info(old, "missing VR migration source");
                 old->Validate();
                 slot.emplace(CFV::Detail::ReconstructionPreparation::Input{
                     *input.preparedMetrics, old->Settings(), old->Capabilities(), input.progress,
-                    settings.execution.device == "cpu", &request->transfer, input.seconds});
+                    settings.execution.device == "cpu", std::ref(request->transfer), input.seconds});
+                if (request->policy == CFV::DerivedDataPolicy::Migrate)
+                    slot->migrationSource = std::cref(*old);
             }
             else
                 slot.emplace(CFV::Detail::ReconstructionPreparation::Input{
@@ -358,7 +361,7 @@ namespace DNDS::Cauchy
                                                         immersed.constraints, std::move(gradient));
         }
 
-        void Finish()
+        void Finish(OptionalRef<CFV::Detail::ParentColumns> columns)
         {
             const auto &settings = data->settings;
             const auto &equation = data->equation;
@@ -370,9 +373,13 @@ namespace DNDS::Cauchy
             {
                 auto setupStage = progress.Stage("FV/source-quadrature");
                 if (source && source->_data->quadrature.volumeSampling)
+                {
+                    if (columns)
+                        columns->Assign(transfer->Cells());
                     data->quadrature.volumeSampling.emplace(data->metrics, *data->reconstruction,
                                                             settings.numerics.RHSIntegrationOrder(), equation.HasRANS() ? 1 : 0,
-                                                            &*source->_data->quadrature.volumeSampling, transfer);
+                                                            std::cref(*source->_data->quadrature.volumeSampling), std::ref(*transfer), columns);
+                }
                 else if (transfer)
                     transfer->Record("CFV/sampling/volumeBasis", 0, false, "operator rebuild policy or absent cache");
                 data->BuildSourceQuadrature();
@@ -432,13 +439,17 @@ namespace DNDS::Cauchy
         const int grouped = execution.has_value();
         const bool hasTree = std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
                                          { return input && input->geometry.IsCartesian(); });
-        std::array<int, 5> extent{count, -count, grouped, -grouped, int(!hasTree)};
+        const bool imports = execution && std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
+                                                      { return input && input->redistribution && input->redistribution->policy == CFV::DerivedDataPolicy::Migrate &&
+                                                               !input->geometry.IsCartesian(); });
+        std::array<int, 6> extent{count, -count, grouped, -grouped, int(!hasTree), int(!imports)};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
         DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1] && extent[2] == -extent[3],
                               "inconsistent finite-volume preparation slots or execution mode");
         std::vector<MPI::GroupDescription> descriptions;
         std::vector<std::optional<Candidate>> slots;
         std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
+        std::vector<CFV::Detail::ParentColumns> volumeColumns;
         std::vector<size_t> members, cartesian, unstructured;
         std::vector<std::optional<BoundaryUsage>> usage;
         std::vector<std::optional<FiniteVolume>> plans;
@@ -446,6 +457,7 @@ namespace DNDS::Cauchy
                         {
             descriptions.resize(inputs.size());
             slots.resize(inputs.size());
+            if (!extent[5]) volumeColumns.resize(inputs.size());
             if (execution)
                 scales.resize(inputs.size());
             usage.resize(inputs.size());
@@ -479,7 +491,7 @@ namespace DNDS::Cauchy
                 {
                     const auto started = MPI_Wtime();
                     slots[i]->PrepareCartesian(trees[i]);
-                    if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+                    if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
                 } }, "Cartesian FV setup failed on another rank");
             auto metrics = Candidate::TreeMetrics::Build(control, std::move(trees), std::move(context));
             MPI::LocalStage(control, [&]
@@ -499,17 +511,19 @@ namespace DNDS::Cauchy
                     if (operators.reconstruction)
                         inputs[i]->preparedReconstruction = std::move(operators.reconstruction);
                     slots[i]->PrepareOperators(std::move(operators.gradient));
-                    if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+                    if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
                 } }, "Cartesian FV assembly failed on another rank");
         }
 
         Geom::Setup::PrepareGroups(control, unstructured, [&](size_t i)
                                    {
             const auto started = MPI_Wtime();
-            slots[i]->PrepareUnstructured(execution ? &scales[i] : nullptr);
-            if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume metrics failed on another group");
+            OptionalRef<std::optional<CFV::Detail::CellSmoothScalePreparation>> pending;
+            if(execution) pending = std::ref(scales[i]);
+            slots[i]->PrepareUnstructured(pending);
+            if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume metrics failed on another group");
 
-        // Fresh unstructured plans stay private until their common last
+        // Unstructured plans stay private until their common last
         // dependency round. Reconstruction and gradients see final metrics.
         if (execution && CFV::Detail::CellSmoothScalePreparation::Finalize(
                              execution->control, execution->rank.Engine(), execution->rank.Communication(), scales))
@@ -532,7 +546,7 @@ namespace DNDS::Cauchy
                 if (reconstruction[i])
                     inputs[i]->preparedReconstruction = std::move(reconstruction[i]);
                 slots[i]->PrepareOperators();
-                if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume reconstruction failed on another group");
+                if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume reconstruction failed on another group");
         }
 
         MPI::LocalStage(control, [&]
@@ -551,15 +565,20 @@ namespace DNDS::Cauchy
                 }
                 data.BuildStencil(MPIInfo(data.metrics.Communicator()).rank);
                 usage[i].emplace(BoundaryUsage{data.boundary,data.boundaryZones,bool(data.geometry.Activity())});
-                if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+                if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
             } }, "finite-volume stencil failed on another rank");
         const auto anchors = AdmitBoundaries(control, usage);
         Geom::Setup::PrepareGroups(control, members, [&](size_t i)
                                    {
             slots[i]->data->hasPressureBoundary=anchors[i];
             const auto started = MPI_Wtime();
-            slots[i]->Finish();
-            if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume operator preparation failed on another group");
+            OptionalRef<CFV::Detail::ParentColumns> columns;
+            if (!extent[5] && !slots[i]->data->metrics.IsCartesian())
+                columns = std::ref(volumeColumns[i]);
+            slots[i]->Finish(columns);
+            if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume operator preparation failed on another group");
+        if (!extent[5])
+            CFV::Detail::ParentColumns::Exchange(control, volumeColumns);
 
         MPI::LocalStage(control, [&]
                         {
@@ -569,7 +588,7 @@ namespace DNDS::Cauchy
                 FiniteVolume fv(std::move(slots[i]->data));
                 if(fv.Equation().HasRANS()) fv.BuildRANSWallFunctionTargets();
                 plans[i].emplace(std::move(fv));
-                if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+                if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
             } }, "RANS wall-function target setup failed on another rank");
         return plans;
     }

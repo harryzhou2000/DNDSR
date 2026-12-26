@@ -634,10 +634,35 @@ and column ordering are reconstructed from the requested destination
 policy. The compatibility Runtime Field moves its full stride. A field on
 an unchanged family can be rebound without moving the owned values.
 
-The multi-mesh attachment route requires retained topology and native host
-scalar schemas. The one-mesh API also accepts application-defined collective
-callbacks, device fields and explicit topology recreation. These providers
-and the optional output-cache rebuild still contain subgroup protocols.
+The multi-mesh route accepts native host scalar attachments on surviving
+families. A slot may explicitly recreate faces or edges. A field on a
+destroyed family has no automatic transfer. Only the missing families
+enter the grouped topology builder, before final ghost assembly.
+Application-defined collective callbacks and device attachments still
+use the single-mesh API. Optional output-cache reconstruction can also
+enter a subgroup provider.
+
+### Cartesian placement and motion
+
+A pure SFC recut preserves global leaf ordinals. `CartesianRecut` first
+agrees the cut policy and ownership across the participating slots. An
+unchanged slot keeps its publication. For a changed cut,
+`LeafRepartition` moves the keys. `CartesianSpaceBatch` moves each
+oriented side's neighbor keys and ordinals with the same leaf permutation.
+It reconstructs owned and ghost indices and uses the ordinary local face
+builder. Incidence slots distinguish the two images of a self-periodic
+face. A separate sparse request round publishes the new halo. Solid
+snapshot routing and numerical support numbering use the resulting
+spaces. Adaptation can change the leaf set and needs new contacts.
+
+A fitted overset epoch uses the BG owners as an ordered prefix of the
+coupling communicator. The numerical BG can share the epoch's immutable
+geometry when any omitted ranks own no leaves and have no halo rows.
+`OwnerPrefix` validates that condition and publishes fresh identities and
+the BG communicator. The material mask is all fluid. Overset activity and
+physical interface zones are projected separately using the mask halo
+already obtained in the joint FG and BG assembly. These projections
+are local. The controller coordinates the compact numbering exchange.
 
 ## Closure and sentinels
 

@@ -19,6 +19,8 @@ namespace DNDS::CFV
     class DerivedDataTransfer;
     namespace Detail
     {
+        class ParentColumns;
+        class CartesianMetricPreparation;
         struct WallDistanceData;
     }
 
@@ -105,6 +107,15 @@ namespace DNDS::CFV
         std::shared_ptr<const ImmersedWallDistanceSource> immersedSampling;
     };
 
+    namespace Detail
+    {
+        struct CartesianWallInput
+        {
+            const FiniteVolumePlan &plan;
+            const WallDistanceOptions &options;
+        };
+    }
+
     /// Optional cache of a Geom-owned nodal wall-distance field. This does
     /// not search walls or create another wall-distance provider. Scalar nodal
     /// distances (norms of Geom's wall vectors) are interpolated by the mesh's
@@ -123,6 +134,13 @@ namespace DNDS::CFV
         explicit WallDistanceSamples(std::shared_ptr<const Detail::WallDistanceData> data)
             : _data(std::move(data)) {}
 
+        friend class Detail::CartesianMetricPreparation;
+        /// All control ranks supply the same ordered slots. Each participating
+        /// rank retains its input through the last search and halo round.
+        static std::vector<std::optional<WallDistanceSamples>> ConstructCartesianBatch(
+            const MPIInfo &control, const std::vector<std::optional<Detail::CartesianWallInput>> &inputs,
+            std::shared_ptr<Runtime::CommunicationContext> context);
+
     public:
         /// Distance to selected represented Cartesian staircase patches.
         /// Deduplicate local corners, use bounded distributed nearest search,
@@ -137,6 +155,8 @@ namespace DNDS::CFV
         /// Center-based sampling broadcasts the floored center value over a cell
         /// and the average of adjacent floored centers over a face. A first-layer
         /// mean-distance override still serves mean consumers such as wall omega.
+        /// When columns are supplied, owned values are staged. The caller
+        /// keeps this plan unpublished until the shared exchange completes.
         static WallDistanceSamples Construct(ssp<Geom::UnstructuredMesh> mesh, int intOrder,
                                              real minimumDistance = 0,
                                              OptionalRef<const Runtime::ArrayPair<uint8_t>> firstLayer = {},
@@ -144,7 +164,8 @@ namespace DNDS::CFV
                                              bool retainFirstLayer = false, bool replaceSamples = true,
                                              bool centerQuadratureSamples = false,
                                              const QuadratureLayout *cellLayout = nullptr, const QuadratureLayout *faceLayout = nullptr,
-                                             const WallDistanceSamples *source = nullptr, DerivedDataTransfer *transfer = nullptr);
+                                             OptionalRef<const WallDistanceSamples> source = {}, OptionalRef<DerivedDataTransfer> transfer = {},
+                                             OptionalRef<Detail::ParentColumns> columns = {});
         const Runtime::Array<WallCellDistance> &FirstLayerCells() const;
         /// Minimum interpolated center sample over owned cells, before the floor.
         real LocalMinimumCellCenterDistance() const;

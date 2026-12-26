@@ -48,10 +48,21 @@ namespace DNDS::Cauchy
             extension->WriteMeans(state.trial.CoupledField().Owned(), values);
     }
 
+    void StageCoordinator::RequireStandaloneStep(const Domain &domain)
+    {
+        const auto &fv = domain.Discretization();
+        DNDS_check_throw_info(!fv.PreparedGeometry().Immersed(), "immersed wall motion must advance through Simulation");
+        DNDS_check_throw_info(!fv.HasInterfaces(), "interface domains must advance through their Simulation");
+        const auto &settings = fv.Settings();
+        DNDS_check_throw_info(!settings.coordinatedLinear && !settings.rankLocalLinear,
+                              "managed implicit domains must advance through their Simulation");
+    }
+
     StageCoordinator::StageCoordinator(Domain &d)
         : _single(d), _control(d.Discretization().Reductions()), _comm(d.Communicator()),
           _ssprk(!d._state.timeStepper)
     {
+        RequireStandaloneStep(d);
         _standalone.emplace(*d._execution.Context().Rank(), d.Discretization(),
                             d._state.trial.ComponentNumber(), d._timeSettings);
     }
@@ -322,6 +333,7 @@ namespace DNDS::Cauchy
 
     void StageCoordinator::CommitStandalone(Domain &domain)
     {
+        RequireStandaloneStep(domain);
         const auto &control = domain.Discretization().Reductions();
         const real previous = domain.Time();
         {
@@ -338,8 +350,6 @@ namespace DNDS::Cauchy
 
     StepResult Domain::PrepareStep(real dt)
     {
-        DNDS_check_throw_info(!_problem.finiteVolume.PreparedGeometry().Immersed(), "immersed wall motion must advance through Simulation");
-        DNDS_check_throw_info(!_problem.finiteVolume.HasInterfaces(), "interface domains must advance through their Simulation");
         return StageCoordinator(*this).PrepareStandalone(dt);
     }
     StepResult Domain::BeginStep(real dt) { return StageCoordinator(*this).Begin(dt); }

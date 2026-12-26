@@ -1,7 +1,6 @@
 #pragma once
 
-#include "UnifiedPartition.hpp"
-#include "NativeMigration.hpp"
+#include "UnifiedMigration.hpp"
 #include "MotionInterval.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/DistributedSizeField.hpp"
@@ -632,16 +631,20 @@ namespace DNDS::Geom::TreeOverset
                         if(snapshots[body]) targets[body]=NativeForegroundTargets(proposal,*snapshots[body]);
                         requests.push_back({body,foreground[body].mesh,foreground[body].fields,targets[body]});
                     } });
-                auto migrated = PrepareNativeMigrations(context, requests, {}, settings.ghostLayers,
-                                                        source ? OptionalRef(prepared._foregroundMigration) : nullptr);
+                auto migrated = UnifiedMigration<dim>::Prepare(context, proposal, requests, settings.ghostLayers, bool(source));
                 for (size_t body = 0; body < foreground.size(); ++body)
                 {
-                    foreground[body].mesh = std::move(migrated[body].mesh);
-                    foreground[body].fields = std::move(migrated[body].fields);
-                    counters.migratedForegroundCells += migrated[body].movedCells;
+                    auto &moved = migrated.foreground[body];
+                    foreground[body].mesh = std::move(moved.mesh);
+                    foreground[body].fields = std::move(moved.fields);
+                    counters.migratedForegroundCells += moved.movedCells;
                 }
-                solid = proposal.MigrateSolid(&counters.solidMigration);
-                tree = tree.Repartition(proposal.Cuts(), &backgroundRoute, &counters.backgroundMigration);
+                prepared._foregroundMigration = std::move(migrated.cells);
+                solid = std::move(migrated.solid);
+                tree = std::move(migrated.tree);
+                backgroundRoute = std::move(migrated.leaves);
+                counters.solidMigration += migrated.solidMigration;
+                counters.backgroundMigration += migrated.backgroundMigration;
                 snapshots = capture();
                 assembly = assemble();
                 interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);

@@ -6,7 +6,7 @@
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Geometry/WallGather.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <sstream>
@@ -139,65 +139,19 @@ namespace DNDS::Geom
             }
         };
 
-        // Every receive buffer belongs to a stable ReplicatedWall. Preallocate
-        // before posting so no throwing work can strand an earlier membership.
-        class GatherRound
-        {
-            MPI_Comm _control;
-            std::vector<MPI_Request> _requests;
-
-        public:
-            GatherRound(const MPIInfo &control, size_t groups) : _control(control.comm)
-            {
-                MPI::LocalStage(control, [&]
-                                {
-                    DNDS_check_throw_info(groups <= size_t(INT_MAX / 2), "too many wall groups");
-                    _requests.reserve(2 * groups); });
-            }
-            GatherRound(const GatherRound &) = delete;
-            GatherRound &operator=(const GatherRound &) = delete;
-            ~GatherRound() { Wait(); }
-
-            void PostCounts(ReplicatedWall &wall) noexcept
-            {
-                if (_requests.size() == _requests.capacity())
-                    MPI::Abort(_control, "wall counts exceed reserved request capacity");
-                if (MPI_Iallgather(MPI_IN_PLACE, 0, MPI_INT, wall.counts.data(), 1, MPI_INT, wall.mpi.comm,
-                                   &_requests.emplace_back(MPI_REQUEST_NULL)) != MPI_SUCCESS)
-                    MPI::Abort(_control, "failed to post wall counts");
-            }
-
-            void PostPatches(ReplicatedWall &wall) noexcept
-            {
-                if (wall.all.empty())
-                    return;
-                if (_requests.capacity() - _requests.size() < 2)
-                    MPI::Abort(_control, "wall patches exceed reserved request capacity");
-                if (MPI_Iallgatherv(MPI_IN_PLACE, 0, DNDS_MPI_INDEX, wall.globalIds.data(), wall.idCounts.data(), wall.idOffsets.data(),
-                                    DNDS_MPI_INDEX, wall.mpi.comm, &_requests.emplace_back(MPI_REQUEST_NULL)) != MPI_SUCCESS ||
-                    MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DOUBLE, wall.all.data(), wall.counts.data(), wall.offsets.data(),
-                                    MPI_DOUBLE, wall.mpi.comm, &_requests.emplace_back(MPI_REQUEST_NULL)) != MPI_SUCCESS)
-                    MPI::Abort(_control, "failed to post wall patches");
-            }
-
-            void Wait() noexcept
-            {
-                if (!_requests.empty() && MPI_Waitall(int(_requests.size()), _requests.data(), MPI_STATUSES_IGNORE) != MPI_SUCCESS)
-                    MPI::Abort(_control, "failed to complete wall gather");
-                _requests.clear();
-            }
-        };
-
         void ReplicatedSearch(const MPIInfo &control, std::vector<ReplicatedWall> &walls, int waves)
         {
-            GatherRound round(control, walls.size());
+            WallSearchDetail::GatherRound round(control, walls.size(), 2);
             for (auto &wall : walls)
-                round.PostCounts(wall);
+                round.PostCounts(wall.mpi, wall.counts);
             round.Wait();
             MPI::LocalStage(control, [&]
                             { for (auto &wall : walls) wall.Prepare(); });
             for (auto &wall : walls)
-                round.PostPatches(wall);
+            {
+                round.Post(wall.mpi, wall.globalIds, DNDS_MPI_INDEX, wall.idCounts, wall.idOffsets);
+                round.Post(wall.mpi, wall.all, MPI_DOUBLE, wall.counts, wall.offsets);
+            }
             round.Wait();
             for (int wave = 0; wave < waves; ++wave)
                 MPI::LocalStage(control, [&]
@@ -256,7 +210,8 @@ namespace DNDS::Geom
                 const auto view = retained->HostView();
                 const auto &options = input.options;
                 const bool useSegments = view.Dimension() == 2 && options.method == 1;
-                selection = {"numerical", useSegments ? 2 : 3, {}};
+                const int vertices = useSegments ? 2 : 3;
+                selection = {"numerical", vertices, {}};
                 points.resize(size_t(view.NumNode()));
                 for (index row = 0; row < view.NumNode(); ++row)
                 {
@@ -325,7 +280,7 @@ namespace DNDS::Geom
                     {
                         DNDS_check_throw_info(!useSegments || patch[2] == 0, "planar wall requires a line patch");
                         auto &xyz = append();
-                        for (int i = 0; i < selection.vertices; ++i)
+                        for (int i = 0; i < vertices; ++i)
                         {
                             const int code = patch[i];
                             DNDS_check_throw_info(code != 0, "missing wall patch vertex");
@@ -430,6 +385,7 @@ namespace DNDS::Geom
         Setup::MeshGroup<Wall> batch(mpi, control, inputs);
         std::vector<Setup::EntityHaloBatch::Space> nodes;
         std::vector<ReplicatedWall> replicas;
+        std::vector<std::optional<WallSearchDetail::DistributedSource>> trees;
         std::array<std::vector<std::optional<WallSearchDetail::PointSource>>, 2> queries;
         enum
         {
@@ -444,6 +400,7 @@ namespace DNDS::Geom
         MPI::LocalStage(mpi, [&]
                         {
             nodes.resize(inputs.size());
+            trees.resize(inputs.size());
             for (auto &group : queries) group.resize(inputs.size());
             for (Wall &wall : batch.members)
             {
@@ -452,7 +409,11 @@ namespace DNDS::Geom
                 needs[AnyWall] = 1;
                 const auto &options = wall.input.options;
                 if (options.search.backend == "distributedBVH")
+                {
                     needs[BVH] = 1;
+                    trees[wall.slot].emplace(WallSearchDetail::DistributedSource{
+                        wall.mpi, wall.selection, wall.points, options.search, options.wallDistExecution});
+                }
                 else if (options.search.backend == "pointQuery")
                 {
                     const int dim = wall.selection.vertices;
@@ -486,12 +447,13 @@ namespace DNDS::Geom
                         wall.raw = std::move(values[wall.slot]);
             }
         if (needs[BVH])
-            Setup::PrepareGroups(mpi, batch.members, [](Wall &wall)
-                                 {
-                const auto &options = wall.input.options;
-                if (options.search.backend == "distributedBVH")
-                    wall.raw = WallSearchDetail::Distributed(R::CommunicationContext::Duplicate(wall.mpi.comm),
-                        wall.selection, wall.points, options.search, options.wallDistExecution); }, "distributed BVH search failed on another mesh");
+        {
+            WallSearchCounters joint;
+            auto values = WallSearchDetail::DistributedBatch(control, trees, joint);
+            for (Wall &wall : batch.members)
+                if (trees[wall.slot])
+                    wall.raw = std::move(values[wall.slot]);
+        }
 
         R::Array<real> vectors;
         MPI::LocalStage(mpi, [&]

@@ -35,8 +35,9 @@ namespace DNDS::Geom::TreeOverset
         Runtime::Array<real> numerical;
         Runtime::Array<real> numericalGhost;
         /// Nonmembers and wall-free bodies supply nullopt in their slot.
-        /// The default point search and node validation share the control
-        /// communicator. Explicit sidecars retain the file group membership.
+        /// Point queries, BVH pulls and node validation share the control
+        /// communicator. Bounded BVH prefix gathers keep member rank order.
+        /// Explicit sidecars retain the file group membership.
         static std::vector<std::optional<MaterialWallDistance>> PrepareBatch(
             const std::shared_ptr<Runtime::CommunicationContext> &control, int dimension,
             std::vector<std::optional<MaterialWallInput>> inputs);

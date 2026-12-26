@@ -307,8 +307,8 @@ namespace DNDS::Geom::TreeOverset
             }
         };
 
-        /// Files and an explicitly selected BVH retain their provider group.
-        /// All default point searches are serviced together below.
+        /// Only explicit archive I/O uses the original file membership.
+        /// Live searches share control rounds across all eligible meshes.
         void ReadArchive(Material &m)
         {
             const auto &mpi = m.mpi;
@@ -354,7 +354,8 @@ namespace DNDS::Geom::TreeOverset
         {
             AnyWall,
             Vectors,
-            GroupInput,
+            ArchiveInput,
+            BVH,
             SidecarOutput,
             JointSearch,
             RequirementCount
@@ -376,9 +377,14 @@ namespace DNDS::Geom::TreeOverset
                 needs[AnyWall]=1;
                 needs[Vectors]|=m.publish;
                 needs[SidecarOutput]|=!m.input.read && !m.input.archive.empty();
-                if(m.input.read || m.input.search.backend=="distributedBVH")
+                if(m.input.read)
                 {
-                    needs[GroupInput]=1;
+                    needs[ArchiveInput]=1;
+                    continue;
+                }
+                if(m.input.search.backend=="distributedBVH")
+                {
+                    needs[BVH]=1;
                     continue;
                 }
                 needs[JointSearch]=1;
@@ -396,16 +402,38 @@ namespace DNDS::Geom::TreeOverset
                 m.length=lengths[m.slot];
                 DNDS_check_throw_info(std::isfinite(m.length) && m.length>0,"invalid fitted geometry extent");
             } });
-        if (needs[GroupInput])
+        if (needs[ArchiveInput])
             Setup::PrepareGroups(mpi, batch.members, [](Material &m)
-                                 {
-                if(m.input.read) ReadArchive(m);
-                else if(m.input.search.backend=="distributedBVH")
+                                 { if (m.input.read) ReadArchive(m); }, "another fitted wall input failed");
+        if (needs[BVH])
+        {
+            // Differing zone lists can still select exactly the same patches.
+            // Preserve the old search reuse test, agreed per mesh in one vote.
+            const auto separate = batch.Maxima([](const Material &m)
+                                               { return m.sets.size() == 2 && !WallSearchDetail::SamePatches(m.sets[0], m.sets[1]); });
+            std::vector<std::optional<WallSearchDetail::DistributedSource>> trees;
+            MPI::LocalStage(mpi, [&]
+                            {
+                trees.resize(queries.size());
+                for (const Material &m : batch.members)
+                    if (!m.input.read && m.input.search.backend == "distributedBVH")
+                        for (int field = 0; field <= separate[m.slot]; ++field)
+                            trees[2*m.slot+field].emplace(WallSearchDetail::DistributedSource{
+                                m.mpi, m.sets[field], m.points, m.input.search, m.input.execution}); });
+            WallSearchCounters joint;
+            auto values = WallSearchDetail::DistributedBatch(control, trees, joint);
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (Material &m : batch.members)
                 {
-                    auto values=SearchWallDistance(R::CommunicationContext::Duplicate(m.mpi.comm),m.sets,m.points,
-                                                   m.input.search,m.input.execution);
-                    for(size_t field=0;field<values.size();++field) m.Encode(values[field],field);
-                } }, "another fitted wall input failed");
+                    const auto first = 2 * m.slot;
+                    if (!trees[first]) continue;
+                    // Encode widens the error interval. Copy before applying it.
+                    if (m.distinct && !separate[m.slot]) values[first+1].owned = values[first].owned;
+                    for (size_t field = 0; field < m.sets.size(); ++field)
+                        m.Encode(values[first+field], field);
+                } });
+        }
         if (needs[JointSearch])
         {
             WallSearchCounters counters;

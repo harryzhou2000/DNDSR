@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
+#include "Geom/DyadicTree/LeafRepartition.hpp"
 #include "DNDS/Runtime/Communication/DynamicRowTransfer.hpp"
 #include <set>
 
@@ -622,6 +623,122 @@ TEST_CASE("Contact balance distinguishes faces edges and corners at arbitrary lo
             CheckContactModes<3>(order, true, height);
             CheckContactModes<3>(order, false, height);
         }
+}
+
+namespace
+{
+    thread_local MPI_Comm leafGroup = MPI_COMM_NULL;
+    thread_local int memberVotes = 0;
+    struct LeafGroupProbe
+    {
+        explicit LeafGroupProbe(MPI_Comm group)
+        {
+            leafGroup = group;
+            memberVotes = 0;
+        }
+        ~LeafGroupProbe() { leafGroup = MPI_COMM_NULL; }
+    };
+
+    template <int dim>
+    void CompareRecut(const D::DistributedDyadicTree<dim> &source, const std::vector<uint64_t> &cuts,
+                      const D::LeafRepartition::Output &result)
+    {
+        std::optional<R::RowTransferPlan> route;
+        const auto reference = source.Repartition(cuts, &route);
+        const auto &moved = std::get<D::LeafRepartition::Result<dim>>(result);
+        REQUIRE(route);
+        CHECK(moved.leaves.Context() == source.Context());
+        CHECK(moved.leaves.SendRows() == route->SendRows());
+        CHECK(moved.leaves.ReceiveRows() == route->ReceiveRows());
+        CHECK(moved.tree.Context() == source.Context());
+        CHECK(moved.tree.Generation() == reference.Generation());
+        CHECK(moved.tree.Directory().Cuts() == cuts);
+        for (int r = 0; r < source.Size(); ++r)
+            CHECK(moved.tree.RankLeafCount(r) == reference.RankLeafCount(r));
+        REQUIRE(moved.tree.OwnedCount() == reference.OwnedCount());
+        for (DNDS::index row = 0; row < reference.OwnedCount(); ++row)
+            CHECK(moved.tree.OwnedNode(row) == reference.OwnedNode(row));
+    }
+}
+
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
+{
+    if (leafGroup != MPI_COMM_NULL && leafGroup == comm)
+        ++memberVotes;
+    return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+
+TEST_CASE("Grouped leaf recuts preserve standalone key order on empty and permuted ranks")
+{
+    using Batch = D::LeafRepartition;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<std::optional<Batch::Input>> inputs(3);
+    const auto empty = Batch::PrepareBatch(mpi, control, inputs);
+    REQUIRE(empty.size() == inputs.size());
+    CHECK_FALSE(empty[0]);
+    if (mpi.size == 1)
+        return;
+
+    // Two dimensions share one reversed communicator, with an idle control
+    // rank when possible. Both changed cuts include empty destinations.
+    const bool member = mpi.size == 2 || mpi.rank + 1 < mpi.size;
+    MPI_Comm comm = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, member ? 0 : MPI_UNDEFINED, -mpi.rank, &comm);
+    std::shared_ptr<R::CommunicationContext> domain;
+    std::optional<D::DistributedDyadicTree<2>> plane;
+    std::optional<D::DistributedDyadicTree<3>> volume;
+    std::vector<uint64_t> first, second;
+    if (member)
+    {
+        domain = R::CommunicationContext::Adopt(comm);
+        const auto grid = D::DistributedDyadicTree<2>::Uniform(domain, 6, 2, D::SfcOrdering::Hilbert);
+        std::vector<uint8_t> flags(size_t(grid.OwnedCount()), 0);
+        if (!grid.Rank())
+            flags.front() = 1;
+        plane.emplace(grid.RefineOwned(flags));
+        volume.emplace(D::DistributedDyadicTree<3>::Uniform(domain, 5, 1, D::SfcOrdering::Morton));
+        first.assign(size_t(grid.Size()) + 1, 0);
+        first.back() = plane->Topology().RootEnd();
+        second.assign(first.size(), volume->Topology().RootEnd());
+        second.front() = 0;
+        inputs[0].emplace(Batch::Request<2>{*plane, first});
+        inputs[2].emplace(Batch::Request<3>{*volume, second});
+    }
+    if (member)
+        first[first.size() - 2] = 1; // Not a leaf edge.
+    CHECK_THROWS(Batch::PrepareBatch(mpi, control, inputs));
+    if (member)
+        first[first.size() - 2] = 0;
+    auto incomplete = inputs;
+    if (mpi.rank == 0)
+        incomplete[2].reset();
+    CHECK_THROWS(Batch::PrepareBatch(mpi, control, incomplete));
+
+    std::vector<std::optional<Batch::Output>> results;
+    {
+        const LeafGroupProbe probe(member ? domain->Communicator() : MPI_COMM_NULL);
+        results = Batch::PrepareBatch(mpi, control, inputs);
+        CHECK(memberVotes == 0);
+    }
+    REQUIRE(results.size() == inputs.size());
+    CHECK_FALSE(results[1]);
+    REQUIRE(bool(results[0]) == member);
+    REQUIRE(bool(results[2]) == member);
+    if (member)
+    {
+        CompareRecut(*plane, first, *results[0]);
+        CompareRecut(*volume, second, *results[2]);
+        // Re-expand from the two single owners. Every interior cut now
+        // splits a sender's row range, and several old ranks have no keys.
+        inputs[0].emplace(Batch::Request<2>{std::get<Batch::Result<2>>(*results[0]).tree, plane->Directory().Cuts()});
+        inputs[2].emplace(Batch::Request<3>{std::get<Batch::Result<3>>(*results[2]).tree, volume->Directory().Cuts()});
+    }
+    const auto restored = Batch::PrepareBatch(mpi, control, inputs);
+    if (member)
+    {
+        CompareRecut(std::get<Batch::Result<2>>(*results[0]).tree, plane->Directory().Cuts(), restored[0].value());
+        CompareRecut(std::get<Batch::Result<3>>(*results[2]).tree, volume->Directory().Cuts(), restored[2].value());
+    }
 }
 
 int main(int argc, char **argv)

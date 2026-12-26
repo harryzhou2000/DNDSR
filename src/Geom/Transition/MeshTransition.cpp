@@ -4,6 +4,7 @@
 #include "Geom/Transition/CompanionRows.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
+#include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include <array>
 #include <type_traits>
 
@@ -218,8 +219,13 @@ namespace DNDS::Geom
         const std::vector<std::optional<Request>> &requests, const std::function<void(const char *)> &checkpoint)
     {
         const auto n = requests.size();
-        index width = index(n);
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{&width, 1}, control.comm);
+        // Every control rank must enter the topology round if any membership
+        // requested it. Piggyback this decision on the slot-count agreement.
+        std::array<index, 2> extent{index(n), 0};
+        for (const auto &slot : requests)
+            if (slot && !slot->input.destroyKinds.empty())
+                extent[1] = 1;
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(extent, control.comm);
         Batch batch;
         auto &results = batch._slots;
         std::vector<MPI::GroupDescription> descriptions;
@@ -227,9 +233,11 @@ namespace DNDS::Geom
         std::vector<size_t> local;
         std::vector<std::optional<NativeOwnedMeshData>> captures;
         std::vector<std::optional<NativeMeshTransition::CapturedInput>> moves;
+        std::vector<std::optional<NativeMeshTransition::Recreation>> recreation;
         MPI::LocalStage(control, [&]
                         {
-            DNDS_check_throw_info(index(n)==width,"transition slot count differs");
+            DNDS_check_throw_info(index(n)==extent[0],"transition slot count differs");
+            if (extent[1]) recreation.resize(n);
             results.resize(n);
             plans.resize(n);
             captures.resize(n);
@@ -300,71 +308,81 @@ namespace DNDS::Geom
                     schedule+="m"+std::to_string(int(map.kind))+";";
                 for(const auto &follow:input.follows)
                     schedule+="f"+std::to_string(int(follow.follower))+":"+std::to_string(int(follow.leader))+":"+follow.follower2leader.Signature()+";";
-                if(input.destroyKinds.empty())
-                {
-                    auto state=source.RequireNative();
-                    if(input.sourceOrder)
-                        input.sourceOrder->Validate([&](EntityKind kind){return state->Entities(kind);});
-                    std::string inventory;
-                    auto &capture=captures[k].emplace(NativeMeshAssembler::CaptureLocal(*state,source.mpi,inventory));
-                    schedule+="c"+std::to_string(inventory.size())+":"+inventory;
-                    moves[k].emplace(NativeMeshTransition::CapturedInput{capture,source.mpi,input});
-                }
-                if(checkpoint) checkpoint("cloned");
+                auto state = source.RequireNative();
+                if (input.sourceOrder)
+                    input.sourceOrder->Validate([&](EntityKind kind) { return state->Entities(kind); });
+                std::string captured;
+                auto &capture = captures[k].emplace(NativeMeshAssembler::CaptureLocal(*state, source.mpi, captured));
+                schedule += "c" + std::to_string(captured.size()) + ":" + captured;
+                const auto &placement = input.destroyKinds.empty() ? input : recreation[k].emplace(capture, input).retained;
+                moves[k].emplace(NativeMeshTransition::CapturedInput{capture, source.mpi, placement});
+                if (checkpoint) checkpoint("cloned");
             } });
         MPI::AgreeGroupDescriptions(control, descriptions);
-        auto retained = NativeMeshTransition::MoveCaptured(control, context, moves);
+        auto moved = NativeMeshTransition::MoveCaptured(control, context, moves);
         moves.clear();
         captures.clear();
+
+        // Rebuild only missing families, from their new owned parents. Keep
+        // the original slot numbers, including on ranks with no such mesh.
+        std::vector<std::optional<NativeOwnedMeshData>> rebuilt;
+        if (extent[1])
+        {
+            std::vector<std::optional<NativeMeshTopology::Input>> topology;
+            MPI::LocalStage(control, [&]
+                            {
+                topology.resize(n);
+                for (auto k : local)
+                    if (recreation[k])
+                    {
+                        const auto &kinds = requests[k]->input.destroyKinds;
+                        topology[k].emplace(NativeMeshTopology::Input{
+                            results[k]->_source->mpi, std::move(moved[k]->owned),
+                            bool(kinds.count(EntityKind::Face)), bool(kinds.count(EntityKind::Edge)),
+                            std::move(recreation[k]->starts)});
+                    } });
+            recreation.clear();
+            rebuilt = NativeMeshTopology::BuildBatch(control, context, std::move(topology));
+        }
         std::vector<std::optional<NativeMeshAssembler::Input>> assembly;
         MPI::LocalStage(control, [&]
                         {
             assembly.resize(n);
             for (auto k : local)
-                if (retained[k])
-                    assembly[k].emplace(NativeMeshAssembler::Input{results[k]->_source->mpi, std::move(retained[k]->owned),
-                                                                  requests[k]->ghostLayers, {}}); });
+            {
+                auto &owned = !rebuilt.empty() && rebuilt[k] ? *rebuilt[k] : moved[k]->owned;
+                assembly[k].emplace(NativeMeshAssembler::Input{results[k]->_source->mpi, std::move(owned),
+                                                              requests[k]->ghostLayers, {}});
+            } });
         auto closed = NativeMeshAssembler::BuildBatch(control, context, std::move(assembly));
-        // Explicit recreation remains a subgroup provider. A failed member
-        // cannot skip a later overlapping membership.
+        // The shared assembly is complete. Finish every independent
+        // local candidate and validation hook, even after a checked
+        // rejection. Agree once on control before any companion work.
         Setup::PrepareGroups(control, local, [&](size_t k)
                              {
-                                 auto &result = *results[k];
-                                 auto &source = *result._source;
-                                 const auto &mpi = source.mpi;
-                                 const auto &input = requests[k]->input;
-                                 NativeMeshTransitionResult moved;
-                                 if(retained[k])
-                                 {
-                                     moved.state = std::move(closed[k]);
-                                     moved.transfers=std::move(retained[k]->transfers);
-                                     moved.incoming=std::move(retained[k]->incoming);
-                                 }
-                                 else
-                                     moved = NativeMeshTransition::Build(*source.RequireNative(), mpi, input, requests[k]->ghostLayers);
-                                 {
-                                     result._next = UnstructuredMesh::FromNative(mpi, std::move(moved.state));
-                                     result._next->mRank = source.mRank;
-                                     result._next->hdf5OutSetting = source.hdf5OutSetting;
-                                     if (checkpoint)
-                                         checkpoint("reordered");
-                                 }
-                                 auto &plan = plans[k];
-                                 plan.transfers = std::move(moved.transfers);
-                                 result._incoming = std::move(moved.incoming);
-                                 // Only selected families are active field operations. Local cell
-                                 // permutations also return identity maps; general transitions may
-                                 // omit untouched families. Neither replaces unchanged owned-only
-                                 // fields or advances their epochs.
-                                 for (const auto &map : input.explicitMaps)
-                                     plan.reorderedKinds.insert(map.kind);
-                                 for (const auto &follow : input.follows)
-                                     plan.reorderedKinds.insert(follow.follower);
-                                 if (input.follows.empty() && plan.reorderedKinds.count(EntityKind::Cell))
-                                     for (auto kind : {EntityKind::Node, EntityKind::Bnd})
-                                         plan.reorderedKinds.insert(kind);
-                                 for (const auto &[kind, permutation] : input.localPermutations)
-                                     plan.reorderedKinds.insert(kind); }, "subgroup mesh rebuild failed");
+                auto &result = *results[k];
+                auto &source = *result._source;
+                const auto &input = requests[k]->input;
+                result._next = UnstructuredMesh::FromNative(source.mpi, std::move(closed[k]));
+                result._next->mRank = source.mRank;
+                result._next->hdf5OutSetting = source.hdf5OutSetting;
+                if (checkpoint)
+                    checkpoint("reordered");
+                auto &plan = plans[k];
+                plan.transfers = std::move(moved[k]->transfers);
+                result._incoming = std::move(moved[k]->incoming);
+                // Only selected families are active field operations. Local cell
+                // permutations also return identity maps. Unchanged owned fields
+                // keep their existing storage and epochs.
+                for (const auto &map : input.explicitMaps)
+                    plan.reorderedKinds.insert(map.kind);
+                for (const auto &follow : input.follows)
+                    plan.reorderedKinds.insert(follow.follower);
+                if (input.follows.empty() && plan.reorderedKinds.count(EntityKind::Cell))
+                    for (auto kind : {EntityKind::Node, EntityKind::Bnd})
+                        plan.reorderedKinds.insert(kind);
+                for (const auto &[kind, permutation] : input.localPermutations)
+                    plan.reorderedKinds.insert(kind); }, "mesh rebuild failed on another rank");
 
         // Capture the registered local adapters after mesh ownership is
         // fixed. All active scalar columns share one prepared transfer round.
@@ -383,7 +401,7 @@ namespace DNDS::Geom
                 const auto &fields=requests[k]->fields;
                 auto &description=descriptions[k].bytes;
                 description=plans[k].CompanionDescription(fields,true);
-                bool joint = bool(retained[k]);
+                bool joint = true;
                 for(size_t i=0;i<fields.size();++i)
                     if(plans[k].reorderedKinds.count(fields[i].kind))
                     {
@@ -402,7 +420,7 @@ namespace DNDS::Geom
                 }
                 else
                 {
-                    DNDS_check_throw_info(n==1, "multi-mesh fields require retained topology and native host scalar adapters");
+                    DNDS_check_throw_info(n==1, "multi-mesh fields require native host scalar adapters");
                     schedule[1]=1;
                 }
             } });
@@ -410,8 +428,8 @@ namespace DNDS::Geom
         MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, control.comm);
         if (schedule[0])
             PrepareHostRows(control, context, columns);
-        // Single-mesh compatibility for explicit recreation, device fields
-        // and application-defined callbacks with their own transfer protocol.
+        // Single-mesh compatibility for device fields and application-defined
+        // callbacks with their own transfer protocol.
         if (schedule[1])
             Setup::PrepareGroups(control, local, [&](size_t k)
                                  {

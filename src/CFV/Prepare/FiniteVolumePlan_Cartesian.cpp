@@ -2,7 +2,6 @@
 #include "CFV/Detail/CartesianMetricPreparation.hpp"
 #include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
@@ -348,7 +347,7 @@ namespace DNDS::CFV
         auto contexts = R::CommunicationPolicies::Prepare(control, policies);
         std::vector<std::optional<Numbering>> numbering;
         if (needs[MissingNumbering])
-            numbering = Numbering::BuildBatch(control, support, std::move(context));
+            numbering = Numbering::BuildBatch(control, support, context);
 
         std::vector<std::shared_ptr<FiniteVolumeData>> metrics;
         std::vector<R::RowTransferPlan::KnownGroup> groups;
@@ -379,15 +378,28 @@ namespace DNDS::CFV
                     data->halo.emplace(std::move(routes[i].front()));
                     results[i].emplace(FiniteVolumePlan(data));
                 } });
-        // RANS physical-wall search has its own distributed provider. Only
-        // wall-enabled slots enter it, after all metric routes are available.
+        // Every halo route is available. Use one wall preparation batch,
+        // including ranks with no local member or no selected wall.
         if (needs[Walls])
-            Geom::Setup::PrepareGroups(control, walls, [&](size_t i)
-                                       {
-                const auto started = MPI_Wtime();
-                const auto wall = WallDistanceSamples::ConstructCartesian(*results[i], *metrics[i]->options.wallDistance);
-                std::visit([&](auto &payload) { payload.wallDistance = wall; }, metrics[i]->payload);
-                if (slots[i]->seconds) *slots[i]->seconds += MPI_Wtime() - started; }, "Cartesian wall distance failed on another group");
+        {
+            const auto started = MPI_Wtime();
+            std::vector<std::optional<CartesianWallInput>> requests;
+            MPI::LocalStage(control, [&]
+                            {
+                requests.resize(slots.size());
+                for (auto i : walls)
+                    requests[i].emplace(CartesianWallInput{*results[i], *metrics[i]->options.wallDistance}); });
+            auto samples = WallDistanceSamples::ConstructCartesianBatch(control, requests, std::move(context));
+            MPI::LocalStage(control, [&]
+                            {
+                // Apportion shared elapsed time once across local participants.
+                const auto elapsed = (MPI_Wtime() - started) / std::max<size_t>(1, walls.size());
+                for (auto i : walls)
+                {
+                    std::visit([&](auto &payload) { payload.wallDistance = std::move(*samples.at(i)); }, metrics[i]->payload);
+                    if (slots[i]->seconds) *slots[i]->seconds += elapsed;
+                } });
+        }
         return results;
     }
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<2>(const Geom::Cartesian::CartesianCellSpace<2> &, const Geom::Cartesian::CartesianSolidMask<2> &, FiniteVolumeMetricOptions);

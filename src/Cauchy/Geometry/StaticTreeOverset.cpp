@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "BackgroundConstruction.hpp"
 #include "Geom/Cartesian/MaterialSizing.hpp"
+#include "Geom/Cartesian/CartesianSpaceBatch.hpp"
 #include "TreeOversetRuntime.hpp"
 #include "OversetResume.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
@@ -517,7 +518,6 @@ namespace DNDS::Cauchy
                 auto &bg = frame.bg;
                 const auto &active = frame.active;
                 const auto &epoch = active.AssemblyEpoch();
-                using Tree = DT::DistributedDyadicTree<dim>;
                 diagnostics.epoch = epoch.Id();
                 diagnostics.deferredForeground = epoch.Masks().Counters().handoff.deferredForeground;
                 const auto &mask = epoch.Masks().Counters();
@@ -643,53 +643,39 @@ namespace DNDS::Cauchy
                         if (epoch.Foreground()[b].mesh)
                             sources[ids[b]] = PreparedDomainGeometry(epoch.Foreground()[b].mesh)
                                 .WithActivity(*active.Foreground()[b], farZones[b].front()); });
-                Geom::Setup::PreparationFailures projectionFailure;
-                if (bool(bg))
-                    try
+                // The epoch already built the BG topology and published its
+                // activity together with the FGs. Retain the original domain
+                // context without a second contact discovery or mask exchange.
+                using Numbering = CT::CartesianCellNumbering;
+                std::vector<std::optional<Numbering::Input>> numerical;
+                context->LocalStage([&]
+                                    {
+                    numerical.resize(1);
+                    if (!bg) return;
+                    if (diagnostics.repartitioned || counters.adapted)
                     {
-                        const auto domainContext = bg->space.Mesh().Topology().Context();
-                        if (diagnostics.repartitioned || counters.adapted)
-                        {
-                            auto replacement = Tree::FromOwnedArray(domainContext, epoch.Background().Topology().Topology().Height(), epoch.Background().Topology().Codec().Ordering(),
-                                                                    epoch.Background().Topology().OwnedKeys());
-                            const auto space = CT::CartesianCellSpace<dim>::Build(bg->space.Mesh().Rebuilt(std::move(replacement)));
-                            bg = CartesianDomainSource<dim>{space, CT::CartesianSolidMask<dim>::Prepare(space, {})};
-                        }
-                        std::vector<uint8_t> mask(bg->space.Cells().NumOwned());
-                        const auto activity = active.Background().AcquireRead();
-                        const auto original = activity.HostView();
-                        domainContext->LocalStage([&]
-                                                  {
-                        DNDS_check_throw_info(original.ownedCells == index(mask.size()), "background placement changed");
-                        for (index cell = 0; cell < original.ownedCells; ++cell)
-                        {
-                            DNDS_check_throw_info(bg->space.Mesh().Topology().OwnedNode(cell) == epoch.Background().Topology().OwnedNode(cell),
-                                                  "background SFC order changed");
-                            mask[cell] = original.IsActive(cell);
-                        } });
-                        O::InactiveBoundaryPolicy policy;
-                        policy.kind = O::InactiveBoundaryPolicy::Kind::Classified;
-                        policy.identity = 1;
-                        policy.oversetZone = group.interfaceZone;
-                        policy.physicalZone = [&](index, index face, index)
-                        { return bgZones.at(face); };
-                        const auto &mesh = bg->space.Mesh();
-                        const auto read = mesh.AcquireRead();
-                        auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(), std::move(mask), {}, mesh.Publication(), active.Publication(), [active]
-                                                                      { active.Validate(); }, policy);
-                        sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls)
-                                                  .WithActivity(std::move(projection), group.interfaceZone, epoch.Masks().BackgroundAge())
-                                                  .PrepareNumericalSpace();
-                        sources[background]->VisitSource([&](const auto &source)
-                                                         {
+                        auto space = CT::CartesianSpaceBatch::OwnerPrefix(epoch.BackgroundCells(), bg->space.Mesh().Topology().Context());
+                        bg = CartesianDomainSource<dim>{space, CT::CartesianSolidMask<dim>::AllFluidLocal(space)};
+                    }
+                    O::InactiveBoundaryPolicy policy;
+                    policy.kind = O::InactiveBoundaryPolicy::Kind::Classified;
+                    policy.identity = 1;
+                    policy.oversetZone = group.interfaceZone;
+                    policy.physicalZone = [&](index, index face, index)
+                    { return bgZones.at(face); };
+                    auto projection = active.ProjectBackground(bg->space, policy);
+                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls)
+                                             .WithActivity(std::move(projection), group.interfaceZone, epoch.Masks().BackgroundAge());
+                    numerical[0].emplace(*sources[background]->Activity()); });
+                auto numbering = Numbering::BuildBatch(MPIInfo(context->Communicator()), numerical, context);
+                context->LocalStage([&]
+                                    {
+                    if (!bg) return;
+                    sources[background] = sources[background]->WithCartesianNumbering(*numbering.front());
+                    sources[background]->VisitSource([&](const auto &source)
+                    {
                         if constexpr (std::is_same_v<std::decay_t<decltype(source)>, CartesianDomainSource<dim>>)
-                            bg->numbering = source.numbering; });
-                    }
-                    catch (...)
-                    {
-                        projectionFailure.Record();
-                    }
-                projectionFailure.Agree(context, "background active topology failed on a domain member");
+                            bg->numbering = source.numbering; }); });
 
                 auto result = Connect(placement, frame, acceptedTime, plan, lanes);
                 for (auto id : ids)
