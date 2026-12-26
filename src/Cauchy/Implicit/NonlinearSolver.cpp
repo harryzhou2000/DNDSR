@@ -83,6 +83,7 @@ namespace DNDS::Cauchy
         bool resolvedCellOmega;
         bool positivity;
         std::shared_ptr<IterationChecks> checks;
+        bool groupedControls = false;
         std::shared_ptr<const real> pressureGauge;
         AlphaReduction rhsFPPReduction = AlphaReduction::Cell;
         std::optional<R::Array<real>> cellRHSAlpha;
@@ -142,11 +143,12 @@ namespace DNDS::Cauchy
               defect(EquationDofOperations::NewVector(state)), candidate(EquationDofOperations::NewVector(state)),
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
-              operators(fv, admissibility, stream.Context(), !controls.rankLocalLinear && controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity),
+              operators(fv, admissibility, stream.Context()),
               problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
               positivity(controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity), reconstructionTolerance(settings.requireConvergedReconstruction && controls.numerics.reconstruction == "variational" ? controls.numerics.reconstructionTolerance : 0)
         {
+            groupedControls = controls.rankLocalLinear || controls.coordinatedLinear;
             spatial.Fields().SetName("Cauchy/nonlinear/spatial", DNDS_ALLOCATION_SITE());
             defect.Fields().SetName("Cauchy/nonlinear/defect", DNDS_ALLOCATION_SITE());
             candidate.Fields().SetName("Cauchy/nonlinear/candidate", DNDS_ALLOCATION_SITE());
@@ -185,7 +187,7 @@ namespace DNDS::Cauchy
         template <class F>
         void Stage(F &&run) const
         {
-            RunLocalStage(mpi, problem && settings.collectiveChecks,
+            RunLocalStage(mpi, !groupedControls && settings.collectiveChecks,
                           std::forward<F>(run), "equation nonlinear local phase failed");
         }
         std::map<std::pair<int, index>, std::shared_ptr<LocalNorm>> partials;
@@ -306,7 +308,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<LocalCorrection> BindCorrection(EquationDofs &state, NonlinearIterationReport &report,
                                                         const std::shared_ptr<NonlinearProfile> &profile, real time, real mass, real rhsScale)
         {
-            DNDS_check_throw_info(!problem && !checks, "group correction requires a simulation-owned linear system");
+
             auto pressure = pressureGauge ? Partial(4, 2) : nullptr;
             auto read = std::make_shared<std::function<std::vector<real>()>>();
             return std::make_shared<LocalCorrection>(LocalCorrection{
@@ -395,17 +397,63 @@ namespace DNDS::Cauchy
             }
         }
 
+        // The standalone controller owns the scalar agreement. The group
+        // controller instead consumes the same local results in CorrectionBatch.
+        // Bind only on first use, so grouped solves never acquire a domain
+        // reduction here. On CUDA the payload stays in the operator summary.
+        std::shared_ptr<const R::GlobalReductionBinding> limitedSum, alphaMinimum;
+        AlphaStatistics AgreeAlpha(AlphaStatistics local)
+        {
+            const auto &reductions = discrete.Reductions();
+            if (stream.Context().device == R::Device::Host())
+                return {reductions.Value<R::Reduction::Sum>(local.limited),
+                        reductions.Value<R::Reduction::Min>(local.minimum)};
+            const auto buffers = operators.DeviceAlpha();
+            if (!limitedSum || !alphaMinimum)
+            {
+                limitedSum = reductions.BindInPlace<index>(buffers.first, 0, 1, R::Reduction::Sum);
+                alphaMinimum = reductions.BindInPlace<real>(buffers.second, 0, 1, R::Reduction::Min);
+            }
+            auto engine = stream.LockEngine();
+            auto sum = limitedSum->Submit(engine, stream);
+            auto minimum = alphaMinimum->Submit(engine, stream);
+            sum.WaitHost();
+            minimum.WaitHost();
+            const auto scalar = R::RowLayout::Dense(1, 1);
+            const auto count = R::Array<index>::FromStorage(scalar, buffers.first).To(R::Device::Host());
+            const auto alpha = R::Array<real>::FromStorage(scalar, buffers.second).To(R::Device::Host());
+            return {count.Read().View()(0, 0), alpha.Read().View()(0, 0)};
+        }
+
         AlphaStatistics PreparePseudoTime(const EquationDofs &state, real cfl)
         {
             AlphaStatistics statistics;
             Stage([&]
                   { statistics = Forecast(state, cfl); });
+            if (positivity && settings.positivity.rhsFPPMode != "none")
+                statistics = AgreeAlpha(statistics);
             if (cellRHSAlpha && statistics.minimum < 1)
                 Stage([&]
                       { AcceptForecast(statistics); });
             else
                 AcceptForecast(statistics);
             return statistics;
+        }
+        void BindIndependent(DomainLinearRows &rows)
+        {
+            if (!linear)
+                return;
+            IndependentRows lane{*problem, *linear, QueuedChecks(), {}, {}};
+            if (settings.linear.method == "gmres" && settings.linear.componentScaling != "none")
+            {
+                const auto count = rows.state.ComponentNumber();
+                lane.scaling = Partial(5, count + 1);
+                auto engine = stream.LockEngine();
+                auto read = operators.SubmitLocalMeanScale(engine, stream, rows.state, lane.scaling);
+                lane.observe = [read = std::move(read), count, first = flowFirst]
+                { return NonlinearDetail::NormalizeMeanStateScales(read(), count, first); };
+            }
+            rows.independent.emplace(std::move(lane));
         }
         std::vector<real> LinearScales(const EquationDofs &state)
         {
@@ -699,7 +747,7 @@ namespace DNDS::Cauchy
                           control.initialPseudoCFL >= data.settings.pseudoCFL &&
                           control.initialPseudoCFL <= data.settings.maxPseudoCFL)),
                     "invalid equation implicit stage coefficients");
-                if (data.settings.collectiveChecks)
+                if (!data.groupedControls && data.settings.collectiveChecks)
                 {
                     serialized = Json{{"mass", mass},
                                       {"rhsScale", rhsScale},
@@ -714,7 +762,7 @@ namespace DNDS::Cauchy
                         serialized.size() <= size_t(INT_MAX),
                         "equation solve controls exceed MPI string range");
                 } });
-            if (data.settings.collectiveChecks)
+            if (!data.groupedControls && data.settings.collectiveChecks)
                 NonlinearDetail::AgreeControls(data.mpi, serialized);
         }
         const index nv = state.ComponentNumber();
@@ -794,12 +842,12 @@ namespace DNDS::Cauchy
                 data.discrete.LastReconstructionIterations(*data.workspace),
                 data.discrete.LastReconstructionUpdate(*data.workspace));
         };
-        const auto prepare = [active](auto &report, LinearProblemContext &matrix, JacobianAssemblyMap mapping)
+        const auto prepare = [active](auto &report, LinearProblemContext &matrix, JacobianAssemblyMap mapping, bool grouped)
         {
             auto &data = *active->owner;
-            if (data.checks)
+            if (!grouped && data.checks)
                 data.checks->Begin(report.iterations + 1, active->stage);
-            if (data.problem)
+            if (!grouped)
             {
                 const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::PseudoTimePP);
                 const auto statistics = data.PreparePseudoTime(active->state, report.pseudoCFL);
@@ -817,13 +865,13 @@ namespace DNDS::Cauchy
                               active->selection.Indices(), data.settings.boundaryJacobian != "eulerScalar", mapping},
                              active->time, data.workers, data.JacobianInput(data.CorrectionDerivative())); });
         };
-        const auto apply = [active](auto &report, const EquationDofs &increment, const Linear::LinearIterationReport &linear)
+        const auto apply = [active](auto &report, const EquationDofs &increment, const Linear::LinearIterationReport &linear, bool grouped)
         {
             auto &data = *active->owner;
             report.lastLinear = linear;
             report.linearIterations += linear.iterations;
             DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
-            if (!data.problem)
+            if (grouped)
                 return; // The controller committed the full-system trial.
             const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::Correction);
             const auto result = NonlinearSolver(active->owner).ApplyCorrectionImpl(active->state, increment, data.settings.relaxation, active->selection.Indices(), active->time, bool(data.executionOwner));
@@ -837,13 +885,13 @@ namespace DNDS::Cauchy
         {
             auto &data = *active->owner;
             DNDS_check_throw_info(data.linear, "rank-local correction requires a simulation solve group");
-            prepare(report, *data.problem, {});
+            prepare(report, *data.problem, {}, false);
             const auto linear = [&]
             {
                 const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::LinearSolve);
                 return data.linear->Solve(data.defect, {}, data.LinearScales(active->state), data.QueuedChecks());
             }();
-            apply(report, data.linear->Solution(), linear);
+            apply(report, data.linear->Solution(), linear, false);
         };
         const auto contribute = [active, prepare, apply](NonlinearIterationReport &report, bool correcting)
         {
@@ -852,11 +900,14 @@ namespace DNDS::Cauchy
             DomainLinearRows rows{data.discrete, active->state, data.defect, data.auxiliary, data.settings, active->rhsScale, {}, {}, data.workers, data.stream};
             if (correcting)
             {
+                if (data.checks)
+                    data.checks->Begin(report.iterations + 1, active->stage);
+                data.BindIndependent(rows);
                 rows.correction = data.BindCorrection(active->state, report, active->profile, active->time, active->mass, active->rhsScale);
                 rows.assemble = [prepare, &report](auto &matrix, JacobianAssemblyMap mapping)
-                { prepare(report, matrix, mapping); };
+                { prepare(report, matrix, mapping, true); };
                 rows.apply = [apply, &report](const auto &increment, const auto &linear)
-                { apply(report, increment, linear); };
+                { apply(report, increment, linear, true); };
             }
             return rows;
         };
@@ -914,13 +965,13 @@ namespace DNDS::Cauchy
         NonlinearSolveControl control, const EquationDofs &rate, OptionalRef<const R::Array<real>> derivative,
         NonlinearIterationReport &total, bool correcting)
     {
-        DNDS_check_throw_info(_data && !_data->linear && control.updateComponents.empty(),
+        DNDS_check_throw_info(_data && _data->groupedControls && control.updateComponents.empty(),
                               "rank correction requires a simulation-owned full system");
         if (!correcting)
             return {_data->discrete, state, _data->defect, _data->auxiliary, _data->settings, rhsScale, {}, {}, _data->workers, _data->stream};
         auto work = std::make_shared<NonlinearIterationReport>();
         auto rows = PrepareCorrectionRows(state, source, mass, rhsScale, time, stage, std::move(control),
-                                          std::cref(rate), derivative, *work);
+                                          std::cref(rate), derivative, *work, true);
         rows.apply = [apply = std::move(rows.apply), work, &total](const auto &increment, const auto &linear)
         {
             apply(increment, linear);
@@ -932,7 +983,7 @@ namespace DNDS::Cauchy
     DomainLinearRows NonlinearSolver::PrepareCorrectionRows(
         EquationDofs &state, const EquationDofs &source, real mass, real rhsScale, real time, int stage,
         NonlinearSolveControl control, OptionalRef<const EquationDofs> cachedRate,
-        OptionalRef<const R::Array<real>> cachedDerivative, NonlinearIterationReport &report)
+        OptionalRef<const R::Array<real>> cachedDerivative, NonlinearIterationReport &report, bool grouped)
     {
         control.correctionLimit = 1;
         auto session = _data->session.Acquire(_nestedSession.lock());
@@ -964,14 +1015,14 @@ namespace DNDS::Cauchy
                     !control.resume &&
                     (control.initialPseudoCFL == 0 || (std::isfinite(control.initialPseudoCFL) && control.initialPseudoCFL >= data.settings.pseudoCFL && control.initialPseudoCFL <= data.settings.maxPseudoCFL)),
                     "invalid equation implicit stage coefficients");
-                if (data.problem && data.settings.collectiveChecks)
+                if (!grouped && data.settings.collectiveChecks)
                 {
                 serialized = Json{{"mass", mass}, {"rhsScale", rhsScale}, {"time", time}, {"limit", control.correctionLimit},
                     {"CFL", control.initialPseudoCFL}, {"selection", selection.Indices()},
                     {"singleCorrection", true}, {"cachedRate", bool(cachedRate)}}.dump();
                 DNDS_check_throw_info(serialized.size() <= size_t(INT_MAX), "equation solve controls exceed MPI string range");
                 } });
-            if (data.problem && data.settings.collectiveChecks)
+            if (!grouped && data.settings.collectiveChecks)
                 NonlinearDetail::AgreeControls(data.mpi, serialized);
         }
         const auto activeComponents = R::MetadataBuffer<uint8_t>::Generate(nv, [&](index j)
@@ -998,7 +1049,7 @@ namespace DNDS::Cauchy
                                         : std::optional<QueuedEvaluationDependency>{};
             const bool pending = dependency && dependency->publicationPending;
             const bool stale = pending || !data.AuxiliaryCurrent(state, time);
-            if (!data.problem)
+            if (grouped)
             {
                 auxiliary = std::make_shared<CorrectionInput>(CorrectionInput{
                     {data.discrete, state, *data.reconstruction, *data.workspace, time}, data.auxiliary, stale, pending ? std::make_shared<QueuedEvaluationDependency>(*dependency) : nullptr, [owner = _data, &state, time]
@@ -1047,11 +1098,11 @@ namespace DNDS::Cauchy
         // Retain the exclusion ticket through scatter. Both correction scopes
         // consume the same cached rate, auxiliary values and method derivative.
         const auto derivative = cachedRate ? cachedDerivative : OptionalRef<const R::Array<real>>(data.CorrectionDerivative());
-        const auto assemble = [owner = _data, session, &state, &report, profile, time, mass, rhsScale, selection, derivative](
+        const auto assemble = [owner = _data, session, &state, &report, profile, time, mass, rhsScale, selection, derivative, grouped](
                                   LinearProblemContext &matrix, JacobianAssemblyMap mapping)
         {
             auto &data = *owner;
-            if (data.problem)
+            if (!grouped)
             {
                 const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::PseudoTimePP);
                 const auto statistics = data.PreparePseudoTime(state, report.pseudoCFL);
@@ -1069,14 +1120,14 @@ namespace DNDS::Cauchy
                                                        time, data.workers, data.JacobianInput(derivative)); });
         };
         const auto apply = [owner = _data, session, &state, &report, profile, time, stage, selection,
-                            queued = control.queuedPublication, ordinal = control.iterationOrdinal](
+                            queued = control.queuedPublication, ordinal = control.iterationOrdinal, grouped](
                                const EquationDofs &increment, const Linear::LinearIterationReport &linear)
         {
             auto &data = *owner;
             report.lastLinear = linear;
             report.linearIterations += linear.iterations;
             DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
-            if (data.problem)
+            if (!grouped)
             {
                 const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
                 const auto result = NonlinearSolver(owner).ApplyCorrectionImpl(state, increment, data.settings.relaxation,
@@ -1117,8 +1168,9 @@ namespace DNDS::Cauchy
             stateSnapshot.reconstructionUpdateMeasured = report.reconstructionUpdateMeasured;
         };
         DomainLinearRows rows{data.discrete, state, data.defect, data.auxiliary, data.settings, rhsScale, assemble, apply, data.workers, data.stream};
-        if (!data.problem)
+        if (grouped)
         {
+            data.BindIndependent(rows);
             rows.correction = data.BindCorrection(state, report, profile, time, mass, rhsScale);
             rows.correction->auxiliary = std::move(auxiliary);
         }
@@ -1176,6 +1228,8 @@ namespace DNDS::Cauchy
         NonlinearCorrectionResult trial;
         data.Stage([&]
                    { trial = data.BuildCandidate(state, increment, scale, updateComponents, time, queuedPublication); });
+        if (data.positivity)
+            trial.alpha = data.AgreeAlpha(trial.alpha);
         // A free gauge is projected to the domain's fixed mean when this
         // correction is allowed to change pressure.
         if (data.pressureGauge && (updateComponents.empty() ||

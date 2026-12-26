@@ -486,9 +486,12 @@ orders four operations around the common linear solve.
    participates in admission and has no domain callback or CUDA workspace.
    The same protocol handles both stage slots and ordinary implicit updates.
 
-The independent `perDomain` providers have separate solver workspaces and
-stopping criteria. The combined correction schedule described here applies
-to `rankLocal`.
+The independent `perDomain` providers have separate solver workspaces,
+matrices, stopping criteria and reports. For multiple domains without
+polynomial multigrid, [the independent controller](CauchyIteration.md#independent-implicit-matrices)
+also uses the common forecast, trial and publication protocol. It batches
+ready actions from the separate systems. Only `rankLocal` inserts the
+interface blocks into a combined matrix.
 
 The block width includes the turbulence variables and independent species.
 ACM differentiates its numerical flux across the complete state. Compressible

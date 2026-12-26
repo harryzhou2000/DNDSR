@@ -28,6 +28,18 @@ namespace DNDS::Cauchy
         std::shared_ptr<CorrectionInput> auxiliary = {};
     };
 
+    /// Borrowed operands of an independent system. A held slot submits
+    /// no matrix or increments. Exclusion is retained by the enclosing
+    /// nonlinear and linear sessions through publication.
+    struct IndependentRows
+    {
+        LinearProblemContext &matrix;
+        DofLinearSolver &solver;
+        OptionalRef<IterationChecks> checks;
+        std::shared_ptr<LocalNorm> scaling;
+        std::function<std::vector<real>()> observe;
+    };
+
     /// One immutable linearization, valid through the group correction.
     /// Held domains still provide the physical means for remote donor rows.
     struct DomainLinearRows
@@ -42,6 +54,7 @@ namespace DNDS::Cauchy
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {};
         Runtime::ExecutionStream stream{};
         std::shared_ptr<LocalCorrection> correction = {};
+        std::optional<IndependentRows> independent = {};
     };
 
     /// Static row permutation, interface incidence and persistent increment halo.

@@ -879,6 +879,9 @@ namespace DNDS::Cauchy
         bool boundaryFacialFluxes = false;
         /// Resolved by SimulationConfig. The simulation owns the combined solver.
         bool rankLocalLinear = false;
+        /// Derived placement policy. Independent matrices share a phase
+        /// controller but never acquire cross-domain Jacobian entries.
+        bool coordinatedLinear = false;
         StatisticsSettings statistics;
         /// Simulation alone resolves the pressure datum of connected ACM domains.
         bool connectedPressure = false;

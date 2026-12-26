@@ -40,6 +40,8 @@ flowchart TD
     Policy -.->|drives| Sessions
     Sessions -.->|numerical callbacks| NL
     Sessions -.->|prepared rows for rankLocal| Rank
+    Sessions -.->|independent rows| Independent["IndependentLinearSystems"]
+    Independent --> Linear
     IO -.->|observes and requests output| Sim
 ```
 
@@ -80,6 +82,12 @@ still services the domain's prepared routes. Both can supply identities
 to a controller decision. Retained placement supports disjoint and
 overlapping lists. Joint weighted SFC placement requires a common ordered
 group for all participating meshes.
+
+The parent validates the ordered membership descriptor once. Only members
+enter `MPI_Comm_create_group` for a domain. Preparation providers follow
+the same slot order on overlapping memberships. Each provider must agree
+its own outcome before returning. The simulation retains the first error
+while servicing later memberships, then agrees on the whole phase.
 
 DITR exposes its initial rate buffer before either stage guess can be used.
 The controller prepares all required RHS inputs, evaluates them together,
@@ -141,33 +149,56 @@ solver. The configured polynomial multigrid alternative is described below.
 ```mermaid
 flowchart TD
     A["SingleStageImplicitPolicy::Solve<br/>group.BeginIteration → RefreshInterfaces, slot 0"] --> B["group.ObserveAll: SubmitObservation for every local session"]
-    B --> FV["EvaluateSpatial → FiniteVolume::ExecuteImpl → EvaluateImpl<br/>face fluxes and volume sources"]
-    FV --> Def["NonlinearOperators::SubmitDefect<br/>assemble stage defect and submit norm reduction"]
+    B --> FV["SpatialBatch evaluates ready spatial rows<br/>face fluxes and volume sources"]
+    FV --> Def["NonlinearOperators::SubmitDefect produces local sums<br/>the group combines observation slots"]
     Def --> Measure["Observe each local session<br/>observe spatial checks and norms, publish auxiliary values,<br/>update residual and reconstruction stopping criteria"]
     Measure --> Agree["group.FinishInterfaces → AgreeTerminal"]
     Agree --> Q{"All domains terminal?"}
     Q -->|yes| Pub["group.PublishIteration"]
     Q -->|no| Active["group.Correct"]
     Active --> Choice{"Correction provider"}
-    Choice -->|ordinary| Tau["PreparePseudoTime<br/>spectral pseudo-step and configured RHS positivity"]
+    Choice -->|standalone| Tau["PreparePseudoTime<br/>spectral pseudo-step and configured RHS positivity"]
+    Choice -->|independent matrices| I["IndependentLinearSystems::Correct<br/>batch forecasts, linear actions and candidates"]
     Tau --> J["FiniteVolume::PrepareJacobian<br/>flux and source linearization plus time diagonal"]
     J --> L["DofLinearSolver::Solve on the mean-system defect"]
     L --> U["ApplyCorrectionImpl → NonlinearOperators::ApplyCorrection<br/>relax and limit increment, validate and publish trial means"]
     Choice -->|polynomial multigrid| MG["ApplyCycle: finest/coarse nonlinear corrections"]
     Choice -->|rankLocal| R["Collect domain rows, apply RankLinearSystem::Correct<br/>and scatter increments to local domains"]
-    U & MG & R --> Pub
+    U & I & MG & R --> Pub
     Pub -->|continue| A
     Pub -->|terminal or interrupted| Exit["Return group result to Simulation"]
 ```
 
-`ObserveAll` has two passes. It submits all local-domain observations, then
-visits the sessions to consume their results. The domain computes its own
-norms; `AgreeTerminal` agrees termination across the simulation. Reaching
+`ObserveAll` submits all local-domain observations and combines the local
+sums before visiting sessions to consume their results. Each session
+computes its own norms. `AgreeTerminal` agrees termination across the simulation. Reaching
 the iteration cap can make a session terminal with its convergence flag
 false. For DIRK a terminal observation can supply the stored stage rate.
 `PublishIteration` handles the connected-pressure projection when configured,
 the correction-boundary stop request and each session's iteration publication.
 [Policy loop](../../src/Cauchy/Implicit/UpdatePolicy.cpp) · [Session and group operations](../../src/Cauchy/Implicit/NonlinearSolve.cpp) · [Correction callbacks](../../src/Cauchy/Implicit/NonlinearSolver.cpp).
+
+## Independent implicit matrices
+
+For multidomain solves without polynomial multigrid, `perDomain` selects
+separate Jacobians and independent linear stopping decisions. The group
+prepares all correcting rows, including the local positivity forecasts,
+then assembles each system from its own state. Each domain supplies its
+prepared bindings. Held domains still serve interface donors.
+
+`LinearBatch` submits all ready halo inputs before waiting on consumers.
+Core matrix rows may execute during exchange. The middle SGS exchange
+depends on completion of the forward sweeps. Local Jacobi sweeps continue
+to reuse frozen remote values. GMRES exposes the next matrix action,
+preconditioner or product request. A common sum table keeps separate slots
+for the active product prefixes, with a membership count in every slot.
+Each system decides whether to restart or stop from its own numbers.
+Component scaling also has one slot per system.
+
+The controller checks candidate means before publication. For DITR this
+happens for the midpoint first, then for the endpoint. A rank-local
+coupled graph uses the same linear iteration driver with one system.
+Single-system callers retain the direct `Solve` entry point.
 
 ## Coupled DITR update
 
@@ -183,8 +214,9 @@ flowchart TD
 
 The first slot uses `t + time.ditr.fraction * dt` and the second uses
 `t + dt`. Round zero evaluates both rates at those times. Subsequent
-per-domain corrections use `CorrectOnce` or `ApplyCycle` with the method's
-cached rate. [Rank-local correction](CauchyImplicit.md#multidomain-correction)
+corrections use the method's cached rate. Independent systems prepare
+their rows together. Standalone solvers use `CorrectOnce` or `ApplyCycle`.
+[Rank-local correction](CauchyImplicit.md#multidomain-correction)
 collects both updating and held domains for each slot. Identity rows keep
 held means fixed while their donors remain available. The endpoint consumes
 the intermediate rate from this iteration. With

@@ -7,9 +7,9 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace NonlinearOperatorDetail;
-    NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<NumericalReductions> backend, bool globalAlphaIn,
+    NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<NumericalReductions> backend,
                                    R::MetadataBuffer<uint8_t> constraints, const std::function<R::TransferBinding(CFV::FVField &)> &bindHalo)
-        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), globalAlpha(globalAlphaIn), wallConstraints(std::move(constraints)), meanCheck(geometry, policy, context),
+        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), wallConstraints(std::move(constraints)), meanCheck(geometry, policy, context),
           emptySmoothScale(R::RowLayout::Dense(0, 1), context.device)
     {
         DNDS_check_throw_info(context.device == geometry.Device(), "nonlinear operator geometry placement differs");
@@ -36,24 +36,20 @@ namespace DNDS::Cauchy
         summary = R::Array<CUDA::NonlinearSummary>(R::RowLayout::Dense(1, 1), context.device);
         partial.SetName("nonlinear/reduction/partials", DNDS_ALLOCATION_SITE());
         summary.SetName("nonlinear/reduction/summary", DNDS_ALLOCATION_SITE());
-        if (globalAlpha)
-        {
-            limitedSum = reductions.BindInPlace<index>(summary.Storage(), offsetof(CUDA::NonlinearSummary, limited), 1, R::Reduction::Sum);
-            alphaMin = reductions.BindInPlace<real>(summary.Storage(), offsetof(CUDA::NonlinearSummary, minimum), 1, R::Reduction::Min);
-        }
+
 #else
         Unavailable{}();
 #endif
     }
-    NonlinearOperators::NonlinearOperators(const FiniteVolume &fv, AdmissibilityPolicy policy, R::ExecutionContext context, bool globalAlpha)
-        : _data(std::make_shared<Data>(fv.Metrics(), std::move(policy), context, fv.Reductions(), globalAlpha,
+    NonlinearOperators::NonlinearOperators(const FiniteVolume &fv, AdmissibilityPolicy policy, R::ExecutionContext context)
+        : _data(std::make_shared<Data>(fv.Metrics(), std::move(policy), context, fv.Reductions(),
                                        fv.WallFunctionConstraintMasks(), [&fv](CFV::FVField &field)
                                        { return fv.BindHalo(field); }))
     {
     }
     NonlinearOperators::NonlinearOperators(CFV::FiniteVolumePlan geometry, AdmissibilityPolicy policy, R::ExecutionContext context,
-                                           std::optional<NumericalReductions> reductions, bool globalAlpha, R::MetadataBuffer<uint8_t> wallConstraints)
-        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), globalAlpha, std::move(wallConstraints)))
+                                           std::optional<NumericalReductions> reductions, R::MetadataBuffer<uint8_t> wallConstraints)
+        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), std::move(wallConstraints)))
     {
     }
     void NonlinearOperators::Data::Check(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
@@ -164,7 +160,7 @@ namespace DNDS::Cauchy
     std::pair<R::Buffer, R::Buffer> NonlinearOperators::DeviceAlpha() const
     {
 #ifdef DNDS_USE_CUDA
-        DNDS_check_throw_info(!_data->globalAlpha && _data->context.device.space == R::MemorySpace::CUDA, "local CUDA alpha summary required");
+        DNDS_check_throw_info(_data->context.device.space == R::MemorySpace::CUDA, "local CUDA alpha summary required");
         auto summary = _data->summary.Storage();
         return {summary.Subspan(offsetof(CUDA::NonlinearSummary, limited), sizeof(index)),
                 summary.Subspan(offsetof(CUDA::NonlinearSummary, minimum), sizeof(real))};
@@ -255,7 +251,7 @@ namespace DNDS::Cauchy
         const real offset = pressureMean - PressureMean(engine, stream, candidate);
         SubmitPressureOffset(engine, stream, candidate, offset, _data->geometry);
     }
-    std::vector<real> NonlinearOperators::MeasureMeanState(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean, std::shared_ptr<NonlinearNormSum> global) const
+    std::function<std::vector<real>()> NonlinearOperators::SubmitLocalMeanScale(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean, std::shared_ptr<LocalNorm> partial) const
     {
         _data->Check(engine, stream, mean);
         Inputs inputs;
@@ -276,13 +272,19 @@ namespace DNDS::Cauchy
 #else
         Unavailable device;
 #endif
-        auto read = _data->SubmitReduction(engine, stream, mean.ComponentNumber(), std::move(inputs), {}, std::move(host), std::move(device), global ? global->Partial() : nullptr);
+        auto read = _data->SubmitReduction(engine, stream, mean.ComponentNumber(), std::move(inputs), {}, std::move(host), std::move(device), std::move(partial));
+        return [read = std::move(read)]
+        { return read().norms; };
+    }
+    std::vector<real> NonlinearOperators::MeasureMeanState(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean, std::shared_ptr<NonlinearNormSum> global) const
+    {
+        auto read = SubmitLocalMeanScale(engine, stream, mean, global ? global->Partial() : nullptr);
         if (global)
         {
             global->Submit(engine, stream);
             global->Publish();
         }
-        return read().norms;
+        return read();
     }
     std::vector<real> NonlinearOperators::MeasureRateNorm(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                           const EquationDofs &rate, int normOrder, OptionalRef<const EquationDofs> reference,

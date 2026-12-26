@@ -22,6 +22,8 @@ namespace DNDS::Cauchy
         {
             size_t slot;
             const Runtime::Array<real> &values;
+            /// Optional compact prefix. The remainder of this slot stays zero.
+            index prefix = 0;
         };
 
     private:
@@ -43,6 +45,7 @@ namespace DNDS::Cauchy
         void Combine(RankExecution &, const std::vector<Contribution> &);
         /// Valid until the next Combine. Reject missing slots and partial
         /// participation independently of zero volume and numerical status.
+        bool Present(size_t slot) const;
         SpanView<const real> Read(size_t slot) const;
     };
 }

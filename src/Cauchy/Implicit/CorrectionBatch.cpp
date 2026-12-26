@@ -190,8 +190,8 @@ namespace DNDS::Cauchy
         std::vector<AlphaStatistics> values(rows.size());
         std::vector<PackedSums::Contribution> gauge;
         const auto accepted = _placement.ControlContext();
-        accepted->LocalStage([&]
-                             {
+        const auto trial = [&]
+        {
             for(size_t k=0;k<rows.size();++k)
                 if(const auto &c=rows[k].correction)
                 {
@@ -199,12 +199,20 @@ namespace DNDS::Cauchy
                     values[k]=c->trial(*increments[k]);
                     if(c->pressure)
                         gauge.push_back({size_t(_local[k]),c->pressure->Local()});
-                } }, "equation correction trial failed on another rank");
-        Combine(rows, false, values);
-        if (_pressure)
-            _pressure->Combine(*_rank, gauge);
+                } };
+        // The branch uses configuration shared by all ranks. Trial failure
+        // needs a separate admission only before a dependent reduction.
+        const bool combine = _increment || _freeGauge;
+        if (combine)
+        {
+            accepted->LocalStage(trial, "equation correction trial failed on another rank");
+            Combine(rows, false, values);
+            if (_pressure)
+                _pressure->Combine(*_rank, gauge);
+        }
         accepted->LocalStage([&]
                              {
+            if(!combine) trial();
             for(size_t k=0;k<rows.size();++k)
                 if(const auto &c=rows[k].correction)
                 {

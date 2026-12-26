@@ -145,6 +145,7 @@ namespace DNDS::Cauchy
     /// LinearSolver. Numerical scopes and transfer requests remain separate.
     class DofLinearSolver
     {
+        friend class IndependentLinearSystems;
         struct Data;
         std::shared_ptr<Data> _data;
 

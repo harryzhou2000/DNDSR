@@ -1170,6 +1170,95 @@ TEST_CASE("Coupled implicit positivity and validation use one schedule across do
         }
 }
 
+TEST_CASE("Independent implicit solves keep collective counts fixed across domain widths")
+{
+    if (mpi.size < 4)
+        return;
+    for (bool split : {false, true})
+        for (const std::string timeMethod : {"bdf1", "ditr"})
+            for (const std::string linearMethod : {"jacobi", "sgs", "ilu", "gmres"})
+            {
+                CAPTURE(split);
+                CAPTURE(timeMethod);
+                CAPTURE(linearMethod);
+                std::optional<std::pair<int, int>> expected;
+                for (int width : {2, 4})
+                {
+                    CAPTURE(width);
+                    auto domains = Domains(split);
+                    if (split)
+                    {
+                        domains[0]["ranks"] = {0};
+                        domains[1]["ranks"] = {2, 1};
+                    }
+                    const auto pair = domains;
+                    for (int i = 2; i < width; ++i)
+                    {
+                        auto entry = pair[i % 2];
+                        entry["name"] = "independent" + std::to_string(i);
+                        domains.push_back(entry);
+                    }
+                    C::Json input{
+                        {"domains", domains}, {"time", {{"method", timeMethod}}}, {"linearCoupling", "perDomain"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", false}}}, {"implicit", {{"collectiveChecks", false}, {"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", linearMethod}, {"iterations", 2}, {"stopping", "fixedCount"}}}}}}}};
+                    if (linearMethod == "gmres")
+                    {
+                        input["defaults"]["implicit"]["linear"]["stopping"] = "residual";
+                        input["defaults"]["implicit"]["linear"]["componentScaling"] = "meanState";
+                    }
+                    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+                    REQUIRE(config.Domains().front().settings.coordinatedLinear);
+                    C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                                      { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+                    REQUIRE(run.Advance(.0001).accepted);
+                    std::vector<std::vector<DNDS::real>> before(width);
+                    for (I i : run.Placement().LocalDomains())
+                        before[i] = Values(run.GetDomain(i));
+                    blockingNormVotes = postedNormVotes = 0;
+                    countingNorms = true;
+                    const auto step = run.Advance(.0001);
+                    countingNorms = false;
+                    REQUIRE(step.accepted);
+                    const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+                    REQUIRE(calls.first + calls.second > 0);
+                    if (!expected)
+                        expected = calls;
+                    CHECK(calls.first == expected->first);
+                    CHECK(calls.second == expected->second);
+                    for (I i : run.Placement().LocalDomains())
+                    {
+                        const auto after = Values(run.GetDomain(i));
+                        CHECK(after != before[i]);
+                        if (i >= 2)
+                            CHECK(after == Values(run.GetDomain(i % 2)));
+                    }
+                    if (width == 2)
+                    {
+                        // Reproduce each placement in isolation. Packed reductions
+                        // may change floating summation order on disjoint groups.
+                        for (I i = 0; i < (split ? 2 : 1); ++i)
+                        {
+                            input["domains"] = C::Json::array({pair[i]});
+                            const auto isolated = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+                            REQUIRE_FALSE(isolated.Domains().front().settings.coordinatedLinear);
+                            C::Simulation oracle(isolated, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                                                 { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+                            REQUIRE(oracle.Advance(.0001).accepted);
+                            REQUIRE(oracle.Advance(.0001).accepted);
+                            if (!oracle.Placement().LocalDomains().empty())
+                            {
+                                const auto actual = Values(run.GetDomain(i)), reference = Values(oracle.GetDomain(0));
+                                REQUIRE(actual.size() == reference.size());
+                                double difference = 0;
+                                for (size_t j = 0; j < actual.size(); ++j)
+                                    difference = std::max(difference, std::abs(actual[j] - reference[j]));
+                                CHECK(difference < 1.e-11);
+                            }
+                        }
+                    }
+                }
+            }
+}
+
 TEST_CASE("SSPRK collective count follows the physical stage count across domain widths")
 {
     if (mpi.size < 2)

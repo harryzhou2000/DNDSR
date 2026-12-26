@@ -58,11 +58,10 @@ namespace DNDS::Cauchy
 
     public:
         /// Domain construction preserves the finite-volume halo and reduction providers.
-        NonlinearOperators(const FiniteVolume &, AdmissibilityPolicy, Runtime::ExecutionContext,
-                           bool globalAlpha = false);
+        NonlinearOperators(const FiniteVolume &, AdmissibilityPolicy, Runtime::ExecutionContext);
         /// Standalone metric plan with its default halo binding.
         NonlinearOperators(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext,
-                           std::optional<NumericalReductions> reductions = {}, bool globalAlpha = false,
+                           std::optional<NumericalReductions> reductions = {},
                            Runtime::MetadataBuffer<uint8_t> wallConstraints = {});
         void ValidateMeans(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         void SubmitMeanCheck(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, IterationChecks &) const;
@@ -101,6 +100,8 @@ namespace DNDS::Cauchy
                                                         int normOrder, bool measureNorm, std::shared_ptr<LocalNorm> partialNorm = {}, OptionalRef<IterationChecks> checks = {}) const;
         /// Raw sums of volume*abs(U_j), then volume. Component normalization
         /// and global agreement are deliberately separate from this operator.
+        std::function<std::vector<real>()> SubmitLocalMeanScale(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                                                const EquationDofs &, std::shared_ptr<LocalNorm>) const;
         std::vector<real> MeasureMeanState(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, std::shared_ptr<NonlinearNormSum> global = {}) const;
         /// Local volume-weighted norm of a rate (or rate-reference). This is
         /// the DITR stopping residual / finest FAS norm, not a new iteration

@@ -31,4 +31,19 @@ namespace DNDS::Cauchy
         void Forecast(const std::vector<DomainLinearRows> &);
         void Apply(const std::vector<DomainLinearRows> &, const std::vector<const EquationDofs *> &increments);
     };
+
+    /// Controller for separate matrices. Row numbers, preconditioners,
+    /// convergence and reports stay independent. The controller groups
+    /// requests at dependency boundaries, including disjoint memberships.
+    class IndependentLinearSystems final
+    {
+        struct Data;
+        std::unique_ptr<Data> _data;
+
+    public:
+        IndependentLinearSystems(const SimulationConfig &, const DomainPlacement &, std::shared_ptr<RankExecution>, std::vector<index> components);
+        ~IndependentLinearSystems();
+        void SetLimit(index domain, index iterations);
+        void Correct(const std::vector<DomainLinearRows> &);
+    };
 }

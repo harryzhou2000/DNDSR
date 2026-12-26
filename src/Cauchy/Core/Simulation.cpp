@@ -1,5 +1,6 @@
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Implicit/CorrectionBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Geometry/BackgroundConstruction.hpp"
@@ -171,6 +172,8 @@ namespace DNDS::Cauchy
         std::vector<index> components(_domains.size());
         for (const auto i : _placement.LocalDomains())
             components[i] = _domains[i]->Dofs().ComponentNumber();
+        if (_config.Domains().front().settings.coordinatedLinear)
+            _independentLinear = std::make_unique<IndependentLinearSystems>(_config, _placement, _rank, components);
         _spatialBatch = std::make_unique<SpatialBatch>(spatialControl, *_rank, _placement, _config, std::move(components));
         BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear, _overset);
     }
@@ -363,6 +366,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(iDomain >= 0 && iDomain < index(_domains.size()),
                               "invalid Cauchy domain index");
         const auto controls = _config.Time().method == "ditr" ? _config.Time().ditr.ResolveControls(settings) : settings;
+        if (_independentLinear)
+            _independentLinear->SetLimit(iDomain, controls.linear.iterations);
         if (_rankLinear && iDomain == 0)
             _rankLinear->UpdateTolerances(controls.linear);
         if (!Local(iDomain))

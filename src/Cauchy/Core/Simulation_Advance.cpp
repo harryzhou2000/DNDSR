@@ -228,6 +228,7 @@ namespace DNDS::Cauchy
                 NonlinearSolveGroup group;
                 group.spatial = _spatialBatch.get();
                 group.rankLinear = _rankLinear.get();
+                group.independentLinear = _independentLinear.get();
                 group.communication = _placement.ControlContext();
                 group.reductions = &_controlReductions;
                 group.policy = _updatePolicy;

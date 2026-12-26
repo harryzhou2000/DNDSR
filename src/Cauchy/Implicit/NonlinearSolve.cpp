@@ -1,7 +1,7 @@
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
-#include "Cauchy/Implicit/RankLinearSystem.hpp"
+#include "Cauchy/Implicit/CorrectionBatch.hpp"
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/Implicit/ResidualConvergence.hpp"
@@ -592,7 +592,7 @@ namespace DNDS::Cauchy
 
     void NonlinearSolveGroup::Correct()
     {
-        if (!rankLinear)
+        if (!rankLinear && !independentLinear)
         {
             for (NonlinearSession &session : domains)
                 if (!session.LocalTerminal())
@@ -603,7 +603,10 @@ namespace DNDS::Cauchy
         rows.reserve(domains.size());
         for (NonlinearSession &session : domains)
             rows.push_back(session.PrepareLinearRows());
-        rankLinear->Correct(rows);
+        if (rankLinear)
+            rankLinear->Correct(rows);
+        else
+            independentLinear->Correct(rows);
     }
 
     bool NonlinearSolveGroup::AgreeTerminal() const
@@ -621,7 +624,7 @@ namespace DNDS::Cauchy
     void NonlinearSolveGroup::AdvanceCoupledStage(int coupledStage)
     {
         RefreshInterfaces(coupledStage, _iteration);
-        if (rankLinear && _iteration > 0)
+        if ((rankLinear || independentLinear) && _iteration > 0)
         {
             // Gather even held domains. Their donors are still live and their
             // identity rows prevent a correction from moving the frozen means.
@@ -629,7 +632,10 @@ namespace DNDS::Cauchy
             rows.reserve(domains.size());
             for (NonlinearSession &session : domains)
                 rows.push_back(session.PrepareCoupledRows(coupledStage));
-            rankLinear->Correct(rows, coupledStage);
+            if (rankLinear)
+                rankLinear->Correct(rows, coupledStage);
+            else
+                independentLinear->Correct(rows);
         } // Release workspace tickets before the new spatial rates are queued.
         for (NonlinearSession &session : domains)
             session.AdvanceStage(coupledStage);

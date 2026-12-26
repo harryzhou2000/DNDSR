@@ -6,6 +6,7 @@
 namespace DNDS::Cauchy
 {
     class RankLinearSystem;
+    class IndependentLinearSystems;
     class SpatialBatch;
     class NumericalReductions;
     /// Immutable setup values shared by prepared domain solve records. This is
@@ -86,6 +87,7 @@ namespace DNDS::Cauchy
     {
         std::vector<std::reference_wrapper<NonlinearSession>> domains;
         RankLinearSystem *rankLinear = nullptr;
+        IndependentLinearSystems *independentLinear = nullptr;
         SpatialBatch *spatial = nullptr;
         std::shared_ptr<Runtime::CommunicationContext> communication;
         /// Common prepared policy, also present on ranks with no local domain.

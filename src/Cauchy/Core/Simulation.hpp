@@ -11,6 +11,7 @@
 namespace DNDS::Cauchy
 {
     class SpatialBatch;
+    class IndependentLinearSystems;
     class InterfaceCoupling;
     class RankLinearSystem;
     class ConnectedPressureGauge;
@@ -82,6 +83,7 @@ namespace DNDS::Cauchy
         std::vector<DomainSetupTimings> _setupTimings;
         std::unique_ptr<InterfaceCoupling> _interfaces;
         std::unique_ptr<RankLinearSystem> _rankLinear;
+        std::unique_ptr<IndependentLinearSystems> _independentLinear;
         std::unique_ptr<ConnectedPressureGauge> _pressureGauge;
         std::shared_ptr<const UpdatePolicy> _updatePolicy;
         bool _nonlinearCollectiveChecks = false;

@@ -50,17 +50,18 @@ namespace DNDS::Cauchy
         const auto &compute = rank.Compute(), &communication = rank.Communication();
         auto local = _local.Storage();
         R::CopyAsync(engine, compute, _identity.Storage(), local);
-        for (const auto &[slot, values] : contributions)
+        for (const auto &[slot, values, prefix] : contributions)
         {
             const auto width = _slots.at(slot).width;
-            DNDS_check_throw_info(!present[slot] && values.RowCount() == 1 &&
-                                      values.Layout().Width() == width && values.GetDevice() == rank.Device(),
+            const auto n = prefix ? prefix : width;
+            DNDS_check_throw_info(n > 0 && n <= width && !present[slot] && values.RowCount() == 1 &&
+                                      (prefix ? values.Layout().Width() >= n : values.Layout().Width() == n) && values.GetDevice() == rank.Device(),
                                   "duplicate or incompatible sum contribution");
             present[slot] = true;
             const auto offset = _offsets[slot];
-            auto payload = local.Subspan(offset * sizeof(real), width * sizeof(real));
+            auto payload = local.Subspan(offset * sizeof(real), n * sizeof(real));
             auto marker = local.Subspan((offset + width) * sizeof(real), sizeof(real));
-            R::CopyAsync(engine, compute, values.Storage(), payload);
+            R::CopyAsync(engine, compute, values.Storage().Subspan(0, n * sizeof(real)), payload);
             R::CopyAsync(engine, compute, _one.Storage(), marker);
         }
         communication.WaitFor(compute.Record());
@@ -76,6 +77,12 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(std::isfinite(_result[_offsets[i] + j]), "nonfinite global sum");
         }
         _ready = true;
+    }
+
+    bool PackedSums::Present(size_t slot) const
+    {
+        DNDS_check_throw_info(_ready, "sum batch has not completed");
+        return _result.at(_offsets.at(slot) + _slots.at(slot).width) > 0;
     }
 
     SpanView<const real> PackedSums::Read(size_t slot) const
