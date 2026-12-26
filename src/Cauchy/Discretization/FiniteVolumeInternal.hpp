@@ -379,8 +379,6 @@ namespace DNDS::Cauchy
                                                   1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),
               partition(metrics.CellWorkPartition())
         {
-            if (settings.execution.communicationExecution == "worker")
-                communicationWorker = std::make_shared<Runtime::CommunicationWorker>();
             if (!equation.HasMixture())
             {
                 if (!equation.IsACM())

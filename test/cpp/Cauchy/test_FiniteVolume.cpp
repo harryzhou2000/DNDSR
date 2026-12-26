@@ -4,6 +4,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
 #include "DNDS/Algebra/DofHalo.hpp"
@@ -745,6 +746,17 @@ TEST_CASE("Cauchy communication worker preserves nonconstant P3 RHS")
     {
         MESSAGE("communication worker coverage requires DNDS_TEST_COMMUNICATION_WORKER=1 and MPI_THREAD_MULTIPLE");
         return; // Runtime capability rejection is tested in the transfer suite.
+    }
+    {
+        C::ExecutionSettings settings;
+        C::RankExecution rank(settings);
+        settings.communicationExecution = "worker";
+        auto first = rank.PayloadWorker(settings);
+        REQUIRE(first);
+        settings.communicationExecution = "caller";
+        CHECK_FALSE(rank.PayloadWorker(settings));
+        settings.communicationExecution = "worker";
+        CHECK(rank.PayloadWorker(settings) == first);
     }
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 3);
     std::vector<double> reference;

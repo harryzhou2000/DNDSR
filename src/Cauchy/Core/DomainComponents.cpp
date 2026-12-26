@@ -134,10 +134,11 @@ namespace DNDS::Cauchy
 
     DomainProblem::DomainProblem(std::string domainName, PreparedDomainGeometry geometry,
                                  const DomainSettings &settings, const TimeSettings &time,
-                                 EquationSystem domainEquation, Diagnostics::SetupProgress progress)
+                                 EquationSystem domainEquation, Diagnostics::SetupProgress progress,
+                                 std::shared_ptr<Runtime::CommunicationWorker> worker)
         : name(std::move(domainName)), equation(std::move(domainEquation)),
           finiteVolume(WithWallDistance(std::move(geometry), equation, settings, progress),
-                       SpatialSettings(settings, time), equation, progress)
+                       SpatialSettings(settings, time), equation, progress, std::move(worker))
     {
         ValidateDomainGeometry(finiteVolume, equation);
     }

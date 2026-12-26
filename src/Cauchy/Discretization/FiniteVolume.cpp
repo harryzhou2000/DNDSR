@@ -59,7 +59,8 @@ namespace DNDS::Cauchy
                 throw std::logic_error("immersed stage requires a Cartesian tree");
             else
                 return Metrics().WithCartesianSolid(source.solid); });
-        return FiniteVolume(std::move(geometry), _data->settings, _data->equation, {}, std::move(metrics));
+        return FiniteVolume(std::move(geometry), _data->settings, _data->equation, {}, _data->communicationWorker,
+                            std::move(metrics));
     }
 
     FiniteVolume FiniteVolume::Redistribute(CFV::DerivedDataTransfer &transfer, CFV::DerivedDataPolicy policy,
@@ -76,8 +77,9 @@ namespace DNDS::Cauchy
                                                                                          _data->geometry.Immersed(), {}, _data->geometry.ImportedWall(),
                                                                                          _data->geometry.PassiveSizing()); })
                                : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
-        FiniteVolume result(std::move(destination), _data->settings, _data->equation, progress,
-                            std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr, &transfer);
+        FiniteVolume result(std::move(destination), _data->settings, _data->equation, progress, _data->communicationWorker,
+                            std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr,
+                            &transfer);
         transfer.Record("CFV/gradient/operators", 0, false, "rebuild destination incidence weights and boundary slots");
         if (_data->limitedVRGeometry)
             transfer.Record("CFV/LVR/stencil", 0, false, "rebuild destination neighbor and halo routes");
@@ -85,7 +87,8 @@ namespace DNDS::Cauchy
         return context.device == R::Device::Host() ? result : result.Placed(context.device, context);
     }
     FiniteVolume::FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
-                               Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
+                               Diagnostics::SetupProgress progress, std::shared_ptr<Runtime::CommunicationWorker> worker,
+                               std::optional<CFV::FiniteVolumePlan> preparedMetrics,
                                std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
                                const FiniteVolume *source, CFV::DerivedDataTransfer *transfer)
     {
@@ -166,6 +169,10 @@ namespace DNDS::Cauchy
                                                { immersed = ImmersedWall::PrepareConstraints(geometry, settings); }, "invalid stationary immersed projection setup");
         auto data = std::make_shared<Data>(std::move(geometry), ResolveSweepOrdering(settings), equation, progress,
                                            std::move(preparedMetrics), std::move(preparedReconstruction), immersed.constraints);
+        // A standalone FV has no enclosing RankExecution. Only that entry
+        // needs its own worker for the lifetime of this prepared plan.
+        if (settings.execution.communicationExecution == "worker")
+            data->communicationWorker = worker ? std::move(worker) : std::make_shared<Runtime::CommunicationWorker>();
         if (equation.HasRANS())
         {
             auto setupStage = progress.Stage("FV/RANS-geometry");

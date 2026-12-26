@@ -7,6 +7,7 @@
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
+#include "DNDS/Runtime/Communication/CommunicationWorker.hpp"
 #include <mutex>
 
 namespace DNDS::Cauchy
@@ -83,6 +84,16 @@ namespace DNDS::Cauchy
 
     RankExecution::RankExecution(const ExecutionSettings &settings)
         : RankExecution(ExecutionDevice(settings), ResolveHostThreads(settings), settings.checkAccess) {}
+
+    std::shared_ptr<Runtime::CommunicationWorker> RankExecution::PayloadWorker(const ExecutionSettings &settings)
+    {
+        if (settings.communicationExecution != "worker")
+            return {};
+        DNDS_check_throw_info(Device() == Runtime::Device::Host(), "MPI communication worker requires CPU execution");
+        if (!_payloadWorker)
+            _payloadWorker = std::make_shared<Runtime::CommunicationWorker>();
+        return _payloadWorker;
+    }
 
     std::shared_ptr<RankExecution> RankExecution::Create(const SimulationConfig &config, const DomainPlacement &placement)
     {

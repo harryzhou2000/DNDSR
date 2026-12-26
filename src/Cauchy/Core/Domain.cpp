@@ -72,7 +72,7 @@ namespace DNDS::Cauchy
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
         : _problem(std::move(name), std::move(geometry), inputs.settings, time,
-                   std::move(setup.equation), progress),
+                   std::move(setup.equation), progress, rank ? rank->PayloadWorker(inputs.settings.execution) : nullptr),
           _state(_problem, inputs.settings, setup.workers,
                  inputs.initialConservative, progress),
           _execution(_problem, _state, inputs.settings.execution,

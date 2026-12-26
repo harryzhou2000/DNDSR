@@ -34,7 +34,8 @@ namespace DNDS::Cauchy
                       EquationSystem equation, Diagnostics::SetupProgress progress = {});
         DomainProblem(std::string name, PreparedDomainGeometry geometry,
                       const DomainSettings &settings, const TimeSettings &time,
-                      EquationSystem equation, Diagnostics::SetupProgress progress = {});
+                      EquationSystem equation, Diagnostics::SetupProgress progress = {},
+                      std::shared_ptr<Runtime::CommunicationWorker> worker = {});
         DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
             : name(std::move(domainName)), equation(std::move(physics)), finiteVolume(std::move(spatial)) {}
     };

@@ -15,6 +15,11 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 
+namespace DNDS::Runtime
+{
+    class CommunicationWorker;
+}
+
 namespace DNDS::CFV
 {
     struct DonorInputs;
@@ -191,6 +196,7 @@ namespace DNDS::Cauchy
         friend class InterfaceDonorPublication;
         struct Data;
         friend class ImmersedObservations;
+        friend struct DomainProblem;
         struct LimitedVRGeometry;
         struct LimitedVRWorkspace;
         template <class GeometryView>
@@ -201,7 +207,8 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Data> _data;
         explicit FiniteVolume(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
         FiniteVolume(PreparedDomainGeometry, const DomainSettings &, const EquationSystem &,
-                     Diagnostics::SetupProgress, std::optional<CFV::FiniteVolumePlan>,
+                     Diagnostics::SetupProgress, std::shared_ptr<Runtime::CommunicationWorker>,
+                     std::optional<CFV::FiniteVolumePlan> = {},
                      std::optional<CFV::VariationalReconstructionPlan> = {}, const FiniteVolume *source = nullptr,
                      CFV::DerivedDataTransfer *transfer = nullptr);
         void ValidateBoundaryLayout(const BoundaryInputs &input) const;

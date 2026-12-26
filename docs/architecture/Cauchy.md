@@ -1040,6 +1040,9 @@ CPU halo payload execution can opt into
 This uses the Runtime [communication worker](ArrayTransientMPI.md), requires
 MPI_THREAD_MULTIPLE and leaves numerical kernels, overlap selection and the
 `implicit.collectiveChecks` master switch unchanged. Producer access reservation
-and optional preflight remain on the controller. Each prepared FV owner retains
-one worker shared by its explicitly prepared halo bindings. No worker is
-constructed in the default mode.
+and optional preflight remain on the controller. The first request on a rank
+creates one MPI worker in the simulation's `RankExecution`. Participating FV
+plans and their redistributed or immersed stage replacements share this
+worker. A standalone FV plan creates its own when requested. The controller
+queues all worker posts in an admitted batch before any blocking completion.
+No communication worker is constructed in the default mode.

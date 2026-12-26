@@ -3,6 +3,11 @@
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include <memory>
 
+namespace DNDS::Runtime
+{
+    class CommunicationWorker;
+}
+
 namespace DNDS::Cauchy
 {
     struct ExecutionSettings;
@@ -21,6 +26,7 @@ namespace DNDS::Cauchy
     {
         Runtime::EagerEngine _engine;
         Runtime::ExecutionStream _compute, _communication;
+        std::shared_ptr<Runtime::CommunicationWorker> _payloadWorker;
 
     public:
         RankExecution(Runtime::Device device, size_t workers, bool checked);
@@ -33,6 +39,11 @@ namespace DNDS::Cauchy
         /// Resolve one backend and the largest requested local worker count.
         /// A rank with no numerical domains needs only an inline CPU context.
         static std::shared_ptr<RankExecution> Create(const SimulationConfig &config, const DomainPlacement &placement);
+
+        /// Controller-only setup. All participating CPU halo bindings that
+        /// request worker progress share this rank's FIFO across mesh epochs.
+        /// Caller-progress bindings keep a null worker.
+        std::shared_ptr<Runtime::CommunicationWorker> PayloadWorker(const ExecutionSettings &settings);
 
         Runtime::EagerEngine &Engine() { return _engine; }
         const Runtime::ExecutionStream &Compute() const { return _compute; }
