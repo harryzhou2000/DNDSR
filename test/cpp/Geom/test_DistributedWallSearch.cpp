@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Geometry/WallSearch.hpp"
+#include "Geom/Geometry/WallPointBatch.hpp"
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include "DNDS/MPI/MPI.hpp"
 #include <algorithm>
@@ -49,6 +50,61 @@ static P Closest(P p, const G::WallPatch &f, int vertices)
             best = q;
     }
     return best;
+}
+
+TEST_CASE("Joint point search keeps repeated facet IDs and query groups separate")
+{
+    namespace W = G::WallSearchDetail;
+    auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm part = MPI_COMM_NULL;
+    const int color = mpi.rank % 2;
+    MPI_Comm_split(mpi.comm, color, mpi.size - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        for (const int dim : {2, 3})
+        {
+            G::WallSelection shared{"competition", dim, {}}, subgroup{"competition", dim, {}};
+            auto make = [&](double x)
+            { return Patch(71, Point(x, 0), Point(x, 1), dim == 3 ? Point(x, 0, 1) : P::Zero()); };
+            if (mpi.rank == mpi.size - 1)
+                shared.patches.push_back(make(0));
+            if (group.rank == 0)
+                subgroup.patches.push_back(make(4 + color));
+            std::vector<P> a, b;
+            if (mpi.rank == 0)
+                a.push_back(Point(4, .25));
+            if (group.rank == group.size - 1)
+                b = {Point(.25, .25), Point(4 + color, .5)};
+            std::vector<std::optional<W::PointSource>> sources(4);
+            sources[0].emplace(W::PointSource{mpi, shared, a, 0});
+            sources[1 + color].emplace(W::PointSource{group, subgroup, b, 1});
+            // The fourth slot is globally absent. A query point can lie on
+            // an ineligible surface even when its persistent ID is identical.
+            G::WallSearchCounters counters;
+            const auto results = W::PointQueryBatch(control, dim, sources, counters);
+            REQUIRE(results.size() == 4);
+            CHECK(results[3].owned.empty());
+            CHECK(results[2 - color].owned.empty());
+            REQUIRE(results[0].owned.size() == a.size());
+            REQUIRE(results[1 + color].owned.size() == b.size());
+            if (!a.empty())
+            {
+                const auto &hit = results[0].owned.front();
+                CHECK(hit.Certified());
+                CHECK(hit.source == 71);
+                CHECK(hit.distance == 4.);
+            }
+            if (!b.empty())
+            {
+                const auto &hits = results[1 + color].owned;
+                CHECK(hits[0].Certified());
+                CHECK(hits[0].distance == 3.75 + color);
+                CHECK(hits[1].Certified());
+                CHECK(hits[1].distance == 0.);
+            }
+        }
+    }
+    MPI_Comm_free(&part);
 }
 
 static void Exercise(const std::vector<G::WallPatch> &all, int vertices)

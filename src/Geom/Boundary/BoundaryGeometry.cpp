@@ -21,6 +21,16 @@ namespace DNDS::Geom
         std::shared_ptr<Runtime::CommunicationContext> context,
         const std::vector<std::pair<index, index>> &sourcePieces)
     {
+        return Detail::BoundaryGeometryBuilder::PatchGroups(dimension, std::move(coordinates), std::move(context),
+                                                            sourcePieces, 1, {});
+    }
+
+    BoundaryGeometry Detail::BoundaryGeometryBuilder::PatchGroups(
+        int dimension, Runtime::Array<real> coordinates,
+        std::shared_ptr<Runtime::CommunicationContext> context,
+        const std::vector<std::pair<index, index>> &sourcePieces,
+        size_t groups, const std::vector<index> &groupIds)
+    {
         DNDS_check_throw_info(context, "owned boundary patches require a common communication context");
         context->LocalStage([&]
                             { DNDS_check_throw_info((dimension == 2 || dimension == 3) && coordinates.IsValid() &&
@@ -28,7 +38,7 @@ namespace DNDS::Geom
                                                         coordinates.Layout().Kind() == Runtime::RowLayoutKind::Table &&
                                                         coordinates.Layout().Width() == 3 * dimension,
                                                     "owned boundary patches require compact xyz Line2/Tri3 rows"); });
-        Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(dimension)});
+        Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(dimension), groups});
         const MPIInfo mpi(context->Communicator());
         const auto counts = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{uint64_t(coordinates.RowCount())});
         index first = 0, total = 0;
@@ -40,13 +50,18 @@ namespace DNDS::Geom
                 if (rank == mpi.rank) first = total;
                 total += index(counts[size_t(rank)][0]);
             } });
-        std::array<real, 3> lower, upper;
-        lower.fill(std::numeric_limits<real>::infinity());
-        upper.fill(-std::numeric_limits<real>::infinity());
+        std::vector<real> lower, upper;
+        std::vector<index> sizes;
         Detail::NativeWallInput input;
         std::shared_ptr<Detail::BoundaryGeometryData> data;
         context->LocalStage([&]
                             {
+            DNDS_check_throw_info(groups && groups <= size_t(INT_MAX/3) &&
+                ((groups == 1 && groupIds.empty()) || groupIds.size() == size_t(coordinates.RowCount())),
+                "invalid boundary patch groups");
+            lower.assign(groups*3,std::numeric_limits<real>::infinity());
+            upper.assign(groups*3,-std::numeric_limits<real>::infinity());
+            sizes.resize(groups);
             data = std::make_shared<Detail::BoundaryGeometryData>();
             data->dimension = dimension;
             data->supportsClassification = false;
@@ -59,7 +74,10 @@ namespace DNDS::Geom
             for (index row = 0; row < coordinates.RowCount(); ++row)
             {
                 auto &cell = input.cells[size_t(row)];
-                cell.labels = {first+row, first+row, first+row, 0,0,0};
+                const index group = groupIds.empty() ? 0 : groupIds[size_t(row)];
+                DNDS_check_throw_info(group >= 0 && size_t(group)<groups, "unknown boundary patch group");
+                ++sizes[size_t(group)];
+                cell.labels = {first+row, first+row, first+row, 0,0,group};
                 if(!sourcePieces.empty())
                 {
                     const auto [source,piece]=sourcePieces[row];
@@ -77,25 +95,34 @@ namespace DNDS::Geom
                         const real value = points.View()(row, 3 * node + axis);
                         DNDS_check_throw_info(std::isfinite(value), "nonfinite owned boundary coordinate");
                         point[axis] = value;
-                        lower[size_t(axis)] = std::min(lower[size_t(axis)], value);
-                        upper[size_t(axis)] = std::max(upper[size_t(axis)], value);
+                        const size_t i = 3 * size_t(group) + size_t(axis);
+                        lower[i] = std::min(lower[i], value);
+                        upper[i] = std::max(upper[i], value);
                     }
                 }
             } });
-        MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<real>{lower.data(), 3}, mpi.comm);
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{upper.data(), 3}, mpi.comm);
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<real>{lower.data(), lower.size()}, mpi.comm);
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{upper.data(), upper.size()}, mpi.comm);
+        if (groups == 1)
+            sizes[0] = total;
+        else
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{sizes.data(), sizes.size()}, mpi.comm);
         context->LocalStage([&]
                             {
-            BoundaryBody body;
-            body.id = 0;
-            body.name = "owned patch union";
-            body.primitives = total;
-            for (int axis = 0; axis < 3; ++axis)
+            for (size_t group=0;group<groups;++group)
             {
-                body.lower[axis] = total ? lower[size_t(axis)] : 0;
-                body.upper[axis] = total ? upper[size_t(axis)] : 0;
-            }
-            data->bodies.push_back(std::move(body)); });
+                BoundaryBody body;
+                body.id = index(group);
+                body.name = groups==1 ? "owned patch union" : "owned patch group " + std::to_string(group);
+                body.primitives = sizes[group];
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    const size_t i = 3 * group + size_t(axis);
+                    body.lower[axis] = sizes[group] ? lower[i] : 0;
+                    body.upper[axis] = sizes[group] ? upper[i] : 0;
+                }
+                data->bodies.push_back(std::move(body));
+            } });
         return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), mpi, BoundaryDistribution::ReaderOwned);
     }
 

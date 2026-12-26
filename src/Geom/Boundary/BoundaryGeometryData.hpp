@@ -44,6 +44,12 @@ namespace DNDS::Geom::Detail
 
     struct BoundaryGeometryBuilder
     {
+        /// Each owned Line2/Tri3 belongs to one logical query set. Equal
+        /// source IDs in different sets never compete for a nearest hit.
+        static BoundaryGeometry PatchGroups(int dimension, Runtime::Array<real> coordinates,
+                                            std::shared_ptr<Runtime::CommunicationContext> context,
+                                            const std::vector<std::pair<index, index>> &sourcePieces,
+                                            size_t groups, const std::vector<index> &groupIds);
         static BoundaryGeometry Build(std::shared_ptr<BoundaryGeometryData> data, NativeWallInput input,
                                       MPIInfo mpi, BoundaryDistribution placement);
         static BoundaryGeometry Publish(std::shared_ptr<BoundaryGeometryData> data);

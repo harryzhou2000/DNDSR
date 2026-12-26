@@ -69,20 +69,26 @@ namespace DNDS::Cauchy
 
         // Explicit material preprocessing precedes capture, field migration
         // and all hole decisions. A legacy mesh flag is not a field key.
-        R::Array<real> PrepareWallFields(Geom::UnstructuredMesh &mesh, int dim,
-                                         const TreeForegroundSettings &settings, const DomainSettings &domain)
+        DNDS_LOCAL_OPERATOR R::Array<real> AttachWallFields(ssp<Geom::UnstructuredMesh> &mesh,
+                                                            std::optional<O::MaterialWallDistance> field, bool rans)
         {
-            const bool rans = domain.equation.rans.model != "none";
-            if (!settings.wallZones.empty())
+            // Keep the original ingress publication immutable. The prepared
+            // foreground owns its wall vectors in the same node numbering.
+            auto attach = [&](R::Array<real> owned, R::Array<real> ghosts)
             {
-                auto field = O::MaterialWallDistance::Prepare(mesh, dim, {settings.domain, settings.wallZones, NumericalWalls(domain), settings.wallDistanceArchive, settings.wallDistanceSource == "archive", settings.nodalDistanceError, domain.mesh.wallSearch, domain.mesh.wallDistExecution});
+                auto state = mesh->CurrentNativeState()->WithWallDistance({std::move(owned), std::move(ghosts)});
+                mesh = Geom::UnstructuredMesh::FromNative(mesh->getMPI(), std::move(state));
+            };
+            if (field)
+            {
                 if (rans)
-                    mesh.PublishNodeWallDist(std::move(field.numerical));
-                return std::move(field.nodal);
+                    attach(std::move(field->numerical), std::move(field->numericalGhost));
+                return std::move(field->nodal);
             }
             // A sole wall-free mesh cannot compete. It supplies neither
             // numerical support nor an interpolated far-wall sentinel.
-            const auto n = mesh.Entities(Geom::EntityKind::Node).NumOwned();
+            const auto nodes = mesh->Entities(Geom::EntityKind::Node);
+            const auto n = nodes.NumOwned();
             R::Array<real> empty(R::RowLayout::Dense(n, 2));
             {
                 auto zero = empty.Write();
@@ -91,16 +97,18 @@ namespace DNDS::Cauchy
             }
             if (rans)
             {
-                R::Array<real> far(R::RowLayout::Dense(n, 3));
+                auto far = [](index count)
                 {
+                    R::Array<real> far(R::RowLayout::Dense(count, 3));
                     auto write = far.Write();
-                    for (index i = 0; i < n; ++i)
+                    for (index i = 0; i < count; ++i)
                     {
                         write.View()(i, 0) = std::pow(veryLargeReal, .25);
                         write.View()(i, 1) = write.View()(i, 2) = 0;
                     }
-                }
-                mesh.PublishNodeWallDist(std::move(far));
+                    return far;
+                };
+                attach(far(n), far(nodes.NumGhost()));
             }
             return empty;
         }
@@ -782,33 +790,45 @@ namespace DNDS::Cauchy
             std::vector<std::optional<CT::MaterialSizeInput>> sizing(bodies);
             std::vector<std::optional<R::Array<real>>> nodal(bodies);
             std::vector<size_t> zoneStart(bodies + 1);
-            Geom::Setup::PreparationFailures wallFailures;
+            const MPIInfo control(context->Communicator());
+            std::vector<ssp<Geom::UnstructuredMesh>> meshes(bodies);
+            std::vector<std::optional<O::MaterialWallInput>> walls(bodies);
+            MPI::LocalStage(control, [&]
+                            {
             for (size_t b = 0; b < bodies; ++b)
             {
                 const auto &body = group.foreground[b];
                 const auto &source = sources[ids[b]];
                 if (source)
-                    try
-                    {
-                        auto mesh = source->UnstructuredOwner();
-                        nodal[b].emplace(PrepareWallFields(*mesh, dim, body, config.Domains()[ids[b]].settings));
-                        if (body.sizeField != "diameter" || body.averageMinPasses)
-                            sizing[b].emplace(CT::MaterialSizeInput{*mesh, body.sizeField, body.averageMinPasses});
-                    }
-                    catch (...)
-                    {
-                        wallFailures.Record();
-                    }
+                {
+                    const auto &domain=config.Domains()[ids[b]].settings;
+                    meshes[b]=source->UnstructuredOwner();
+                    if(!body.wallZones.empty())
+                        walls[b].emplace(O::MaterialWallInput{*meshes[b],
+                            {body.domain,body.wallZones,NumericalWalls(domain),body.wallDistanceArchive,
+                             body.wallDistanceSource=="archive",body.nodalDistanceError,domain.mesh.wallSearch,
+                             domain.mesh.wallDistExecution},domain.equation.rans.model!="none"});
+                }
                 zoneStart[b + 1] = zoneStart[b] + body.wallZones.size() + body.farZones.size();
                 farZones.emplace_back(body.farZones.begin(), body.farZones.end());
                 stationary[b].path.dimension = dim;
                 std::copy_n(description.root.origin.begin(), dim, stationary[b].path.center.data());
                 stationary[b].referenceRadius = 2 * description.root.side;
-            }
-            wallFailures.Agree(context, "another foreground failed wall preparation");
+            } });
+            auto fields = O::MaterialWallDistance::PrepareBatch(context, dim, std::move(walls));
+            MPI::LocalStage(control, [&]
+                            {
+                for(size_t b=0;b<bodies;++b)
+                    if (meshes[b])
+                    {
+                        const auto &body=group.foreground[b];
+                        nodal[b].emplace(AttachWallFields(meshes[b],std::move(fields[b]),
+                                         config.Domains()[ids[b]].settings.equation.rans.model!="none"));
+                        if(body.sizeField!="diameter" || body.averageMinPasses)
+                            sizing[b].emplace(CT::MaterialSizeInput{*meshes[b],body.sizeField,body.averageMinPasses});
+                    } });
             auto sizes = CT::PrepareMaterialSizes(context, sizing);
             std::vector<index> counts;
-            const MPIInfo control(context->Communicator());
             MPI::LocalStage(control, [&]
                             {
                 DNDS_check_throw_info(zoneStart.back() <= size_t(INT_MAX), "too many foreground zones");
@@ -817,8 +837,7 @@ namespace DNDS::Cauchy
                 {
                     DNDS_check_throw_info(zoneStart[b+1] > zoneStart[b], "foreground has no wall or far zones");
                     if (!nodal[b]) continue;
-                    auto mesh = sources[ids[b]]->UnstructuredOwner();
-                    foreground[b] = PrepareForeground(std::move(mesh), dim, group.foreground[b], uint32_t(b),
+                    foreground[b] = PrepareForeground(std::move(meshes[b]), dim, group.foreground[b], uint32_t(b),
                         solid, std::move(*nodal[b]), counts.data() + zoneStart[b], std::move(sizes[b]));
                 } });
             if (!counts.empty())

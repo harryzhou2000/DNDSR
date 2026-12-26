@@ -1,4 +1,7 @@
-#include "WallSearch.hpp"
+#include "WallPointBatch.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Boundary/BoundaryGeometryData.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include <numeric>
@@ -7,86 +10,185 @@ namespace DNDS::Geom
 {
     namespace WallSearchDetail
     {
-        /// Point-query reference transport retained for fitted wall profiles.
-        /// Only unresolved radii advance. Idle ranks serve all execution batches.
+        namespace
+        {
+            struct PointLane : Setup::MeshMember
+            {
+                const PointSource &source;
+                int waves;
+                real extent = 0;
+                std::vector<index> pending;
+                NodalWallResult result;
+                explicit PointLane(const PointSource &input) : MeshMember(input.mpi), source(input),
+                                                               waves(input.concurrency == 1 ? mpi.size : std::min(mpi.size, std::max(1, input.concurrency))) {}
+
+                DNDS_LOCAL_OPERATOR std::string Describe() const
+                {
+                    DNDS_check_throw_info(source.concurrency >= 0, "invalid wall concurrency");
+                    return std::to_string(source.concurrency) + "/" + source.wall.name;
+                }
+
+                DNDS_LOCAL_OPERATOR void Fill(Runtime::Array<real>::WriteLease &coordinates,
+                                              std::vector<std::pair<index, index>> &identities, std::vector<index> &groups)
+                {
+                    result.name = source.wall.name;
+                    result.owned.resize(source.points.size());
+                    for (const auto &patch : source.wall.patches)
+                    {
+                        const index row = index(identities.size());
+                        std::copy_n(patch.xyz.data(), 3 * source.wall.vertices, coordinates.View().Row(row));
+                        identities.emplace_back(patch.source, patch.piece);
+                        groups.push_back(index(slot));
+                        extent = std::max(extent, patch.xyz.cwiseAbs().maxCoeff());
+                    }
+                    for (const auto &p : source.points)
+                    {
+                        DNDS_check_throw_info(p.allFinite(), "nonfinite wall query coordinate");
+                        extent = std::max(extent, p.cwiseAbs().maxCoeff());
+                    }
+                }
+
+                DNDS_LOCAL_OPERATOR void Start(int wave)
+                {
+                    pending.clear();
+                    if (mpi.rank % waves != wave)
+                        return;
+                    pending.resize(source.points.size());
+                    std::iota(pending.begin(), pending.end(), index(0));
+                }
+
+                DNDS_LOCAL_OPERATOR void Append(std::vector<BoundaryNearestQuery> &queries, real radius) const
+                {
+                    for (auto row : pending)
+                        queries.push_back({index(slot), ElementsGeometry::GeometryPoint::FromCoordinates(source.points[row]), radius});
+                }
+
+                DNDS_LOCAL_OPERATOR void Consume(const std::vector<std::optional<BoundaryNearestWitness>> &hits,
+                                                 size_t &cursor)
+                {
+                    size_t remaining = 0;
+                    for (auto row : pending)
+                    {
+                        const auto &reply = hits.at(cursor++);
+                        if (!reply)
+                        {
+                            pending[remaining++] = row;
+                            continue;
+                        }
+                        const auto &hit = *reply;
+                        DNDS_check_throw_info(hit.primitive.bodyId == index(slot), "wall reply crossed query groups");
+                        auto &dst = result.owned[row];
+                        dst.source = hit.primitive.sourceElement;
+                        dst.piece = hit.primitive.piece;
+                        dst.displacement = source.points[row] - hit.closest.Point().Approximate().value;
+                        dst.distance = dst.displacement.norm();
+                        const auto interval = hit.closest.Distance();
+                        dst.absoluteError = std::nextafter(std::max(dst.distance - interval.lower, interval.upper - dst.distance),
+                                                           std::numeric_limits<real>::infinity());
+                    }
+                    pending.resize(remaining);
+                }
+            };
+        }
+
+        std::vector<NodalWallResult> PointQueryBatch(const Context &control, int dimension,
+                                                     const std::vector<std::optional<PointSource>> &sources,
+                                                     WallSearchCounters &counters)
+        {
+            const MPIInfo mpi(control->Communicator());
+            Setup::MeshGroup<PointLane> batch(mpi, control, sources);
+            std::vector<NodalWallResult> result;
+            std::vector<real> lengths;
+            std::vector<std::pair<index, index>> identities;
+            std::vector<index> groups;
+            Runtime::Array<real> coordinates;
+            int waves = 0;
+            MPI::LocalStage(mpi, [&]
+                            {
+                DNDS_check_throw_info(dimension==2 || dimension==3,"invalid point-query dimension");
+                result.resize(sources.size());
+                lengths.resize(sources.size());
+                size_t count=0;
+                for(auto *lane:batch.members)
+                {
+                    DNDS_check_throw_info(lane->source.wall.vertices==dimension,"inconsistent wall geometry dimension");
+                    count=CheckedSize::Add(count,lane->source.wall.patches.size());
+                    waves=std::max(waves,lane->waves);
+                }
+                identities.reserve(count);
+                groups.reserve(count);
+                coordinates=Runtime::Array<real>(Runtime::RowLayout::Dense(count,3*dimension));
+                auto write=coordinates.Write();
+                for(auto *lane:batch.members)
+                {
+                    lane->Fill(write,identities,groups);
+                    lengths[lane->slot]=4*lane->extent;
+                } });
+            waves = MPI::AllreduceValue<MPI::Reduction::Max>(waves, mpi.comm);
+            if (!waves)
+                return result;
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{lengths.data(), lengths.size()}, mpi.comm);
+            auto source = Detail::BoundaryGeometryBuilder::PatchGroups(dimension, std::move(coordinates), control,
+                                                                       identities, sources.size(), groups);
+            if (source.GlobalPrimitiveCount())
+            {
+                std::vector<PointLane *> active;
+                MPI::LocalStage(mpi, [&]
+                                {
+                    for (auto *lane:batch.members)
+                        if (source.Bodies().at(lane->slot).primitives)
+                        {
+                            const real length=lengths[lane->slot];
+                            DNDS_check_throw_info(std::isfinite(length) && length>0,"invalid wall query extent");
+                            active.push_back(lane);
+                        } });
+                const auto service = PreparedBoundaryQueries::Prepare(std::move(source), control);
+                for (int wave = 0; wave < waves; ++wave)
+                {
+                    MPI::LocalStage(mpi, [&]
+                                    { for (auto *lane:active) lane->Start(wave); });
+                    for (int pass = 0;; ++pass)
+                    {
+                        int pending = 0;
+                        for (const auto *lane : active)
+                            pending |= !lane->pending.empty();
+                        if (!MPI::AllreduceValue<MPI::Reduction::Max>(pending, mpi.comm))
+                            break;
+                        DNDS_check_throw_info(pass <= 9, "wall search did not cover the mesh");
+                        std::vector<BoundaryNearestQuery> queries;
+                        MPI::LocalStage(mpi, [&]
+                                        {
+                            for (const auto *lane:active)
+                                lane->Append(queries,std::ldexp(lengths[lane->slot],pass-8)); });
+                        BoundaryQueryCounters measured;
+                        const auto hits = service.NearestWithin(queries, &measured);
+                        counters.localTests += measured.exactPrimitiveTests;
+                        counters.requestBytes += measured.pointSentBytes;
+                        counters.controlBytes += measured.headers.sentBytes + measured.controls.sentBytes +
+                                                 measured.controls.countMetadataBytes + measured.headers.countMetadataBytes;
+                        counters.replyBytes += measured.winnerReceivedBytes;
+                        counters.rounds += measured.rounds;
+                        MPI::LocalStage(mpi, [&]
+                                        {
+                            size_t cursor=0;
+                            for (auto *lane:active) lane->Consume(hits,cursor);
+                            DNDS_check_throw_info(cursor==hits.size(),"unexpected wall query reply count"); });
+                    }
+                }
+            }
+            for (auto *lane : batch.members)
+                result[lane->slot] = std::move(lane->result);
+            return result;
+        }
+
         NodalWallResult PointQuery(const Context &context, const WallSelection &selected,
                                    const std::vector<tPoint> &points, int concurrency)
         {
-            const MPIInfo mpi(context->Communicator());
-            NodalWallResult result;
-            Runtime::Array<real> coordinates;
-            std::vector<std::pair<index, index>> identities;
-            real extent = 0;
-            context->LocalStage([&]
-                                {
-                result.name=selected.name;
-                result.owned.resize(points.size());
-                const auto width=3*selected.vertices;
-                coordinates=Runtime::Array<real>(Runtime::RowLayout::Dense(selected.patches.size(),width));
-                auto write=coordinates.Write();
-                for(size_t i=0;i<selected.patches.size();++i)
-                {
-                    const auto &f=selected.patches[i];
-                    std::copy_n(f.xyz.data(),width,write.View().Row(i));
-                    identities.emplace_back(f.source,f.piece);
-                    extent=std::max(extent,f.xyz.cwiseAbs().maxCoeff());
-                }
-                for(const auto &p:points)extent=std::max(extent,p.cwiseAbs().maxCoeff()); });
-            auto source = BoundaryGeometry::FromOwnedPatchUnion(selected.vertices, std::move(coordinates), context, identities);
-            if (!source.GlobalPrimitiveCount())
-                return result;
-            const real length = 4 * MPI::AllreduceValue<MPI::Reduction::Max>(extent, mpi.comm);
-            context->Preflight(std::isfinite(length) && length > 0, "invalid wall query extent");
-            const auto service = PreparedBoundaryQueries::Prepare(std::move(source), context);
-            const int batches = concurrency == 1 ? mpi.size : std::min(mpi.size, std::max(1, concurrency));
-            for (int batch = 0; batch < batches; ++batch)
-            {
-                std::vector<index> pending;
-                context->LocalStage([&]
-                                    {
-                    if(mpi.rank%batches!=batch)return;
-                    pending.resize(points.size());
-                    std::iota(pending.begin(),pending.end(),index(0)); });
-                for (int pass = 0; MPI::AllreduceValue<MPI::Reduction::Max>(index(pending.size()), mpi.comm); ++pass)
-                {
-                    context->Preflight(pass <= 9, "wall search did not cover the mesh");
-                    const auto radius = std::ldexp(length, pass - 8);
-                    std::vector<BoundaryNearestQuery> requests;
-                    context->LocalStage([&]
-                                        {
-                        requests.reserve(pending.size());
-                        for(const auto row:pending) requests.push_back({0,ElementsGeometry::GeometryPoint::FromCoordinates(points[row]),radius}); });
-                    BoundaryQueryCounters counters;
-                    const auto hits = service.NearestWithin(requests, &counters);
-                    result.counters.localTests += counters.exactPrimitiveTests;
-                    result.counters.requestBytes += counters.pointSentBytes;
-                    // Headers include both request descriptors and hit/miss
-                    // records. Keep them separate from points and winners.
-                    result.counters.controlBytes += counters.headers.sentBytes + counters.controls.sentBytes +
-                                                    counters.controls.countMetadataBytes + counters.headers.countMetadataBytes;
-                    result.counters.replyBytes += counters.winnerReceivedBytes;
-                    result.counters.rounds += counters.rounds;
-                    context->LocalStage([&]
-                                        {
-                        size_t remaining=0;
-                        for(size_t j=0;j<hits.size();++j)
-                        {
-                            const auto row=pending[j];
-                            if(!hits[j]) {pending[remaining++]=row;continue;}
-                            auto &dst=result.owned[row];
-                            const auto &hit=*hits[j];
-                            dst.source=hit.primitive.sourceElement;
-                            dst.piece=hit.primitive.piece;
-                            dst.displacement=points[row]-hit.closest.Point().Approximate().value;
-                            dst.distance=dst.displacement.norm();
-                            const auto interval=hit.closest.Distance();
-                            dst.absoluteError=std::nextafter(std::max(dst.distance-interval.lower,interval.upper-dst.distance),
-                                                             std::numeric_limits<real>::infinity());
-                        }
-                        pending.resize(remaining); });
-                }
-            }
-            return result;
+            WallSearchCounters counters;
+            auto result = PointQueryBatch(context, selected.vertices,
+                                          {PointSource{MPIInfo(context->Communicator()), selected, points, concurrency}}, counters);
+            result.front().counters = counters;
+            return std::move(result.front());
         }
     }
 

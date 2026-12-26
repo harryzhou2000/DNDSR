@@ -410,6 +410,52 @@ TEST_CASE("Tree overset fills optional settings before validating distance compe
     CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
 }
 
+TEST_CASE("Fitted wall batch shares node validation with numerical ghost vectors")
+{
+    namespace O = DNDS::Geom::TreeOverset;
+    const auto config = C::SimulationConfig::ResolveCollective(T::Input(mpi.size, false, false), mpi.comm);
+    const auto mesh = T::Geometry(1, config.Domains()[1], mpi).UnstructuredOwner();
+    O::WallDistanceInput input{"left", {101}, {102}, {}, false, 1e-9};
+    auto shared = input;
+    shared.noSlip = shared.competition;
+    const auto control = DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm);
+    const auto results = O::MaterialWallDistance::PrepareBatch(control, 2,
+                                                               {O::MaterialWallInput{*mesh, input, true}, std::nullopt, O::MaterialWallInput{*mesh, shared, true}});
+    REQUIRE(results.size() == 3);
+    REQUIRE(results[0]);
+    CHECK_FALSE(results[1]);
+    REQUIRE(results[2]);
+    CHECK(results[0]->nodal.Layout().Width() == 4);
+    CHECK(results[2]->nodal.Layout().Width() == 2);
+    CHECK_FALSE(mesh->HasNodeWallDist());
+    for (const size_t k : {0, 2})
+    {
+        const auto &field = *results[k];
+        const auto detached = DNDS::Geom::UnstructuredMesh::FromNative(mpi,
+                                                                       mesh->CurrentNativeState()->WithWallDistance({field.numerical, field.numericalGhost}));
+        REQUIRE(detached->HasNodeWallDist());
+        const auto reference = DNDS::Geom::UnstructuredMesh::FromNative(mpi, mesh->CurrentNativeState());
+        reference->PublishNodeWallDist(field.numerical);
+        const auto view = detached->CurrentNativeState()->BorrowHostView();
+        for (T::I i = 0; i < view.NumNodeProc(); ++i)
+        {
+            const auto r = (DNDS::Geom::tPoint(view.Coord(i)) - DNDS::Geom::tPoint(-1.65, 0, 0)).norm();
+            const auto distance = detached->NodeWallDist(i).norm();
+            CHECK(detached->NodeWallDist(i) == reference->NodeWallDist(i));
+            if (k == 2)
+                CHECK(distance == doctest::Approx(r - 1).epsilon(1.e-10));
+            else if (r > 1.999)
+                CHECK(distance < 1.e-10);
+        }
+    }
+    if (mpi.size > 1)
+    {
+        if (mpi.rank == 0)
+            ++input.execution;
+        CHECK_THROWS(O::MaterialWallDistance::PrepareBatch(control, 2, {O::MaterialWallInput{*mesh, input, true}}));
+    }
+}
+
 TEST_CASE("Fitted material archive keys the wall subset and node frame independently of domain placement")
 {
     namespace O = DNDS::Geom::TreeOverset;

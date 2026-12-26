@@ -140,10 +140,22 @@ namespace DNDS::Geom
                 "invalid bounded boundary query settings"); });
         Setup::AgreeControl(context, std::array<uint64_t, 7>{uint64_t(source.PhysicalDimension()), uint64_t(source.GlobalPrimitiveCount()),
                                                              source.Bodies().size(), settings.maximumRequestsPerRound, settings.maximumPointBytes, uint64_t(settings.localIndex), uint64_t(source.SupportsClassification())});
-        for (const auto &body : source.Bodies())
+        // Check the complete ordered body inventory in one agreement.
+        // Body count has already been agreed, including empty patch groups.
+        std::vector<uint64_t> description, minimum;
+        context->LocalStage([&]
+                            {
+            DNDS_check_throw_info(source.Bodies().size() <= size_t(INT_MAX/9), "too many boundary groups");
+            description.reserve(source.Bodies().size()*9);
+            for (const auto &body : source.Bodies())
+                description.insert(description.end(), {uint64_t(body.id),uint64_t(body.primitives),uint64_t(body.components),
+                    Bits(body.lower[0]),Bits(body.lower[1]),Bits(body.lower[2]),
+                    Bits(body.upper[0]),Bits(body.upper[1]),Bits(body.upper[2])});
+            minimum=description; });
+        if (!minimum.empty())
         {
-            Setup::AgreeControl(context, std::array<uint64_t, 9>{uint64_t(body.id), uint64_t(body.primitives), uint64_t(body.components),
-                                                                 Bits(body.lower[0]), Bits(body.lower[1]), Bits(body.lower[2]), Bits(body.upper[0]), Bits(body.upper[1]), Bits(body.upper[2])});
+            MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<uint64_t>{minimum.data(), minimum.size()}, context->Communicator());
+            context->Preflight(minimum == description, "boundary body metadata differs");
         }
         auto protocol = R::CommunicationContext::Duplicate(context->Communicator(), context->ChecksCollectivePreflight());
         std::shared_ptr<Data> data;
@@ -206,29 +218,40 @@ namespace DNDS::Geom
                 data->sourceCounts.push_back(index(count[0]));
             }
             DNDS_check_throw_info(total == uint64_t(data->source.GlobalPrimitiveCount()), "boundary owned rows do not cover the source count"); });
-        for (size_t body = 0; body < localBounds.size(); ++body)
+        // Rank-major, then body. Publish the rank directory once, however
+        // many independent walls share this nearest-query service.
+        if (!localBounds.empty())
         {
-            std::array<uint64_t, 7> encoded{uint64_t(localBounds[body].present)};
-            if (localBounds[body].present)
-                for (int axis = 0; axis < 3; ++axis)
-                {
-                    encoded[size_t(1 + axis)] = Bits(localBounds[body].bounds.lower[axis]);
-                    encoded[size_t(4 + axis)] = Bits(localBounds[body].bounds.upper[axis]);
-                }
-            const auto gathered = Setup::GatherRankMetadata(protocol, encoded);
+            std::vector<uint64_t> encoded, gathered;
             protocol->LocalStage([&]
                                  {
-                for (size_t rank = 0; rank < gathered.size(); ++rank)
+                encoded.resize(localBounds.size()*7);
+                gathered.resize(CheckedSize::Multiply(data->rankBounds.size(),size_t(7)));
+                for (size_t i=0;i<localBounds.size();++i)
                 {
-                    auto &target = data->rankBounds[rank * localBounds.size() + body];
-                    target.present = gathered[rank][0] != 0;
-                    if (target.present)
-                        for (int axis = 0; axis < 3; ++axis)
+                    const auto &body=localBounds[i];
+                    encoded[7*i]=uint64_t(body.present);
+                    if (body.present)
+                        for(int axis=0;axis<3;++axis)
                         {
-                            target.bounds.lower[axis] = Value(gathered[rank][size_t(1 + axis)]);
-                            target.bounds.upper[axis] = Value(gathered[rank][size_t(4 + axis)]);
+                            encoded[7*i+1+axis]=Bits(body.bounds.lower[axis]);
+                            encoded[7*i+4+axis]=Bits(body.bounds.upper[axis]);
                         }
                 } });
+            DNDS_check_throw_info(MPI::Allgather(encoded.data(), int(encoded.size()), MPI_UINT64_T,
+                                                 gathered.data(), int(encoded.size()), MPI_UINT64_T, protocol->Communicator()) == MPI_SUCCESS,
+                                  "boundary group directory exchange failed");
+            for (size_t i = 0; i < data->rankBounds.size(); ++i)
+            {
+                auto &target = data->rankBounds[i];
+                target.present = gathered[7 * i] != 0;
+                if (target.present)
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        target.bounds.lower[axis] = Value(gathered[7 * i + 1 + axis]);
+                        target.bounds.upper[axis] = Value(gathered[7 * i + 4 + axis]);
+                    }
+            }
         }
         return PreparedBoundaryQueries(std::move(data));
     }
