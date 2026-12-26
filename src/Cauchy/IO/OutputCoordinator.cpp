@@ -122,6 +122,8 @@ namespace DNDS::Cauchy
     struct OutputCoordinator::Data
     {
         Simulation &simulation;
+        // The CLI counts time.steps from launch, while Step() includes the restored checkpoint.
+        const uint64_t launchStep = simulation.Step();
         const SimulationConfig &config;
         MPIInfo mpi;
         real started;
@@ -256,6 +258,7 @@ namespace DNDS::Cauchy
             Json status{
                 {"state", runState},
                 {"step", simulation.Step()},
+                {"launchStep", launchStep},
                 {"stage", lastObservedStage},
                 {"iteration", lastObservedIteration},
                 {"time", simulation.Time()},

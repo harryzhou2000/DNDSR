@@ -635,8 +635,8 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
         CHECK(std::filesystem::exists(noslipCsv));
         CHECK(std::filesystem::exists(slipCsv));
         const auto lines = ReadCsvLines(noslipCsv);
-        // Header + initial step-0 residual row (since Residual() ran before OutputCoordinator) + 3 nonlinear iterations
-        CHECK(lines.size() == 5);
+        // Header, initial state, three corrections and the accepted step.
+        CHECK(lines.size() == 6);
         rowsAfterStep1 = lines.size() - 1;
         CHECK(lines[0].find("area") != std::string::npos);
         CHECK(lines[0].find("flux_rho") != std::string::npos);
@@ -669,13 +669,24 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
         REQUIRE(resumed.Advance(0.001).accepted);
         outputs.FlushPending();
         outputs.CompleteAcceptedStep(0.001, 0, {}, false, false);
+        if (mpi.rank == 0)
+        {
+            const auto status = control.CurrentStatus();
+            CHECK(status.at("launchStep") == 1);
+            CHECK(status.at("step") == 2);
+            CHECK(status.at("targetSteps") == 2);
+        }
         CHECK(outputs.Finalize(C::RunStop::None, false) == 0);
     }
 
     if (mpi.rank == 0)
     {
         const auto lines = ReadCsvLines(noslipCsv);
-        CHECK(lines.size() == 1 + rowsAfterStep1 + 3);
+        CHECK(lines.size() == 1 + rowsAfterStep1 + 4);
+        C::HistoryQuery query;
+        const auto accepted = query.Query(noslipCsv, {{"kind", "step"}, {"columns", "step"}});
+        CHECK(accepted.at("indices") == C::Json::array({0, 4, 8}));
+        CHECK(accepted.at("rows").back().at("step") == 2);
     }
     RemoveDir(dir);
 }
