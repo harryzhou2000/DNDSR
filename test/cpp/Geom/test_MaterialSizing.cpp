@@ -64,13 +64,33 @@ TEST_CASE("Material sizes use actual edges and synchronous unique neighbors")
         for (DNDS::index row = 0; row < cells.NumOwned(); ++row)
             w.View()(row, 0) = mesh->OriginalEntityId(G::EntityKind::Cell, row) == 0 ? 1 : 4;
     }
-    for (int pass = 1; pass <= 2; ++pass)
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using Input = G::Cartesian::MaterialSizeInput;
+    std::vector<std::optional<Input>> requests{
+        Input{*mesh, "volume", 1, &field}, std::nullopt, Input{*mesh, "maximumEdge", 2, &field},
+        Input{*mesh, "volume", 4, &field}};
+    if (mpi.size > 1)
+    {
+        requests[2]->passes = mpi.rank == 0 ? 3 : 2;
+        CHECK_THROWS(G::Cartesian::PrepareMaterialSizes(context, requests));
+        requests[2]->passes = 2;
+    }
+    auto joint = G::Cartesian::PrepareMaterialSizes(context, requests);
+    CHECK_FALSE(joint[1]);
+    for (int pass : {1, 2, 4})
     {
         auto result = G::Cartesian::PrepareMaterialSize(*mesh, "volume", pass, &field);
         auto r = result->Read(cells);
+        auto batched = joint[pass == 1 ? 0 : pass == 2 ? 2
+                                                       : 3]
+                           ->Read(cells);
         const double expected[2][4]{{1, 3, 4, 4}, {1, 8. / 3, 3.5, 4}};
         for (DNDS::index row = 0; row < cells.NumOwned(); ++row)
-            CHECK(r.View()(row, 0) == doctest::Approx(expected[pass - 1][mesh->OriginalEntityId(G::EntityKind::Cell, row)]));
+        {
+            CHECK(batched.View()(row, 0) == r.View()(row, 0));
+            if (pass <= 2)
+                CHECK(r.View()(row, 0) == doctest::Approx(expected[pass - 1][mesh->OriginalEntityId(G::EntityKind::Cell, row)]));
+        }
     }
 }
 

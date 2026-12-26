@@ -39,6 +39,18 @@ namespace DNDS::Geom::Setup
                                               std::vector<Input> &inputs, bool optionalSlots = false);
 
     public:
+        struct Space
+        {
+            const EntitySpace *space = nullptr;
+            MPI_Comm domain = MPI_COMM_NULL;
+        };
+
+        /// Compile once for repeated exchanges with these memberships.
+        /// Pack owned rows in slot order. Replies concatenate each slot's
+        /// ghosts in its local numbering. Globally absent slots are valid.
+        static Runtime::RowTransferPlan Compile(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                                const std::vector<Space> &sets);
+
         /// Ordered sparse pulls on independent numberings. A null space
         /// denotes an absent membership or a slot unused in this round.
         /// Supply every owned row even on members with no requests.

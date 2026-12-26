@@ -244,8 +244,19 @@ while skipping per-cell world enclosures. Both fast paths check the entire
 root enclosure once to reject unrepresentable transformed extents. The
 per-cell box counters exclude this admission check.
 
-Use `AppendNativeSizeContributions` on each participating domain to append
-all owned P1 cells. A scalar cell field can replace vertex diameter. Apply
+Use `PrepareMaterialSizes` on the control communicator to build scalar
+metrics on independent foreground or passive meshes. An absent mesh has
+an empty slot. Each synchronous smoothing pass uses one joint halo for
+the unfinished slots. The controller reuses its binding while that set
+stays fixed. Every neighbor reads the previous pass. A cell takes the
+smaller of its previous value and the average over itself and its unique
+face neighbors, ordered by persistent ID. `PrepareMaterialSize` is the
+single-mesh entry point.
+
+Use `AppendLocalSizeContributions` to append all owned P1 cells, then
+agree on success once for the entire group before distributed evaluation.
+`AppendNativeSizeContributions` retains the standalone collective
+validation contract. A scalar cell field can replace vertex diameter. Apply
 the multiplier to this material size and the pose to the original vertices.
 Padding expands their world bounds once. Include any displacement budget in it.
 

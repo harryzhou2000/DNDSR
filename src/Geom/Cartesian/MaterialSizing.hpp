@@ -5,6 +5,25 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    struct MaterialSizeInput
+    {
+        UnstructuredMesh &mesh;
+        std::string metric;
+        int passes = 0;
+        const EntityField<real> *supplied = nullptr;
+    };
+
+    /// One synchronous neighbor sweep for all unfinished meshes. The
+    /// controller reuses its halo binding until the active slot set changes.
+    std::vector<ssp<EntityField<real>>> PrepareMaterialSizes(
+        const ssp<Runtime::CommunicationContext> &control,
+        const std::vector<std::optional<MaterialSizeInput>> &inputs);
+
+    /// Pure local extraction. The controller agrees on any failed source
+    /// before using the combined support in a distributed query.
+    void AppendLocalSizeContributions(std::vector<SizeContribution> &owned, UnstructuredMesh &mesh,
+                                      const MeshSizeSource &source);
+
     /// Same material field for passive sources and fitted foreground meshes.
     /// A supplied scalar replaces the metric before smoothing.
     ssp<EntityField<real>> PrepareMaterialSize(UnstructuredMesh &mesh, const std::string &metric,
@@ -34,6 +53,7 @@ namespace DNDS::Geom::Cartesian
         PreparedMeshSizing(int dim, const CartesianInput::CartesianMeshSettings &settings,
                            const ssp<Runtime::CommunicationContext> &context);
         const std::string &Revision() const { return _revision; }
+        std::vector<SizeContribution> LocalContributions(const SourceMotion &motion = {}) const;
         std::vector<SizeContribution> Contributions(const SourceMotion &motion = {}) const;
     };
 }

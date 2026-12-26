@@ -90,6 +90,23 @@ namespace DNDS::Geom::Setup
         return Runtime::RowTransferPlan(control, total, index(requests.size()), requests);
     }
 
+    Runtime::RowTransferPlan EntityHaloBatch::Compile(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<Space> &sets)
+    {
+        DNDS_check_throw_info(control, "missing entity halo context");
+        std::vector<Input> inputs;
+        MPI::LocalStage(MPIInfo(control->Communicator()), [&]
+                        {
+            inputs.reserve(sets.size());
+            for (const auto &slot : sets)
+            {
+                if (slot.space) slot.space->Validate();
+                DNDS_check_throw_info(bool(slot.space) == (slot.domain != MPI_COMM_NULL), "incomplete halo membership");
+                inputs.push_back({slot.space, slot.domain, 1});
+            } });
+        return Route(control, inputs, true);
+    }
+
     EntityHaloBatch::LookupOperation EntityHaloBatch::BeginLookup(
         const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<IndexLookup> &sets)
     {

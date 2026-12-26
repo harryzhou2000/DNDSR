@@ -1,4 +1,7 @@
 #include "MaterialSizing.hpp"
+#include "Geom/Setup/EntityHaloBatch.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include <numeric>
@@ -58,80 +61,175 @@ namespace DNDS::Geom::Cartesian
         }
     }
 
+    namespace
+    {
+        struct Metric : Setup::MeshMember
+        {
+            const MaterialSizeInput &source;
+            EntitySpace cells;
+            Runtime::Array<real> current;
+            std::vector<std::vector<index>> neighbors;
+            index ownedStart = 0, ghostStart = 0;
+
+            explicit Metric(const MaterialSizeInput &input)
+                : MeshMember(input.mesh.getMPI()), source(input), cells(input.mesh.Entities(EntityKind::Cell)) {}
+
+            DNDS_LOCAL_OPERATOR std::string Describe() const
+            {
+                DNDS_check_throw_info(source.passes >= 0, "negative material smoothing count");
+                return source.metric + "/" + std::to_string(source.passes) + "/" + std::to_string(bool(source.supplied));
+            }
+
+            DNDS_LOCAL_OPERATOR void Initialize()
+            {
+                auto &mesh = source.mesh;
+                const auto &metric = source.metric;
+                const int passes = source.passes;
+                const auto *supplied = source.supplied;
+                const auto count = cells.NumOwned();
+                DNDS_check_throw_info(passes >= 0 && (metric == "volume" || metric == "maximumEdge" ||
+                                                      metric == "diameter" || metric == "minimumChord"),
+                                      "invalid material metric or smoothing passes");
+                const auto original = supplied ? std::make_optional(supplied->Read(cells)) : std::nullopt;
+                const auto scope = mesh.AcquireRead(passes ? MeshReadRequirements::CellFlux() : MeshReadRequirements::Primary());
+                const auto view = scope.HostView();
+                current = Runtime::Array<real>(Runtime::RowLayout::Dense(size_t(count), 1));
+                auto out = current.Write();
+                if (passes)
+                    neighbors.resize(count);
+                tSmallCoords xyz;
+                for (index i = 0; i < count; ++i)
+                {
+                    auto element = view.GetCellElement(i);
+                    DNDS_check_throw_info(element.GetOrder() == 1 && element.GetDim() == view.Dimension() &&
+                                              (view.Dimension() == 2 || view.Dimension() == 3),
+                                          "sizing requires P1 volume cells");
+                    view.GetCoordsOnCell(i, xyz);
+                    DNDS_check_throw_info(xyz.allFinite(), "nonfinite material coordinates");
+                    if (original)
+                        DNDS_check_throw_info(original->BorrowRow(i).size() == 1, "material size must be scalar");
+                    if (original || metric != "volume")
+                        (void)Length(element, xyz, "volume"); // Reject degenerate maps for every metric.
+                    const real h = original ? original->BorrowRow(i)[0] : Length(element, xyz, metric);
+                    DNDS_check_throw_info(h > 0 && std::isfinite(h), "nonpositive or nonfinite material length");
+                    out.View()(i, 0) = h;
+                    if (!passes)
+                        continue;
+                    auto &rows = neighbors[i];
+                    rows.push_back(i);
+                    auto faces = view.CellFaces(i);
+                    for (rowsize j = 0; j < rowsize(faces.size()); ++j)
+                    {
+                        const auto other = view.CellFaceOther(i, faces[j], j);
+                        if (other == UnInitIndex)
+                            continue;
+                        DNDS_check_throw_info(other >= 0 && other < view.NumCellProc(), "missing physical size neighbor");
+                        rows.push_back(other);
+                    }
+                    std::sort(rows.begin(), rows.end(), [&](index a, index b)
+                              { return mesh.OriginalEntityId(EntityKind::Cell, a) < mesh.OriginalEntityId(EntityKind::Cell, b); });
+                    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+                }
+            }
+
+            DNDS_LOCAL_OPERATOR void Pack(Runtime::Array<real> &owned) const
+            {
+                if (!cells.NumOwned())
+                    return;
+                const auto input = current.Read();
+                auto output = owned.Write();
+                std::copy_n(input.BorrowData(0), cells.NumOwned(), output.BorrowData(ownedStart));
+            }
+
+            DNDS_LOCAL_OPERATOR void Smooth(const Runtime::Array<real> &owned, const Runtime::Array<real> &ghosts)
+            {
+                // Read the complete previous iterate, including local
+                // neighbors. Writing current cannot affect another row.
+                const auto previous = owned.Read(), halo = ghosts.Read();
+                const auto count = cells.NumOwned();
+                auto next = current.Write();
+                for (index i = 0; i < count; ++i)
+                {
+                    long double sum = 0;
+                    for (index j : neighbors[i])
+                        sum += j < count ? previous.View()(ownedStart + j, 0) : halo.View()(ghostStart + (j - count), 0);
+                    next.View()(i, 0) = std::min(previous.View()(ownedStart + i, 0), real(sum / neighbors[i].size()));
+                }
+            }
+        };
+    }
+
+    std::vector<ssp<EntityField<real>>> PrepareMaterialSizes(
+        const ssp<Runtime::CommunicationContext> &control, const std::vector<std::optional<MaterialSizeInput>> &inputs)
+    {
+        DNDS_check_throw_info(control, "material sizing requires a control communicator");
+        const MPIInfo mpi(control->Communicator());
+        Setup::MeshGroup<Metric> batch(mpi, control, inputs);
+        const auto passes = batch.Maxima([](Metric &mesh)
+                                         {
+            mesh.Initialize();
+            return mesh.source.passes; });
+        // Pass counts are agreed within each membership. Recompile a route
+        // only when a source leaves the schedule, even on a control-only rank.
+        const int maximum = passes.empty() ? 0 : *std::max_element(passes.begin(), passes.end());
+        for (int begin = 0; begin < maximum;)
+        {
+            int end = maximum;
+            for (int count : passes)
+                if (count > begin)
+                    end = std::min(count, end);
+            std::vector<Metric *> active;
+            std::vector<Setup::EntityHaloBatch::Space> spaces;
+            index ownedRows = 0, ghostRows = 0;
+            MPI::LocalStage(mpi, [&]
+                            {
+                spaces.resize(inputs.size());
+                for (auto *mesh : batch.members)
+                    if (mesh->source.passes > begin)
+                    {
+                        spaces[mesh->slot] = {&mesh->cells, mesh->mpi.comm};
+                        mesh->ownedStart = ownedRows;
+                        mesh->ghostStart = ghostRows;
+                        ownedRows = CheckedSize::Add(ownedRows, mesh->cells.NumOwned());
+                        ghostRows = CheckedSize::Add(ghostRows, mesh->cells.NumGhost());
+                        active.push_back(mesh);
+                    } });
+            auto route = Setup::EntityHaloBatch::Compile(control, spaces);
+            Runtime::Array<real> packed, halo;
+            MPI::LocalStage(mpi, [&]
+                            {
+                DNDS_check_throw_info(ownedRows == route.SourceRows() && ghostRows == route.DestinationRows(),
+                                      "material halo extent differs from route");
+                packed = Runtime::Array<real>(Runtime::RowLayout::Dense(ownedRows, 1));
+                halo = Runtime::Array<real>(Runtime::RowLayout::Dense(ghostRows, 1)); });
+            const Runtime::PayloadPlan payload(route, packed.Layout(), halo.Layout(), Runtime::ElementSchema::For<real>());
+            auto binding = payload.Bind(packed, halo);
+            for (int pass = begin; pass < end; ++pass)
+            {
+                MPI::LocalStage(mpi, [&]
+                                { for (auto *mesh : active) mesh->Pack(packed); });
+                auto pending = binding.Begin();
+                pending.Wait();
+                MPI::LocalStage(mpi, [&]
+                                { for (auto *mesh : active) mesh->Smooth(packed, halo); });
+            }
+            begin = end;
+        }
+        std::vector<ssp<EntityField<real>>> result;
+        MPI::LocalStage(mpi, [&]
+                        {
+            result.resize(inputs.size());
+            for (auto *mesh : batch.members)
+                result[mesh->slot] = std::make_shared<EntityField<real>>(mesh->cells, std::move(mesh->current)); });
+        return result;
+    }
+
     ssp<EntityField<real>> PrepareMaterialSize(UnstructuredMesh &mesh, const std::string &metric,
                                                int passes, const EntityField<real> *supplied)
     {
-        const auto cells = mesh.Entities(EntityKind::Cell);
-        const auto comm = mesh.getMPI().comm;
-        const auto channel = Runtime::CommunicationContext::Duplicate(comm);
-        Setup::AgreeControl(channel, metric);
-        Setup::AgreeControl(channel, std::array<uint64_t, 2>{uint64_t(passes), supplied != nullptr});
-        const auto count = cells.NumOwned();
-        const auto layout = Runtime::RowLayout::Dense(count, 1);
-        Runtime::Array<real> current;
-        std::vector<std::vector<index>> neighbors;
-        cells.LocalStage([&]
-                         {
-            DNDS_check_throw_info(passes>=0 && (metric=="volume" || metric=="maximumEdge" ||
-                metric=="diameter" || metric=="minimumChord"),"invalid material metric or smoothing passes");
-            const auto original=supplied ? std::make_optional(supplied->Read(cells)) : std::nullopt;
-            const auto scope=mesh.AcquireRead(passes ? MeshReadRequirements::CellFlux() : MeshReadRequirements::Primary());
-            const auto view=scope.HostView();
-            current=Runtime::Array<real>(layout);
-            auto out=current.Write();
-            if(passes)neighbors.resize(count);
-            tSmallCoords xyz;
-            for(index i=0;i<count;++i)
-            {
-                auto element=view.GetCellElement(i);
-                DNDS_check_throw_info(element.GetOrder()==1 && element.GetDim()==view.Dimension() &&
-                    (view.Dimension()==2 || view.Dimension()==3),"sizing requires P1 volume cells");
-                view.GetCoordsOnCell(i,xyz);
-                DNDS_check_throw_info(xyz.allFinite(),"nonfinite material coordinates");
-                if(original)DNDS_check_throw_info(original->BorrowRow(i).size()==1,"material size must be scalar");
-                if(original || metric!="volume")
-                    (void)Length(element,xyz,"volume"); // Reject degenerate maps for every metric.
-                const real h=original ? original->BorrowRow(i)[0] : Length(element,xyz,metric);
-                DNDS_check_throw_info(h>0 && std::isfinite(h),"nonpositive or nonfinite material length");
-                out.View()(i,0)=h;
-                if(!passes)continue;
-                auto &rows=neighbors[i];
-                rows.push_back(i);
-                auto faces=view.CellFaces(i);
-                for(rowsize j=0;j<rowsize(faces.size());++j)
-                {
-                    const auto other=view.CellFaceOther(i,faces[j],j);
-                    if(other==UnInitIndex)continue;
-                    DNDS_check_throw_info(other>=0 && other<view.NumCellProc(),"missing physical size neighbor");
-                    rows.push_back(other);
-                }
-                std::sort(rows.begin(),rows.end(),[&](index a,index b){
-                    return mesh.OriginalEntityId(EntityKind::Cell,a)<mesh.OriginalEntityId(EntityKind::Cell,b);
-                });
-                rows.erase(std::unique(rows.begin(),rows.end()),rows.end());
-            } });
-        if (passes)
-        {
-            EntityGhostMapping route(cells);
-            for (int pass = 0; pass < passes; ++pass)
-            {
-                const auto ghosts = route.TransferRows(cells, current, Runtime::ElementSchema::Arithmetic<real>());
-                Runtime::Array<real> next;
-                cells.LocalStage([&]
-                                 {
-                    next=Runtime::Array<real>(layout);
-                    const auto owned=current.Read(),halo=ghosts.Read();
-                    auto out=next.Write();
-                    for(index i=0;i<count;++i)
-                    {
-                        long double sum=0;
-                        for(auto j:neighbors[i])sum+=j<count ? owned.View()(j,0) : halo.View()(j-count,0);
-                        out.View()(i,0)=std::min(owned.View()(i,0),real(sum/neighbors[i].size()));
-                    } });
-                current = std::move(next);
-            }
-        }
-        return std::make_shared<EntityField<real>>(cells, std::move(current));
+        auto channel = Runtime::CommunicationContext::Duplicate(mesh.getMPI().comm);
+        auto result = PrepareMaterialSizes(channel, {MaterialSizeInput{mesh, metric, passes, supplied}});
+        return std::move(result.front());
     }
 
     void ConfigureConstruction(SizeUpdateSettings &target, const CartesianInput::CartesianMeshSettings &input)
@@ -190,13 +288,31 @@ namespace DNDS::Geom::Cartesian
                                                                     source.repartition, {}, 1, true, true)
                                    : ReadAndDeriveNativeMeshFromCGNSOwned(mpi, dim, file, {}, mapper, {}, 0, 0, 0, {}, context);
             entry.mesh = UnstructuredMesh::FromNative(mpi, source.averageMinPasses ? PrepareNativeMeshForSolverOwned(std::move(primary), mpi, {}) : AssembleNativeMesh(mpi, std::move(primary), 1));
-            auto &mesh = *entry.mesh;
-            entry.state = mesh.CurrentNativeState();
-            entry.sizes = PrepareMaterialSize(mesh, source.metric, source.averageMinPasses);
-            const auto cells = mesh.Entities(EntityKind::Cell);
-            uint64_t revision = 0;
-            cells.LocalStage([&]
-                             {
+            entry.state = entry.mesh->CurrentNativeState();
+        }
+        std::vector<std::optional<MaterialSizeInput>> requests;
+        std::vector<real> radii;
+        std::vector<uint64_t> hashes;
+        MPI::LocalStage(mpi, [&]
+                        {
+            requests.resize(_entries.size());
+            radii.resize(_entries.size());
+            hashes.resize(_entries.size());
+            for (size_t i = 0; i < _entries.size(); ++i)
+            {
+                auto &entry = _entries[i];
+                requests[i].emplace(MaterialSizeInput{*entry.mesh, entry.settings.metric, entry.settings.averageMinPasses});
+            } });
+        auto prepared = PrepareMaterialSizes(context, requests);
+        MPI::LocalStage(mpi, [&]
+                        {
+            for (size_t iSource = 0; iSource < _entries.size(); ++iSource)
+            {
+                auto &entry = _entries[iSource];
+                auto &mesh = *entry.mesh;
+                const auto cells = mesh.Entities(EntityKind::Cell);
+                auto &revision = hashes[iSource];
+                entry.sizes = std::move(prepared[iSource]);
                 const auto scope=mesh.AcquireRead(MeshReadRequirements::Primary());
                 const auto view=scope.HostView();
                 DNDS_check_throw_info(view.Dimension()==dim,"wrong passive source dimension");
@@ -216,14 +332,24 @@ namespace DNDS::Geom::Cartesian
                         real norm=0;
                         for(int axis=0;axis<3;++axis)
                             norm=std::nextafter(std::hypot(norm,xyz(axis,j)),std::numeric_limits<real>::infinity());
-                        entry.radius=std::max(entry.radius,norm);
+                        radii[iSource]=std::max(radii[iSource],norm);
                         Mix(hash,mesh.OriginalEntityId(EntityKind::Node,view.CellNodes(i)[j]));
                         for(int k=0;k<3;++k)Mix(hash,SizeDetail::Bits(xyz(k,j)));
                     }
                     revision+=hash;
-                } });
-            entry.radius = MPI::AllreduceValue<MPI::Reduction::Max>(entry.radius, mpi.comm);
-            revision = MPI::AllreduceValue<MPI::Reduction::Sum>(revision, mpi.comm);
+                }
+            } });
+        if (!_entries.empty())
+        {
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{radii.data(), radii.size()}, mpi.comm);
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
+        }
+        for (size_t i = 0; i < _entries.size(); ++i)
+        {
+            auto &entry = _entries[i];
+            entry.radius = radii[i];
+            const auto &source = entry.settings;
+            const auto revision = hashes[i];
             revisions.push_back({{"revision", revision}, {"metric", source.metric}, {"passes", source.averageMinPasses}, {"multiplier", source.multiplier}, {"padding", source.padding}, {"motion", source.motion}});
         }
         _revision = revisions.dump();
@@ -231,23 +357,31 @@ namespace DNDS::Geom::Cartesian
 
     std::vector<SizeContribution> PreparedMeshSizing::Contributions(const SourceMotion &motion) const
     {
+        if (_entries.empty())
+            return {};
+        std::vector<SizeContribution> result;
+        _entries.front().mesh->Entities(EntityKind::Cell).LocalStage([&]
+                                                                     { result = LocalContributions(motion); });
+        return result;
+    }
+
+    DNDS_LOCAL_OPERATOR std::vector<SizeContribution> PreparedMeshSizing::LocalContributions(const SourceMotion &motion) const
+    {
         std::vector<SizeContribution> result;
         for (size_t i = 0; i < _entries.size(); ++i)
         {
             const auto &entry = _entries[i];
             const auto &settings = entry.settings;
             SourcePose binding;
-            entry.mesh->Entities(EntityKind::Cell).LocalStage([&]
-                                                              {
-                DNDS_check_throw_info(entry.mesh->CurrentNativeState()==entry.state,"stale passive material mesh");
-                if(!settings.motion.empty())
-                {
-                    DNDS_check_throw_info(bool(motion),"motion binding unavailable for "+settings.motion);
-                    binding=motion(settings.motion,entry.radius);
-                    DNDS_check_throw_info(std::isfinite(binding.travel) && binding.travel>=0,"invalid passive support travel");
-                } });
+            DNDS_check_throw_info(entry.mesh->CurrentNativeState() == entry.state, "stale passive material mesh");
+            if (!settings.motion.empty())
+            {
+                DNDS_check_throw_info(bool(motion), "motion binding unavailable for " + settings.motion);
+                binding = motion(settings.motion, entry.radius);
+                DNDS_check_throw_info(std::isfinite(binding.travel) && binding.travel >= 0, "invalid passive support travel");
+            }
             const auto begin = result.size();
-            AppendNativeSizeContributions(result, *entry.mesh, {binding.pose, settings.multiplier, ElementsGeometry::NonnegativeSumUpper(settings.padding, binding.travel), entry.sizes.get()});
+            AppendLocalSizeContributions(result, *entry.mesh, {binding.pose, settings.multiplier, ElementsGeometry::NonnegativeSumUpper(settings.padding, binding.travel), entry.sizes.get()});
             for (auto j = begin; j < result.size(); ++j)
                 result[j].source = int(i);
         }

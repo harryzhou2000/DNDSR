@@ -1,4 +1,5 @@
 #include "Geom/Setup/PreparationBatch.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <cstdlib>
 #include "BackgroundConstruction.hpp"
 #include "Geom/Cartesian/MaterialSizing.hpp"
@@ -104,20 +105,18 @@ namespace DNDS::Cauchy
             return empty;
         }
 
-        O::NativeForeground PrepareForeground(ssp<Geom::UnstructuredMesh> mesh, int dim,
-                                              const TreeForegroundSettings &settings,
-                                              uint32_t body, std::vector<O::MaterialCell> &solid, R::Array<real> nodal)
+        DNDS_LOCAL_OPERATOR O::NativeForeground PrepareForeground(ssp<Geom::UnstructuredMesh> mesh, int dim,
+                                                                  const TreeForegroundSettings &settings,
+                                                                  uint32_t body, std::vector<O::MaterialCell> &solid, R::Array<real> nodal,
+                                                                  index *counts, ssp<Geom::EntityField<real>> sizes)
         {
             const auto wall = [&](int zone)
             { return std::find(settings.wallZones.begin(), settings.wallZones.end(), zone) != settings.wallZones.end(); };
-            const auto comm = mesh->getMPI().comm;
             const bool hasWall = !settings.wallZones.empty();
             const auto nodes = mesh->Entities(Geom::EntityKind::Node);
             const auto cells = mesh->Entities(Geom::EntityKind::Cell);
             R::Array<real> error(R::RowLayout::Dense(cells.NumOwned(), 1));
-            std::vector<index> counts(settings.wallZones.size() + settings.farZones.size());
-            R::CommunicationDetail::LocalStage(comm, true, [&]
-                                               {
+            {
                 auto requirements = Geom::MeshReadRequirements::CellFlux();
                 const auto lease = mesh->AcquireRead(requirements);
                 const auto view = lease.HostView();
@@ -154,16 +153,14 @@ namespace DNDS::Cauchy
                         if (far != settings.farZones.end())
                             ++counts[settings.wallZones.size() + (far - settings.farZones.begin())];
                     }
-                } }, "another rank rejected the solid or distance field");
-            MPI_Allreduce(MPI_IN_PLACE, counts.data(), int(counts.size()), MPI_INT64_T, MPI_SUM, comm);
-            DNDS_check_throw_info(*std::min_element(counts.begin(), counts.end()) > 0, "treeOverset wall or far zone is empty");
+                }
+            }
             O::NativeForeground result;
             result.mesh = mesh;
             result.fields.Add(*mesh, "distance", Geom::EntityKind::Node, std::make_shared<Geom::EntityField<real>>(nodes, nodal));
             result.fields.Add(*mesh, "error", Geom::EntityKind::Cell, std::make_shared<Geom::EntityField<real>>(cells, error));
-            if (settings.sizeField != "diameter" || settings.averageMinPasses)
-                result.fields.Add(*mesh, settings.sizeField, Geom::EntityKind::Cell,
-                                  CT::PrepareMaterialSize(*mesh, settings.sizeField, settings.averageMinPasses));
+            if (sizes)
+                result.fields.Add(*mesh, settings.sizeField, Geom::EntityKind::Cell, std::move(sizes));
             return result;
         }
 
@@ -206,7 +203,7 @@ namespace DNDS::Cauchy
                 if (bool(passive))
                     try
                     {
-                        const auto caps = passive->Contributions(ForegroundSourceMotion(config, begin, end));
+                        const auto caps = passive->LocalContributions(ForegroundSourceMotion(config, begin, end));
                         size.owned.insert(size.owned.end(), caps.begin(), caps.end());
                     }
                     catch (...)
@@ -782,6 +779,9 @@ namespace DNDS::Cauchy
             std::vector<O::MaterialCell> solid;
             std::vector<std::vector<int32_t>> farZones;
             std::vector<O::BodyMotion> stationary(bodies);
+            std::vector<std::optional<CT::MaterialSizeInput>> sizing(bodies);
+            std::vector<std::optional<R::Array<real>>> nodal(bodies);
+            std::vector<size_t> zoneStart(bodies + 1);
             Geom::Setup::PreparationFailures wallFailures;
             for (size_t b = 0; b < bodies; ++b)
             {
@@ -791,19 +791,41 @@ namespace DNDS::Cauchy
                     try
                     {
                         auto mesh = source->UnstructuredOwner();
-                        auto nodal = PrepareWallFields(*mesh, dim, body, config.Domains()[ids[b]].settings);
-                        foreground[b] = PrepareForeground(std::move(mesh), dim, body, uint32_t(b), solid, std::move(nodal));
+                        nodal[b].emplace(PrepareWallFields(*mesh, dim, body, config.Domains()[ids[b]].settings));
+                        if (body.sizeField != "diameter" || body.averageMinPasses)
+                            sizing[b].emplace(CT::MaterialSizeInput{*mesh, body.sizeField, body.averageMinPasses});
                     }
                     catch (...)
                     {
                         wallFailures.Record();
                     }
+                zoneStart[b + 1] = zoneStart[b] + body.wallZones.size() + body.farZones.size();
                 farZones.emplace_back(body.farZones.begin(), body.farZones.end());
                 stationary[b].path.dimension = dim;
                 std::copy_n(description.root.origin.begin(), dim, stationary[b].path.center.data());
                 stationary[b].referenceRadius = 2 * description.root.side;
             }
-            wallFailures.Agree(context, "another foreground failed geometry preparation");
+            wallFailures.Agree(context, "another foreground failed wall preparation");
+            auto sizes = CT::PrepareMaterialSizes(context, sizing);
+            std::vector<index> counts;
+            const MPIInfo control(context->Communicator());
+            MPI::LocalStage(control, [&]
+                            {
+                DNDS_check_throw_info(zoneStart.back() <= size_t(INT_MAX), "too many foreground zones");
+                counts.resize(zoneStart.back());
+                for (size_t b = 0; b < bodies; ++b)
+                {
+                    DNDS_check_throw_info(zoneStart[b+1] > zoneStart[b], "foreground has no wall or far zones");
+                    if (!nodal[b]) continue;
+                    auto mesh = sources[ids[b]]->UnstructuredOwner();
+                    foreground[b] = PrepareForeground(std::move(mesh), dim, group.foreground[b], uint32_t(b),
+                        solid, std::move(*nodal[b]), counts.data() + zoneStart[b], std::move(sizes[b]));
+                } });
+            if (!counts.empty())
+                MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{counts.data(), counts.size()}, control.comm);
+            DNDS_check_throw_info(std::all_of(counts.begin(), counts.end(), [](index n)
+                                              { return n > 0; }),
+                                  "treeOverset wall or far zone is empty");
             O::OversetSettings settings;
             settings.backgroundZones.assign(description.zones.begin(), description.zones.end());
             std::copy_n(description.periodic.begin(), dim, settings.backgroundPeriodic.begin());

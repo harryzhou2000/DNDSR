@@ -96,7 +96,7 @@ namespace DNDS::Cauchy
                     if (!cart.meshSizeSources.empty())
                     {
                         CT::PreparedMeshSizing passive(dim, cart, bgContext);
-                        size->owned = passive.Contributions(ForegroundSourceMotion(config, 0, group.motionInterval));
+                        size->owned = passive.LocalContributions(ForegroundSourceMotion(config, 0, group.motionInterval));
                     }
                 }
                 catch (...)
@@ -108,6 +108,10 @@ namespace DNDS::Cauchy
             auto tree = Tree::FromOwnedArray(context, cart.height, ordering, std::move(keys));
             if (size)
             {
+                const size_t bodies = size->foreground.size();
+                std::vector<ssp<Geom::UnstructuredMesh>> meshes(bodies);
+                std::vector<std::optional<CT::MaterialSizeInput>> sizing(bodies);
+                std::vector<CT::MeshSizeSource> sources(bodies);
                 PreparationFailures sizeFailures;
                 for (size_t b = 0; b < size->foreground.size(); ++b)
                 {
@@ -122,29 +126,42 @@ namespace DNDS::Cauchy
                         {
                             const auto fgContext = placement.Context(id);
                             DomainSetupTimings timings;
-                            auto mesh = ReadDomainMesh(*found, MPIInfo(fgContext->Communicator()), fgContext, timings, {});
-                            auto field = size->foreground[b].cellField.empty() ? nullptr : CT::PrepareMaterialSize(*mesh, body.sizeField, body.averageMinPasses);
-                            CT::MeshSizeSource spec;
+                            auto &mesh = meshes[b];
+                            mesh = ReadDomainMesh(*found, MPIInfo(fgContext->Communicator()), fgContext, timings, {});
+                            if (!size->foreground[b].cellField.empty())
+                                sizing[b].emplace(CT::MaterialSizeInput{*mesh, body.sizeField, body.averageMinPasses});
+                            auto &spec = sources[b];
                             spec.multiplier = body.sizeMultiplier;
-                            spec.cellSize = field.get();
                             spec.padding = Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
                                                                                        group.motionInterval > 0 ? body.displacement : 0);
                             if (group.motionInterval > 0)
                                 spec.pose = MaterialMotion(found->settings.motion, dim, 0, 0, 0).pose;
-                            const auto start = size->owned.size();
-                            CT::AppendNativeSizeContributions(size->owned, *mesh, spec);
-                            for (size_t i = start; i < size->owned.size(); ++i)
-                            {
-                                size->owned[i].requireContained = true;
-                                size->owned[i].source = int(b);
-                            }
                         }
                         catch (...)
                         {
                             sizeFailures.Record();
                         }
                 }
-                sizeFailures.Agree(context, "failed to prepare material FG size");
+                sizeFailures.Agree(context, "failed to read a material FG");
+                auto fields = CT::PrepareMaterialSizes(context, sizing);
+                MPI::LocalStage(MPIInfo(context->Communicator()), [&]
+                                {
+                    for (size_t b = 0; b < bodies; ++b)
+                    {
+                        if (!meshes[b]) continue;
+                        sources[b].cellSize = fields[b].get();
+                        const auto start = size->owned.size();
+                        CT::AppendLocalSizeContributions(size->owned, *meshes[b], sources[b]);
+                        for (size_t i = start; i < size->owned.size(); ++i)
+                        {
+                            size->owned[i].requireContained = true;
+                            size->owned[i].source = int(b);
+                        }
+                    } });
+                sizing.clear();
+                sources.clear();
+                fields.clear();
+                meshes.clear();
                 auto &options = size->settings;
                 options.allowCoarsening = false;
                 options.redistributeRefinement = true;
