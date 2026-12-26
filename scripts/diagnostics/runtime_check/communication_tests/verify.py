@@ -2,6 +2,9 @@ import pathlib
 import subprocess
 import sys
 
+if not __debug__:
+    raise RuntimeError('communication checker fixtures need Python assertions enabled')
+
 exe, root = sys.argv[1:]
 a = str(pathlib.Path(root) / 'a.cpp')
 b = str(pathlib.Path(root) / 'b.cpp')
@@ -108,3 +111,25 @@ assert 'via ' + loops + ':13:' not in r.stdout and 'via ' + loops + ':14:' not i
 r = subprocess.run([exe, '--annotated-only', '--loop-owner=*', loops, b, '--', '-std=c++17'],
                    text=True, capture_output=True)
 assert r.returncode == 0 and 'LOOP-SUMMARY loops=4 candidates=2' in r.stdout, (r.stdout, r.stderr)
+
+# Looking inside an actual system header is opt-in. An effect inside a
+# definition and a declaration without a body must still fail strict mode.
+include = pathlib.Path(root) / 'include'
+system = include / 'checked_system.hpp'
+inspect = pathlib.Path(root) / 'inspect.cpp'
+def check_system(name, *opts):
+    return subprocess.run([exe, '--annotated-only', '--fail-on-findings',
+                           '--root-filter=' + name, *opts, str(inspect),
+                           '--', '-std=c++17', '-isystem', str(include)],
+                          text=True, capture_output=True)
+inspect_option = '--inspect-system-header=' + system.name
+r = check_system('inspect_clean')
+assert r.returncode == 1 and 'UNKNOWN ' + str(inspect) + ':4:' in r.stdout, (r.stdout, r.stderr)
+r = check_system('inspect_clean', inspect_option)
+assert r.returncode == 0 and 'reachable=2 findings=0' in r.stdout, (r.stdout, r.stderr)
+r = check_system('inspect_leak', inspect_option)
+assert r.returncode == 1 and 'MPI_Allreduce' in r.stdout, (r.stdout, r.stderr)
+assert 'EFFECT ' + str(system) + ':4:' in r.stdout and 'via ' + str(inspect) + ':5:' in r.stdout, r.stdout
+r = check_system('inspect_opaque', inspect_option)
+assert r.returncode == 1 and 'UNKNOWN ' + str(inspect) + ':6:' in r.stdout, (r.stdout, r.stderr)
+assert 'opaque/unparsed: system_incomplete' in r.stdout, r.stdout

@@ -6,6 +6,7 @@
 #include <clang/Tooling/CommonOptionsParser.h>
 #include <clang/Tooling/Tooling.h>
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/Path.h>
 #include <algorithm>
 #include <map>
 #include <queue>
@@ -19,6 +20,7 @@ using namespace clang::tooling;
 static llvm::cl::OptionCategory category("communication inventory");
 static llvm::cl::opt<bool> fail("fail-on-findings", llvm::cl::desc("Return 1 for reachable effects or unknown calls"), llvm::cl::cat(category));
 static llvm::cl::opt<bool> annotatedOnly("annotated-only", llvm::cl::desc("Seed only explicitly annotated local operators"), llvm::cl::cat(category));
+static llvm::cl::list<std::string> inspectHeaders("inspect-system-header", llvm::cl::desc("Also traverse definitions in this system header basename (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::desc("Also seed functions or lexical lambda names containing this string"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
 static llvm::cl::list<std::string> loopOwners("loop-owner", llvm::cl::desc("Review loops in matching coordinator functions for paths to blocking calls"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
@@ -127,8 +129,19 @@ public:
     template <class F>
     bool withFunction(FunctionDecl *f, F traverse)
     {
-        if (!f || !f->doesThisDeclarationHaveABody() || ctx.getSourceManager().isInSystemHeader(f->getLocation()))
+        if (!f || !f->doesThisDeclarationHaveABody())
             return true;
+        // Opt in to extra definitions, never to an allowlist of call names.
+        // Declarations without bodies remain opaque and their effects still fail.
+        const auto &sm = ctx.getSourceManager();
+        if (sm.isInSystemHeader(f->getLocation()))
+        {
+            if (inspectHeaders.empty())
+                return true;
+            const auto header = llvm::sys::path::filename(sm.getFilename(sm.getExpansionLoc(f->getLocation())));
+            if (header.empty() || std::find(inspectHeaders.begin(), inspectHeaders.end(), header) == inspectHeaders.end())
+                return true;
+        }
         auto prev = current;
         current = f;
         auto &node = graph[identity(f)];

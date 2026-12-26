@@ -178,3 +178,47 @@ and a cross-file violation. A pointer supplied as an ordinary argument
 to a function template or retrieved from a runtime callback list remains
 indirect. Strict mode rejects those unknown edges. Audit communication
 order and completion separately from the local call graph.
+
+## Strict host communication check
+
+The hosted full-test CI lane (level 2) runs the communication fixtures
+and checks one annotated Geom entry in the configured CPU build. The
+[assembler support predicate](../../../src/Geom/Transition/NativeMeshAssembler.cpp)
+decides whether each mesh needs a node relation. The
+[coordinator](../../../src/Geom/Transition/NodeSupports.hpp) owns the
+subsequent agreement and inverse exchange. The gate covers the predicate
+and reachable definitions only. Other annotations and CUDA remain under
+review. The solver and self-hosted test jobs need no LLVM development tools.
+
+Use the standalone tool build above and a native host build with
+`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. From the DNDSR root run
+
+```bash
+cmake --build workspace/runtime-check --target dnds-communication-check
+ctest --test-dir workspace/runtime-check -R '^communication_check_contracts$' --no-tests=error --output-on-failure
+python3 scripts/diagnostics/runtime_check/check_host.py --database build
+```
+
+The VS Code task **DNDSR: check host communication contract** runs the same
+Python command with `workspace/runtime-check/dnds-communication-check` and
+`build/compile_commands.json`. Point `--database` at the directory of your
+CPU compilation database. When a build uses the Open MPI compiler wrapper
+and its implicit MPI headers are absent from the recorded command, set
+`CPLUS_INCLUDE_PATH="$(mpicxx --showme:incdirs | tr ' ' ':')"` for that
+command. Clang also needs compatible OpenMP headers for OpenMP host builds.
+
+The gate requires exactly one compile command for the production source,
+the exact selected root and a zero-finding strict report. It prints
+reachable diagnostics and omits the separate `EFFECT-OWNER` inventory.
+For the complete advisory report run the checker directly without the
+root filter. A missing source, annotation, compiler command or parse is
+an error. No full-target or CUDA coverage follows from this small gate.
+
+By default, calls into unparsed system headers remain unknown.
+`--inspect-system-header=<basename>` adds the Clang definitions found
+in that header to the call graph. Repeat it for several headers. The gate
+uses `array` and `optional` for the libstdc++ accessors used by the
+predicate. This option grants no trust to function names. Calls into a
+definition still carry its effects, and missing downstream definitions
+still fail `--fail-on-findings`. Other library implementations and debug
+assertion policies can expose additional calls and require review.
