@@ -607,16 +607,21 @@ namespace DNDS::Geom::TreeOverset
             if (decision.action == PartitionAction::Repartition)
             {
                 counters.changedCuts = tree.Directory().Cuts() != proposal.Cuts();
+                std::vector<std::vector<int>> targets(foreground.size());
+                std::vector<NativeMigrationInput> requests;
+                context->LocalStage([&]
+                                    {
+                    for(size_t body=0;body<foreground.size();++body)
+                    {
+                        if(snapshots[body]) targets[body]=NativeForegroundTargets(proposal,*snapshots[body]);
+                        requests.push_back({body,foreground[body].mesh,foreground[body].fields,targets[body]});
+                    } });
+                auto migrated = PrepareNativeMigrations(context, requests, {}, settings.ghostLayers);
                 for (size_t body = 0; body < foreground.size(); ++body)
                 {
-                    std::vector<int> targets;
-                    context->LocalStage([&]
-                                        { if (snapshots[body]) targets = NativeForegroundTargets(proposal, *snapshots[body]); });
-                    auto next = PrepareNativeMigration(context, body, foreground[body].mesh, foreground[body].fields,
-                                                       targets, {}, settings.ghostLayers);
-                    foreground[body].mesh = std::move(next.mesh);
-                    foreground[body].fields = std::move(next.fields);
-                    counters.migratedForegroundCells += next.movedCells;
+                    foreground[body].mesh = std::move(migrated[body].mesh);
+                    foreground[body].fields = std::move(migrated[body].fields);
+                    counters.migratedForegroundCells += migrated[body].movedCells;
                 }
                 solid = proposal.MigrateSolid(&counters.solidMigration);
                 tree = tree.Repartition(proposal.Cuts(), &backgroundRoute, &counters.backgroundMigration);

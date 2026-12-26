@@ -150,13 +150,19 @@ namespace DNDS::Cauchy
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
         };
-        if (_config.TreeOverset())
-            for (index i = 0; i < _placement.DomainNumber(); ++i)
-                Geom::TreeOverset::RunForegroundDomain(_placement.ControlContext(), _placement.DomainRank(i) >= 0, [&]
-                                                       { prepareDomain(i); }, "another overset rank rejected the domain input");
-        else
-            for (auto i : _placement.LocalDomains())
+        Geom::TreeOverset::PreparationFailures ingress;
+        for (auto i : _placement.LocalDomains())
+        {
+            try
+            {
                 prepareDomain(i);
+            }
+            catch (...)
+            {
+                ingress.Record();
+            }
+        }
+        ingress.Agree(_placement.ControlContext(), "another rank rejected the domain input");
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
         for (auto iDomain : _placement.LocalDomains())
         {

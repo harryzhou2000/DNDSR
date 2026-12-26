@@ -62,7 +62,7 @@ namespace DNDS::Cauchy
         std::optional<PreparedDomainGeometry> Sized(const SimulationConfig &config, const DomainPlacement &placement, index bg)
         {
             using Tree = DT::DistributedDyadicTree<dim>;
-            using Geom::TreeOverset::RunForegroundDomain;
+            using Geom::TreeOverset::PreparationFailures;
             const auto &group = *config.TreeOverset();
             const auto &cart = config.Domains().at(bg).settings.mesh.cartesian;
             const auto initial = InitialBackgroundSizing(config, bg, 0);
@@ -83,22 +83,31 @@ namespace DNDS::Cauchy
                 for (int s : {2 * i, 2 * i + 1})
                     zones[s] = periodic.enabled[i] ? 0 : initial.boundaryZones[s];
             }
-            RunForegroundDomain(context, member, [&]
-                                {
-                const auto bgContext=placement.Context(bg);
-                auto base=CT::BuildStaticMesh<dim>(initial,bgContext,{},std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP")!=nullptr);
-                bgContext->Preflight(base.solid.Faces().NumActiveOwned()==base.space.Cells().NumOwned(),
-                                     "sized background requires initially fluid cells");
-                keys=base.space.Mesh().Topology().OwnedKeys();
-                if(!cart.meshSizeSources.empty())
+            PreparationFailures baseFailure;
+            if (member)
+                try
                 {
-                    CT::PreparedMeshSizing passive(dim,cart,bgContext);
-                    size->owned=passive.Contributions(ForegroundSourceMotion(config,0,group.motionInterval));
-                } }, "BG construction or passive source failed");
+                    const auto bgContext = placement.Context(bg);
+                    auto base = CT::BuildStaticMesh<dim>(initial, bgContext, {}, std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr);
+                    bgContext->Preflight(base.solid.Faces().NumActiveOwned() == base.space.Cells().NumOwned(),
+                                         "sized background requires initially fluid cells");
+                    keys = base.space.Mesh().Topology().OwnedKeys();
+                    if (!cart.meshSizeSources.empty())
+                    {
+                        CT::PreparedMeshSizing passive(dim, cart, bgContext);
+                        size->owned = passive.Contributions(ForegroundSourceMotion(config, 0, group.motionInterval));
+                    }
+                }
+                catch (...)
+                {
+                    baseFailure.Record();
+                }
+            baseFailure.Agree(context, "BG construction or passive source failed");
             const auto ordering = cart.ordering == "morton" ? DT::SfcOrdering::Morton : DT::SfcOrdering::Hilbert;
             auto tree = Tree::FromOwnedArray(context, cart.height, ordering, std::move(keys));
             if (size)
             {
+                PreparationFailures sizeFailures;
                 for (size_t b = 0; b < size->foreground.size(); ++b)
                 {
                     const auto &body = group.foreground[b];
@@ -107,27 +116,34 @@ namespace DNDS::Cauchy
                                                     { return d.placement.name == body.domain; });
                     DNDS_check_throw_info(found != domains.end(), "unknown sizing foreground");
                     const index id = found - domains.begin();
-                    RunForegroundDomain(context, placement.DomainRank(id) >= 0, [&]
-                                        {
-                        const auto fgContext=placement.Context(id);
-                        DomainSetupTimings timings;
-                        auto mesh=ReadDomainMesh(*found,MPIInfo(fgContext->Communicator()),fgContext,timings,{});
-                        auto field=size->foreground[b].cellField.empty() ? nullptr :
-                            CT::PrepareMaterialSize(*mesh,body.sizeField,body.averageMinPasses);
-                        CT::MeshSizeSource spec;
-                        spec.multiplier=body.sizeMultiplier;
-                        spec.cellSize=field.get();
-                        spec.padding=Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
-                            group.motionInterval>0 ? body.displacement : 0);
-                        if(group.motionInterval>0)spec.pose=MaterialMotion(found->settings.motion,dim,0,0,0).pose;
-                        const auto start=size->owned.size();
-                        CT::AppendNativeSizeContributions(size->owned,*mesh,spec);
-                        for(size_t i=start;i<size->owned.size();++i)
+                    if (placement.DomainRank(id) >= 0)
+                        try
                         {
-                            size->owned[i].requireContained=true;
-                            size->owned[i].source=int(b);
-                        } }, "failed to prepare material FG size");
+                            const auto fgContext = placement.Context(id);
+                            DomainSetupTimings timings;
+                            auto mesh = ReadDomainMesh(*found, MPIInfo(fgContext->Communicator()), fgContext, timings, {});
+                            auto field = size->foreground[b].cellField.empty() ? nullptr : CT::PrepareMaterialSize(*mesh, body.sizeField, body.averageMinPasses);
+                            CT::MeshSizeSource spec;
+                            spec.multiplier = body.sizeMultiplier;
+                            spec.cellSize = field.get();
+                            spec.padding = Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
+                                                                                       group.motionInterval > 0 ? body.displacement : 0);
+                            if (group.motionInterval > 0)
+                                spec.pose = MaterialMotion(found->settings.motion, dim, 0, 0, 0).pose;
+                            const auto start = size->owned.size();
+                            CT::AppendNativeSizeContributions(size->owned, *mesh, spec);
+                            for (size_t i = start; i < size->owned.size(); ++i)
+                            {
+                                size->owned[i].requireContained = true;
+                                size->owned[i].source = int(b);
+                            }
+                        }
+                        catch (...)
+                        {
+                            sizeFailures.Record();
+                        }
                 }
+                sizeFailures.Agree(context, "failed to prepare material FG size");
                 auto &options = size->settings;
                 options.allowCoarsening = false;
                 options.redistributeRefinement = true;
@@ -141,11 +157,19 @@ namespace DNDS::Cauchy
             }
             std::optional<PreparedDomainGeometry> result;
             context->Preflight(member || !tree.OwnedCount(), "sized tree has leaves outside the BG");
-            RunForegroundDomain(context, member, [&]
-                                {
-                auto finalTree=Tree::FromOwnedArray(placement.Context(bg),cart.height,ordering,tree.OwnedKeys());
-                auto space=CT::CartesianCellSpace<dim>::Build(CT::CartesianTreeMesh<dim>::Build(std::move(finalTree),root,nullptr,zones,periodic));
-                result.emplace(space,CT::CartesianSolidMask<dim>::Prepare(space,{})); }, "failed to restore sized tree domain order");
+            PreparationFailures finalFailure;
+            if (member)
+                try
+                {
+                    auto finalTree = Tree::FromOwnedArray(placement.Context(bg), cart.height, ordering, tree.OwnedKeys());
+                    auto space = CT::CartesianCellSpace<dim>::Build(CT::CartesianTreeMesh<dim>::Build(std::move(finalTree), root, nullptr, zones, periodic));
+                    result.emplace(space, CT::CartesianSolidMask<dim>::Prepare(space, {}));
+                }
+                catch (...)
+                {
+                    finalFailure.Record();
+                }
+            finalFailure.Agree(context, "failed to restore sized tree domain order");
             return result;
         }
     }

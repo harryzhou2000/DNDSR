@@ -201,10 +201,18 @@ namespace DNDS::Cauchy
             void AddPassive(const SimulationConfig &config, real begin, real end, O::BackgroundSizeUpdate &size) const
             {
                 size.settings.construction.eligibleRanks = backgroundRanks;
-                O::RunForegroundDomain(context, bool(passive), [&]
-                                       {
-                    const auto caps=passive->Contributions(ForegroundSourceMotion(config,begin,end));
-                    size.owned.insert(size.owned.end(),caps.begin(),caps.end()); }, "another BG rank rejected passive sizing");
+                O::PreparationFailures passiveFailure;
+                if (bool(passive))
+                    try
+                    {
+                        const auto caps = passive->Contributions(ForegroundSourceMotion(config, begin, end));
+                        size.owned.insert(size.owned.end(), caps.begin(), caps.end());
+                    }
+                    catch (...)
+                    {
+                        passiveFailure.Record();
+                    }
+                passiveFailure.Agree(context, "another BG rank rejected passive sizing");
             }
             using Coverage = Geom::WallDistanceSampling::Coverage;
             std::shared_ptr<std::optional<Coverage>> distanceCoverage = std::make_shared<std::optional<Coverage>>();
@@ -584,46 +592,53 @@ namespace DNDS::Cauchy
                         if (epoch.Foreground()[b].mesh)
                             sources[ids[b]] = PreparedDomainGeometry(epoch.Foreground()[b].mesh)
                                 .WithActivity(*active.Foreground()[b], farZones[b].front()); });
-                O::RunForegroundDomain(context, bool(bg), [&]
-                                       {
-                    const auto domainContext = bg->space.Mesh().Topology().Context();
-                    if (diagnostics.repartitioned || counters.adapted)
+                O::PreparationFailures projectionFailure;
+                if (bool(bg))
+                    try
                     {
-                        auto replacement = Tree::FromOwnedArray(domainContext, epoch.Background().Topology().Topology().Height(), epoch.Background().Topology().Codec().Ordering(),
-                                                                epoch.Background().Topology().OwnedKeys());
-                        const auto space = CT::CartesianCellSpace<dim>::Build(bg->space.Mesh().Rebuilt(std::move(replacement)));
-                        bg = CartesianDomainSource<dim>{space, CT::CartesianSolidMask<dim>::Prepare(space, {})};
-                    }
-                    std::vector<uint8_t> mask(bg->space.Cells().NumOwned());
-                    const auto activity = active.Background().AcquireRead();
-                    const auto original = activity.HostView();
-                    domainContext->LocalStage([&]
-                    {
+                        const auto domainContext = bg->space.Mesh().Topology().Context();
+                        if (diagnostics.repartitioned || counters.adapted)
+                        {
+                            auto replacement = Tree::FromOwnedArray(domainContext, epoch.Background().Topology().Topology().Height(), epoch.Background().Topology().Codec().Ordering(),
+                                                                    epoch.Background().Topology().OwnedKeys());
+                            const auto space = CT::CartesianCellSpace<dim>::Build(bg->space.Mesh().Rebuilt(std::move(replacement)));
+                            bg = CartesianDomainSource<dim>{space, CT::CartesianSolidMask<dim>::Prepare(space, {})};
+                        }
+                        std::vector<uint8_t> mask(bg->space.Cells().NumOwned());
+                        const auto activity = active.Background().AcquireRead();
+                        const auto original = activity.HostView();
+                        domainContext->LocalStage([&]
+                                                  {
                         DNDS_check_throw_info(original.ownedCells == index(mask.size()), "background placement changed");
                         for (index cell = 0; cell < original.ownedCells; ++cell)
                         {
                             DNDS_check_throw_info(bg->space.Mesh().Topology().OwnedNode(cell) == epoch.Background().Topology().OwnedNode(cell),
                                                   "background SFC order changed");
                             mask[cell] = original.IsActive(cell);
-                        }
-                    });
-                    O::InactiveBoundaryPolicy policy;
-                    policy.kind = O::InactiveBoundaryPolicy::Kind::Classified;
-                    policy.identity = 1;
-                    policy.oversetZone = group.interfaceZone;
-                    policy.physicalZone = [&](index, index face, index) { return bgZones.at(face); };
-                    const auto &mesh = bg->space.Mesh();
-                    const auto read = mesh.AcquireRead();
-                    auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(),
-                        std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
-                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls)
-                        .WithActivity(std::move(projection), group.interfaceZone, epoch.Masks().BackgroundAge())
-                        .PrepareNumericalSpace();
-                    sources[background]->VisitSource([&](const auto &source)
-                    {
+                        } });
+                        O::InactiveBoundaryPolicy policy;
+                        policy.kind = O::InactiveBoundaryPolicy::Kind::Classified;
+                        policy.identity = 1;
+                        policy.oversetZone = group.interfaceZone;
+                        policy.physicalZone = [&](index, index face, index)
+                        { return bgZones.at(face); };
+                        const auto &mesh = bg->space.Mesh();
+                        const auto read = mesh.AcquireRead();
+                        auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(), std::move(mask), {}, mesh.Publication(), active.Publication(), [active]
+                                                                      { active.Validate(); }, policy);
+                        sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls)
+                                                  .WithActivity(std::move(projection), group.interfaceZone, epoch.Masks().BackgroundAge())
+                                                  .PrepareNumericalSpace();
+                        sources[background]->VisitSource([&](const auto &source)
+                                                         {
                         if constexpr (std::is_same_v<std::decay_t<decltype(source)>, CartesianDomainSource<dim>>)
-                            bg->numbering = source.numbering;
-                    }); }, "background active topology failed on a domain member");
+                            bg->numbering = source.numbering; });
+                    }
+                    catch (...)
+                    {
+                        projectionFailure.Record();
+                    }
+                projectionFailure.Agree(context, "background active topology failed on a domain member");
 
                 auto result = Connect(placement, frame, acceptedTime, plan, lanes);
                 for (auto id : ids)
@@ -766,20 +781,28 @@ namespace DNDS::Cauchy
             std::vector<O::MaterialCell> solid;
             std::vector<std::vector<int32_t>> farZones;
             std::vector<O::BodyMotion> stationary(bodies);
+            O::PreparationFailures wallFailures;
             for (size_t b = 0; b < bodies; ++b)
             {
                 const auto &body = group.foreground[b];
                 const auto &source = sources[ids[b]];
-                O::RunForegroundDomain(context, bool(source), [&]
-                                       {
-                                           auto mesh = source->UnstructuredOwner();
-                                           auto nodal = PrepareWallFields(*mesh,dim,body,config.Domains()[ids[b]].settings);
-                                           foreground[b] = PrepareForeground(std::move(mesh), dim, body, uint32_t(b), solid,std::move(nodal)); }, "another foreground failed geometry preparation");
+                if (source)
+                    try
+                    {
+                        auto mesh = source->UnstructuredOwner();
+                        auto nodal = PrepareWallFields(*mesh, dim, body, config.Domains()[ids[b]].settings);
+                        foreground[b] = PrepareForeground(std::move(mesh), dim, body, uint32_t(b), solid, std::move(nodal));
+                    }
+                    catch (...)
+                    {
+                        wallFailures.Record();
+                    }
                 farZones.emplace_back(body.farZones.begin(), body.farZones.end());
                 stationary[b].path.dimension = dim;
                 std::copy_n(description.root.origin.begin(), dim, stationary[b].path.center.data());
                 stationary[b].referenceRadius = 2 * description.root.side;
             }
+            wallFailures.Agree(context, "another foreground failed geometry preparation");
             O::OversetSettings settings;
             settings.backgroundZones.assign(description.zones.begin(), description.zones.end());
             std::copy_n(description.periodic.begin(), dim, settings.backgroundPeriodic.begin());
@@ -809,10 +832,18 @@ namespace DNDS::Cauchy
             const auto &cart = config.Domains()[background].settings.mesh.cartesian;
             if (!cart.meshSizeSources.empty())
             {
-                O::RunForegroundDomain(context, bool(bg), [&]
-                                       {
-                    owner->passive=std::make_shared<CT::PreparedMeshSizing>(dim,cart,bg->space.Mesh().Topology().Context());
-                    owner->materialRevision=owner->passive->Revision(); }, "failed to read passive BG sizing");
+                O::PreparationFailures readFailure;
+                if (bool(bg))
+                    try
+                    {
+                        owner->passive = std::make_shared<CT::PreparedMeshSizing>(dim, cart, bg->space.Mesh().Topology().Context());
+                        owner->materialRevision = owner->passive->Revision();
+                    }
+                    catch (...)
+                    {
+                        readFailure.Record();
+                    }
+                readFailure.Agree(context, "failed to read passive BG sizing");
                 const auto comm = context->Communicator();
                 uint64_t length = owner->materialRevision.size();
                 MPI_Bcast(&length, 1, MPI_UINT64_T, 0, comm);

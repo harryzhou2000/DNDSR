@@ -9,28 +9,27 @@
 
 namespace DNDS::Geom::TreeOverset
 {
-    /// All coupling ranks enter. Members run their domain collectives first.
-    /// Only local exception propagation belongs inside the final coupling vote.
-    template <class F>
-    void RunForegroundDomain(const std::shared_ptr<Runtime::CommunicationContext> &coupling,
-                             bool member, F &&action, const char *message)
+    /// Retain the first failure while completing every other scheduled
+    /// membership. Each independent operation must already have coordinated
+    /// failure within its own group. Call Agree once at the common boundary,
+    /// even on a rank with no participating groups. No communication occurs
+    /// when an error is recorded.
+    class PreparationFailures final
     {
-        std::exception_ptr failure;
-        try
+        std::exception_ptr _failure;
+
+    public:
+        void Record()
         {
-            if (member)
-                action();
+            if (!_failure)
+                _failure = std::current_exception();
         }
-        catch (...)
+        void Agree(const std::shared_ptr<Runtime::CommunicationContext> &coupling, const char *message) const
         {
-            failure = std::current_exception();
+            coupling->LocalStage([&]
+                                 { if(_failure) std::rethrow_exception(_failure); }, message);
         }
-        coupling->LocalStage([&]
-                             {
-                                 if (failure)
-                                     std::rethrow_exception(failure); },
-                             message);
-    }
+    };
 
     /// CPU fields attached to one native FG. This is a typed registration
     /// catalog over EntityField, not a replacement Array/storage facility.
@@ -146,6 +145,20 @@ namespace DNDS::Geom::TreeOverset
         std::vector<int> domainToCoupling;
         uint64_t movedCells = 0;
     };
+
+    /// Rows are in the same body order on every control rank. A nonmember
+    /// contributes a null source, no fields and no targets for that slot.
+    struct NativeMigrationInput
+    {
+        uint64_t body;
+        std::shared_ptr<UnstructuredMesh> source;
+        const NativeFieldBundle &fields;
+        const std::vector<int> &targets;
+    };
+    std::vector<NativeMigrationResult> PrepareNativeMigrations(
+        const std::shared_ptr<Runtime::CommunicationContext> &coupling,
+        const std::vector<NativeMigrationInput> &inputs,
+        const std::function<void(const char *)> &checkpoint = {}, int ghostLayers = 1);
 
     /// Agree the body communicator membership before entering domain-only
     /// collectives. Returns the domain-to-coupling map on every coupling rank.

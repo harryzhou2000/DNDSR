@@ -435,6 +435,60 @@ TEST_CASE("SFC redistribution preserves live foreground transfers on the shared 
     }
 }
 
+TEST_CASE("A failed first migration still serves overlapping and disjoint memberships")
+{
+    if (world.size < 2)
+        return;
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm comm[2] = {MPI_COMM_NULL, MPI_COMM_NULL};
+    for (bool overlap : {false, true})
+    {
+        const bool member[] = {world.rank == 0, world.rank == 1 || (overlap && world.rank == 0)};
+        for (int d = 0; d < 2; ++d)
+            MPI_Comm_split(world.comm, member[d] ? 0 : MPI_UNDEFINED, -world.rank, &comm[d]);
+        {
+            NativeFixture fixtures[2];
+            std::vector<int> targets[2];
+            std::vector<O::NativeMigrationInput> rows;
+            for (int d = 0; d < 2; ++d)
+            {
+                if (member[d])
+                {
+                    fixtures[d] = Fixture(DNDS::MPIInfo(comm[d]));
+                    targets[d].assign(size_t(fixtures[d].mesh->NumCell()), d);
+                }
+                rows.push_back({uint64_t(7 + d), fixtures[d].mesh, fixtures[d].fields, targets[d]});
+            }
+            int attempts = 0;
+            CHECK_THROWS(O::PrepareNativeMigrations(coupling, rows, [&](const char *phase)
+                                                    {
+                if(std::string(phase)=="reordered")
+                {
+                    ++attempts;
+                    DNDS_check_throw_info(world.rank!=0 || attempts!=1,"injected first group failure");
+                } }));
+            CHECK(attempts == int(member[0]) + int(member[1]));
+            auto output = O::PrepareNativeMigrations(coupling, rows);
+            REQUIRE(output.size() == 2);
+            CHECK(output[0].domainToCoupling == std::vector<int>{0});
+            const std::vector<int> expected = overlap ? std::vector<int>{1, 0} : std::vector<int>{1};
+            CHECK(output[1].domainToCoupling == expected);
+            for (int d = 0; d < 2; ++d)
+            {
+                CHECK(bool(output[d].mesh) == member[d]);
+                if (member[d])
+                {
+                    CheckFields(fixtures[d]);
+                    CheckFields({output[d].mesh, output[d].fields});
+                }
+            }
+        }
+        for (auto &group : comm)
+            if (group != MPI_COMM_NULL)
+                MPI_Comm_free(&group);
+    }
+}
+
 TEST_CASE("Native FG migration handles reversed subcommunicators and coherent rejection without source publication")
 {
     const bool member = world.size == 1 || world.rank < world.size - 1;
