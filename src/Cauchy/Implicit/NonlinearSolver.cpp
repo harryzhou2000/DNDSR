@@ -1,6 +1,9 @@
 #include "Cauchy/Implicit/ScalarPressureControl.hpp"
 #include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
-#include "Cauchy/Implicit/NonlinearSolver.hpp"
+#include "Cauchy/Implicit/NonlinearPreparation.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
@@ -140,13 +143,13 @@ namespace DNDS::Cauchy
              std::shared_ptr<FiniteVolume::ReconstructionState> reconstructionState,
              std::shared_ptr<FiniteVolume::Workspace> work,
              R::EagerEngine &executor, R::ExecutionStream lane, const DomainSettings &controls, ImplicitSettings implicit,
-             std::optional<Physics::Chemistry::ChemicalWorkerPool> pool)
+             std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, std::optional<R::Array<real>> scale)
             : discrete(fv), reconstruction(std::move(reconstructionState)), workspace(std::move(work)), stream(std::move(lane)), settings(std::move(implicit)),
               mpi(fv.Metrics().Communicator()), binding(state), spatial(EquationDofOperations::NewVector(state)),
               defect(EquationDofOperations::NewVector(state)), candidate(EquationDofOperations::NewVector(state)),
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
-              operators(fv.Metrics(), admissibility, stream.Context(), PreparePseudoTimeScale(fv, stream.Context()),
+              operators(fv.Metrics(), admissibility, stream.Context(), std::move(scale),
                         fv.WallFunctionConstraintMasks()),
               problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
@@ -474,50 +477,52 @@ namespace DNDS::Cauchy
                                                              state.ComponentNumber(), flowFirst);
         }
 
-        static std::shared_ptr<Data> Create(
+        static std::string ValidateSetup(
             const FiniteVolume &discrete, EquationDofs &state,
             std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction,
-            std::shared_ptr<FiniteVolume::Workspace> workspace, Runtime::EagerEngine &engine, Runtime::ExecutionStream stream,
+            std::shared_ptr<FiniteVolume::Workspace> workspace, Runtime::ExecutionStream stream,
             const DomainSettings &settings, const Algebra::ComponentSelection &residualSelection,
             std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-            std::shared_ptr<const real> pressureGauge)
+            ImplicitSettings &implicit)
         {
-            const MPIInfo mpi(discrete.Metrics().Communicator());
-            ImplicitSettings implicit = settings.implicit;
+            implicit = settings.implicit;
             std::string serialized;
-            MPI::LocalStage(mpi, [&]
-                            {
-                implicit.residualComponents.clear();
-                index ordinal = 0;
-                for (const auto &block : state.Schema().blocks)
-                    for (const auto &component : block.components)
-                    {
-                        if (!residualSelection.All() && residualSelection.Includes(ordinal))
-                            implicit.residualComponents.push_back(block.name + "." + component.name);
-                        ++ordinal;
-                    }
-                DNDS_check_throw_info(residualSelection.All() || residualSelection.Indices().back() < state.ComponentNumber(), "equation residual selection exceeds its dimension");
-                implicit.ValidateComponents(state.ComponentNumber());
-                settings.numerics.ValidatePositivity();
-                DNDS_check_throw_info(reconstruction && workspace && (!implicit.roeDissipation || discrete.HasRoeJacobianKernel(*workspace)),
-                                      "equation nonlinear Roe profile is not connected yet");
-                DNDS_check_throw_info(!implicit.requireConvergedReconstruction || settings.numerics.reconstruction != "variational" || settings.numerics.reconstructionTolerance > 0,
-                                      "strict implicit VR acceptance requires a positive reconstructionTolerance");
-                DNDS_check_throw_info(reconstruction && workspace && stream.Context().device == state.Device() && discrete.Device() == state.Device(),
-                                      "equation implicit stage needs matching reconstruction, workspace and stream placement");
-                stream.Record().WaitHost();
-                state.RequireSchema(discrete.Equation().Schema());
-                discrete.ValidateWorkspace(state, *workspace);
-                DNDS_check_throw_info(state.Space().Same(discrete.Metrics().Space()) && discrete.Equation().HasMixture() == bool(workers), "equation nonlinear space/worker backend differs");
-                serialized = Json{{"implicit", implicit}, {"numerics", settings.numerics}, {"execution", settings.execution}}.dump();
-                DNDS_check_throw_info(serialized.size() <= size_t(INT_MAX), "equation implicit controls exceed MPI string range"); });
-            AgreeEquationBinding(state, mpi.comm);
-            NonlinearDetail::AgreeControls(mpi, serialized);
-            std::shared_ptr<Data> data;
-            MPI::LocalStage(mpi, [&]
-                            { data = std::make_shared<Data>(discrete, state, std::move(reconstruction), std::move(workspace), engine, std::move(stream), settings, std::move(implicit), std::move(workers)); });
-            MPI::LocalStage(mpi, [&]
-                            { data->ValidateMeans(state); });
+            implicit.residualComponents.clear();
+            index ordinal = 0;
+            for (const auto &block : state.Schema().blocks)
+                for (const auto &component : block.components)
+                {
+                    if (!residualSelection.All() && residualSelection.Includes(ordinal))
+                        implicit.residualComponents.push_back(block.name + "." + component.name);
+                    ++ordinal;
+                }
+            DNDS_check_throw_info(residualSelection.All() || residualSelection.Indices().back() < state.ComponentNumber(), "equation residual selection exceeds its dimension");
+            implicit.ValidateComponents(state.ComponentNumber());
+            settings.numerics.ValidatePositivity();
+            DNDS_check_throw_info(reconstruction && workspace && (!implicit.roeDissipation || discrete.HasRoeJacobianKernel(*workspace)),
+                                  "equation nonlinear Roe profile is not connected yet");
+            DNDS_check_throw_info(!implicit.requireConvergedReconstruction || settings.numerics.reconstruction != "variational" || settings.numerics.reconstructionTolerance > 0,
+                                  "strict implicit VR acceptance requires a positive reconstructionTolerance");
+            DNDS_check_throw_info(reconstruction && workspace && stream.Context().device == state.Device() && discrete.Device() == state.Device(),
+                                  "equation implicit stage needs matching reconstruction, workspace and stream placement");
+            stream.Record().WaitHost();
+            state.RequireSchema(discrete.Equation().Schema());
+            discrete.ValidateWorkspace(state, *workspace);
+            DNDS_check_throw_info(state.Space().Same(discrete.Metrics().Space()) && discrete.Equation().HasMixture() == bool(workers), "equation nonlinear space/worker backend differs");
+            serialized = Json{{"implicit", implicit}, {"numerics", settings.numerics}, {"execution", settings.execution}}.dump();
+            DNDS_check_throw_info(serialized.size() <= size_t(INT_MAX), "equation implicit controls exceed MPI string range");
+            return serialized;
+        }
+        void AttachExecution(DomainExecutionContext context, const DomainSettings &controls)
+        {
+            if (!controls.rankLocalLinear && !controls.implicit.immediateNumericalChecks && controls.implicit.linear.method == "jacobi" &&
+                controls.implicit.linear.stopping == "fixedCount" && !controls.implicit.multigrid.levels && !positivity)
+                checks = context.NonlinearChecks();
+            executionOwner.emplace(std::move(context));
+        }
+        static void AttachPressure(const std::shared_ptr<Data> &data, const FiniteVolume &discrete, EquationDofs &state,
+                                   const DomainSettings &settings, R::EagerEngine &engine, std::shared_ptr<const real> pressureGauge)
+        {
             if (discrete.Equation().IsACM() && !settings.connectedPressure && !discrete.HasPressureBoundary() && !discrete.HasInterfaces())
             {
                 data->pressureControl.emplace(discrete);
@@ -530,9 +535,95 @@ namespace DNDS::Cauchy
                 }
                 data->pressureGauge = std::move(pressureGauge);
             }
+        }
+        static std::shared_ptr<Data> Create(
+            const FiniteVolume &discrete, EquationDofs &state,
+            std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction,
+            std::shared_ptr<FiniteVolume::Workspace> workspace, Runtime::EagerEngine &engine, Runtime::ExecutionStream stream,
+            const DomainSettings &settings, const Algebra::ComponentSelection &residualSelection,
+            std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
+            std::shared_ptr<const real> pressureGauge)
+        {
+            const MPIInfo mpi(discrete.Metrics().Communicator());
+            ImplicitSettings implicit;
+            std::string serialized;
+            MPI::LocalStage(mpi, [&]
+                            { serialized = ValidateSetup(discrete, state, reconstruction, workspace, stream, settings, residualSelection, workers, implicit); });
+            AgreeEquationBinding(state, mpi.comm);
+            NonlinearDetail::AgreeControls(mpi, serialized);
+            auto scale = PreparePseudoTimeScale(discrete, stream.Context());
+            std::shared_ptr<Data> data;
+            MPI::LocalStage(mpi, [&]
+                            {
+                data=std::make_shared<Data>(discrete,state,std::move(reconstruction),std::move(workspace),engine,std::move(stream),
+                                            settings,std::move(implicit),std::move(workers),std::move(scale));
+                data->ValidateMeans(state); });
+            AttachPressure(data, discrete, state, settings, engine, std::move(pressureGauge));
             return data;
         }
     };
+
+    std::vector<std::unique_ptr<NonlinearSolver>> NonlinearPreparation::Build(
+        const std::shared_ptr<R::CommunicationContext> &control, RankExecution &rank, const std::vector<std::optional<Input>> &inputs)
+    {
+        using Data = NonlinearSolver::Data;
+        const MPIInfo mpi(control->Communicator());
+        std::vector<MPI::GroupDescription> descriptions;
+        std::vector<std::optional<PseudoTimeInput>> smoothing;
+        std::vector<std::optional<ImplicitSettings>> controls;
+        std::vector<std::unique_ptr<NonlinearSolver>> result;
+        std::vector<size_t> members, independent;
+        // Slot count and memberships are inherited from the controller.
+        // Never start a conditional provider before admitting every member.
+        MPI::LocalStage(mpi, [&]
+                        {
+            descriptions.resize(inputs.size());
+            smoothing.resize(inputs.size());
+            controls.resize(inputs.size());
+            result.resize(inputs.size());
+            for(size_t k=0;k<inputs.size();++k)
+                if(const auto &request=inputs[k])
+                {
+                    const auto &input=*request;
+                    DNDS_check_throw_info(input.context.Rank().get()==&rank,"implicit setup received another rank engine");
+                    const auto &fv=input.plan;
+                    const MPIInfo group(fv.Metrics().Communicator());
+                    const auto description=Data::ValidateSetup(fv,input.state,input.reconstruction,input.workspace,input.context.ComputeStream(),
+                        input.settings,input.residual,input.context.ChemicalWorkers(),controls[k].emplace());
+                    descriptions[k]={group.size,group.rank==0,Json{MPI::ControlRanks(group.comm,group.size,mpi.comm),
+                        input.settings.rankLocalLinear, input.settings.connectedPressure, bool(input.pressureGauge),
+                        EquationBindingDescriptor(input.state,description)}.dump()};
+                    smoothing[k].emplace(PseudoTimeInput{fv});
+                    members.push_back(k);
+                    if(!input.settings.rankLocalLinear) independent.push_back(k);
+                } }, "another rank rejected implicit solver inputs");
+        MPI::AgreeGroupDescriptions(mpi, descriptions);
+        auto scales = PreparePseudoTimeScales(*control, rank, smoothing);
+        MPI::LocalStage(mpi, [&]
+                        {
+            for(auto k:members)
+            {
+                const auto &input=*inputs[k];
+                auto data=std::make_shared<Data>(input.plan,input.state,input.reconstruction,input.workspace,
+                    rank.Engine(),input.context.ComputeStream(),input.settings,std::move(*controls[k]),input.context.ChemicalWorkers(),std::move(scales[k]));
+                data->ValidateMeans(input.state);
+                // Domain initialization computes scalar targets in the
+                // packed pressure round. Connected gauges are bound later.
+                if(input.plan.Equation().IsACM() && !input.settings.connectedPressure && !input.plan.HasPressureBoundary() && !input.plan.HasInterfaces())
+                {
+                    DNDS_check_throw_info(input.pressureGauge,"missing admitted ACM pressure target");
+                    data->pressureControl.emplace(input.plan);
+                    data->pressureGauge=input.pressureGauge;
+                }
+                data->AttachExecution(input.context,input.settings);
+                result[k].reset(new NonlinearSolver(std::move(data)));
+            } }, "implicit allocation or initial mean validation failed on another rank");
+        // Combined rank systems build their linear operator only after all
+        // domains have joined. Independent linear providers own setup here.
+        Geom::Setup::PrepareGroups(control, independent, [&](size_t k)
+                                   { result[k]->_data->PrepareLinear(inputs[k]->state, inputs[k]->settings.execution.overlap); }, "independent linear provider failed on another rank");
+        return result;
+    }
 
     NonlinearSolver::NonlinearSolver(const FiniteVolume &discrete, EquationDofs &state,
                                      std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction,
@@ -559,10 +650,7 @@ namespace DNDS::Cauchy
                              context.Engine(), context.ComputeStream(), settings, residualSelection,
                              context.ChemicalWorkers(), std::move(pressureGauge)))
     {
-        if (!settings.rankLocalLinear && !settings.implicit.immediateNumericalChecks && settings.implicit.linear.method == "jacobi" &&
-            settings.implicit.linear.stopping == "fixedCount" && !settings.implicit.multigrid.levels && !_data->positivity)
-            _data->checks = context.NonlinearChecks();
-        _data->executionOwner.emplace(std::move(context));
+        _data->AttachExecution(std::move(context), settings);
         if (!settings.rankLocalLinear)
             _data->PrepareLinear(state, settings.execution.overlap);
     }

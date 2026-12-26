@@ -1,6 +1,9 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/IO/OutputMeasurement.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -163,6 +166,109 @@ namespace DNDS::Cauchy
         AgreeJson(mpi, result->Root());
         return std::move(*result);
     }
+    void Simulation::RestoreCheckpointDonors(std::vector<std::optional<Domain::CheckpointCandidate>> &checkpoints,
+                                             real time, uint64_t step)
+    {
+        const auto checked = _placement.ControlContext();
+        const MPIInfo control(checked->Communicator());
+        const auto &members = _spatialBatch->LocalSlots();
+        const int sweeps = AcceptedTraceSweeps();
+        std::vector<InterfaceDomainInput> ports;
+        std::vector<std::vector<SpatialPreparation::Halo>> halos;
+        std::vector<std::optional<SpatialPreparation::Reconstruction>> traceRequests;
+        MPI::LocalStage(control, [&]
+                        {
+            ports.resize(_domains.size());
+            halos.resize(_domains.size());
+            if (sweeps)
+                traceRequests.resize(_domains.size());
+            for (auto id : members)
+            {
+                auto &domain = GetDomain(id);
+                auto &trial = domain._state.trial;
+                auto &guess = domain.CheckpointInput(*checkpoints[id]).equationGuess;
+                const auto &fv = domain.Discretization();
+                DNDS_check_throw_info(bool(guess) == bool(fv.PolynomialReconstruction()) &&
+                                          (!guess || guess->PhysicalFieldNumber() == trial.PhysicalFieldNumber()),
+                                      "incompatible variational checkpoint donor fields");
+                for (index field = 0; field < trial.PhysicalFieldNumber(); ++field)
+                {
+                    halos[id].push_back({fv, trial.PhysicalField(field)});
+                    if (guess)
+                        halos[id].push_back({fv, guess->PhysicalField(field)});
+                }
+                if (sweeps)
+                    traceRequests[id].emplace(SpatialPreparation::Reconstruction{fv, trial});
+            } });
+        _spatialBatch->ExchangeRestoredFields(*checked, SpatialPreparation::BindHalos(control, halos));
+
+        // The predictor samples the archived warm polynomial, or just the
+        // means on direct P1. It never samples the previous accepted state.
+        StateEpoch epoch;
+        epoch.acceptedStep = step;
+        const auto refresh = [&]
+        {
+            _interfaces->Refresh(ports, time, epoch);
+            MPI::LocalStage(control, [&]
+                            {
+                for (auto id : members)
+                    if (const auto input = _interfaces->Inputs(id))
+                        GetDomain(id).BindInterfaceInputs(*input); });
+        };
+        MPI::LocalStage(control, [&]
+                        {
+            for (auto id : members)
+            {
+                auto &domain = GetDomain(id);
+                auto &trial = domain._state.trial;
+                const auto &guess = domain.CheckpointInput(*checkpoints[id]).equationGuess;
+                const auto &fv = domain.Discretization();
+                ports[id].values = guess ? fv.PublishVariationalInterfaceDonor(trial, *guess)
+                                         : fv.PublishInterfaceDonor(trial, *domain._state.reconstruction, *domain._execution.workspace, false);
+            } });
+        refresh();
+        if (!sweeps)
+            return;
+
+        // DITR and moving fitted handoff need accepted-time traces. The
+        // detached state survives all sweeps, leaving both the checkpoint
+        // candidate and the live warm start untouched if reservation fails.
+        const auto traces = SpatialPreparation::Reconstruct(control, traceRequests);
+        std::vector<SpatialInput> inputs;
+        MPI::LocalStage(control, [&]
+                        {
+            inputs.reserve(members.size());
+            for (auto id : members)
+            {
+                auto &domain = GetDomain(id);
+                const auto &candidate = domain.CheckpointInput(*checkpoints[id]);
+                const auto &fv = domain.Discretization();
+                if (candidate.equationGuess)
+                {
+                    const auto &history = candidate.limitedVRHistory;
+                    auto restore = fv.ReserveReconstructionRestore(
+                        traces[id], *candidate.equationGuess,
+                        history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{},
+                        false, _rank->Compute());
+                    restore.Commit();
+                }
+                inputs.push_back({fv, domain._state.trial, *traces[id], *domain._execution.workspace, time});
+            } });
+        for (int sweep = 0; sweep < sweeps; ++sweep)
+        {
+            ++epoch.couplingIteration;
+            _spatialBatch->PrepareRestoredDonors(*checked, inputs);
+            MPI::LocalStage(control, [&]
+                            {
+                for (size_t row = 0; row < inputs.size(); ++row)
+                {
+                    const auto &in = inputs[row];
+                    ports[members[row]].values = in.plan.PublishInterfaceDonor(in.state, in.reconstruction, in.work, true);
+                } });
+            refresh();
+        }
+    }
+
     void Simulation::ReadCheckpoint(const std::string &path, CheckpointLoadMode mode)
     {
         const OutputMeasurement reading("checkpoint_read");
@@ -257,15 +363,19 @@ namespace DNDS::Cauchy
         MPI::LocalStage(control, [&]
                         {
             DNDS_check_throw_info(std::isfinite(time) && time >= 0 && step >= 0, "invalid Cauchy simulation archive clock");
-            checkpoints.resize(_domains.size()); });
-        LocalDomains(_placement, [&](index iDomain)
-                     {
-            MPI::LocalStage(MPIInfo(_placement.Context(iDomain)->Communicator()), [&]
-                            { DNDS_check_throw_info(std::filesystem::is_regular_file(paths[iDomain]), "missing Cauchy domain checkpoint"); });
-            checkpoints[iDomain].emplace(GetDomain(iDomain).PrepareCheckpoint(paths[iDomain], _config.Root(), mode));
-            MPI::LocalStage(MPIInfo(_placement.Context(iDomain)->Communicator()), [&]
-                            { DNDS_check_throw_info(checkpoints[iDomain]->Time() == time && checkpoints[iDomain]->Epoch().acceptedStep == uint64_t(step),
-                                                    "domain checkpoint clock differs from its simulation manifest"); }); });
+            checkpoints.resize(_domains.size());
+            for (auto id : _spatialBatch->LocalSlots())
+                DNDS_check_throw_info(std::filesystem::is_regular_file(paths[id]), "missing Cauchy domain checkpoint: " + paths[id]); });
+
+        // Child HDF5 readers and persistent-ID import own their collective
+        // protocol. No rank enters a child before all paths are admitted.
+        for (auto id : _spatialBatch->LocalSlots())
+            checkpoints[id].emplace(GetDomain(id).PrepareCheckpoint(paths[id], _config.Root(), mode));
+        MPI::LocalStage(control, [&]
+                        {
+            for (auto id : _spatialBatch->LocalSlots())
+                DNDS_check_throw_info(checkpoints[id]->Time() == time && checkpoints[id]->Epoch().acceptedStep == uint64_t(step),
+                                      "domain checkpoint clock differs from its simulation manifest"); });
         if (internal && resume)
         {
             internalCheckpoint.emplace(GetDomain(0).PrepareInternalCheckpoint(path, _config.Root()));
@@ -275,35 +385,11 @@ namespace DNDS::Cauchy
         }
         std::unique_ptr<ConnectedPressureGauge> restoredGauge;
         if (_interfaces)
-        {
             restoredGauge = _pressureGauge->PrepareRestart(checkpoints, resume);
-            // Complete the restored donor halos on the domain communicator. The
-            // exchange is collective and must propagate failure directly.
-            std::vector<InterfaceDomainInput> ports;
-            MPI::LocalStage(control, [&]
-                            { ports.resize(_domains.size()); });
-            StateEpoch epoch;
-            epoch.acceptedStep = uint64_t(step);
-            const auto publish = [&](bool reconstructed)
-            {
-                LocalDomains(_placement, [&](index iDomain)
-                             {
-                    auto &domain = GetDomain(iDomain);
-                    auto &candidate = *checkpoints[iDomain];
-                    ports[iDomain] = {domain.PrepareCheckpointInterfaceDonor(candidate, reconstructed)}; });
-                _interfaces->Refresh(ports, time, epoch);
-                LocalDomains(_placement, [&](index iDomain)
-                             { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
-            };
-            publish(false);
-            for (int sweep = 0; sweep < AcceptedTraceSweeps(); ++sweep)
-            {
-                ++epoch.couplingIteration;
-                publish(true);
-            }
-        }
         try
         {
+            if (_interfaces)
+                RestoreCheckpointDonors(checkpoints, time, uint64_t(step));
             // All reservation work is local, including reconstruction writers.
             // This one control preflight prevents any domain from publishing if
             // another domain cannot reserve, without catching collective I/O.
@@ -313,7 +399,7 @@ namespace DNDS::Cauchy
         }
         catch (...)
         {
-            MPI::AbortIfSolverFailure("Cauchy checkpoint reservation failed");
+            MPI::AbortIfSolverFailure("Cauchy checkpoint donor preparation or reservation failed");
             // Reserved writers cancel without changing their generations.
             checkpoints.clear();
             if (_interfaces)

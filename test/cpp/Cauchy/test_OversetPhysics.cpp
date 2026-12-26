@@ -91,6 +91,20 @@ namespace
                 simulation.UpdateTreeOverset(request);
                 CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(simulation.GetOversetDiagnostics().prolongations, mpi.comm) > 0);
             }
+            if (config.Domains()[0].settings.numerics.riemann.dissipationMode == C::Riemann::DissipationMode::DES)
+            {
+                // SA shielding needs the same physical gradient route as SST.
+                // Probe the cold and reused CFL caches on both mesh generations.
+                auto time = config.Time();
+                time.dt = .005;
+                time.cfl = .001;
+                std::vector<C::PhysicalStepLimit> reports;
+                const auto first = simulation.SelectPhysicalStep(time, reports);
+                CHECK(first > 0);
+                CHECK(first < time.dt);
+                CHECK(simulation.SelectPhysicalStep(time, reports) == doctest::Approx(first).epsilon(1e-13));
+                CHECK(simulation.Step() == step);
+            }
             REQUIRE(simulation.Advance(.005).accepted);
             CHECK(simulation.Step() == step + 1);
             CHECK(simulation.RankLinearWork().solves > 0);

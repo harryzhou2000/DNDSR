@@ -465,6 +465,85 @@ TEST_CASE("Multi-domain BDF2 restart reserves every domain and redistributes by 
         RemoveCheckpoint(path);
     }
 }
+TEST_CASE("DITR checkpoint donors admit all children and retry a rejected dislocated publication")
+{
+    auto groups = Domains(true);
+    // Include both a distributed halo and an idle control rank at np >= 4.
+    if (mpi.size >= 4)
+    {
+        groups[0]["ranks"] = {2, 0};
+        groups[1]["ranks"] = {1};
+    }
+    C::Json input{
+        {"domains", groups},
+        {"time", {{"method", "ditr"}}},
+        {"defaults",
+         {{"initialPrimitive", {1, .1, .2, .03, 1}},
+          {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}},
+          {"boundaries", {{"101", {{"kind", "interface"}}}}},
+          {"implicit", {{"iterations", 3}, {"rejectUnconvergedStages", false}}},
+          {"numerics", {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"limiter", "none"}, {"positivity", false}, {"reconstructionIterations", 3}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}}},
+        {"interfaces", C::Json::array({{{"donor", "outer"}, {"receiver", "disk"}, {"donorZone", 101}, {"receiverZone", 101}, {"maxGap", .03}, {"refreshCadence", "nonlinearIteration"}},
+                                       {{"donor", "disk"}, {"receiver", "outer"}, {"donorZone", 101}, {"receiverZone", 101}, {"maxGap", .03}, {"refreshCadence", "nonlinearIteration"}}})}};
+    const auto factory = [](I id, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, id == 1, 8, 20); };
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto path = CheckpointPath("ditr-retry-");
+    C::Simulation reference(config, mpi.comm, factory);
+    REQUIRE(reference.Advance(1e-4).accepted);
+    reference.WriteCheckpoint(path, true);
+    C::Simulation retry(config, mpi.comm, factory);
+    const auto members = retry.Placement().LocalDomains();
+    std::array<uint64_t, 2> versions{};
+    for (auto id : members)
+        versions[id] = retry.GetDomain(id).Dofs().CoupledField().Owned().Version();
+
+    // Only disk ranks see the missing path. No other rank may start reading
+    // a child while they leave the restore, including idle control ranks.
+    std::filesystem::path child, saved;
+    DNDS::MPI::LocalStage(mpi, [&]
+                          {
+        if (mpi.rank == 0)
+        {
+            child = std::filesystem::directory_iterator(path + ".parts")->path() / "domain1.h5";
+            saved = child.string() + ".held";
+            std::filesystem::rename(child, saved);
+        } });
+    CHECK_THROWS(retry.ReadCheckpoint(path));
+    DNDS::MPI::LocalStage(mpi, [&]
+                          { if (mpi.rank == 0) std::filesystem::rename(saved, child); });
+    {
+        // This rejection occurs after the predictor and reconstructed trace.
+        std::optional<R::Array<double>::ReadLease> pin;
+        if (mpi.rank == 0)
+        {
+            auto &outer = retry.GetDomain(0);
+            pin.emplace(outer.Dofs().CoupledField().Owned().Read());
+            // Externally admitted restore errors are local and recoverable.
+            CHECK_THROWS(outer.Discretization().ReserveReconstructionRestore(nullptr, outer.Dofs(), {}, false));
+        }
+        CHECK_THROWS(retry.ReadCheckpoint(path));
+    }
+    CHECK(retry.Step() == 0);
+    CHECK(retry.Time() == 0);
+    for (auto id : members)
+        CHECK(retry.GetDomain(id).Dofs().CoupledField().Owned().Version() == versions[id]);
+
+    retry.ReadCheckpoint(path);
+    CHECK(retry.Step() == reference.Step());
+    CHECK(retry.Time() == reference.Time());
+    for (auto id : members)
+        CHECK(Values(retry.GetDomain(id)) == Values(reference.GetDomain(id)));
+    // Compare with a restore without the failed attempts. Both reconstructions
+    // must start from the archived warm state and the same accepted packets.
+    reference.ReadCheckpoint(path);
+    REQUIRE(reference.Advance(1e-4).accepted);
+    REQUIRE(retry.Advance(1e-4).accepted);
+    for (auto id : members)
+        CHECK(Values(retry.GetDomain(id)) == Values(reference.GetDomain(id)));
+    RemoveCheckpoint(path);
+}
+
 TEST_CASE("Directed rank assembly matches frozen flux differences and manual lagged corrections")
 {
     using Vector = Eigen::Matrix<double, 5, 1>;

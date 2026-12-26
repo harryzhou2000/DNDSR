@@ -128,7 +128,8 @@ namespace DNDS::Cauchy
         state.newLimitedVRStage = true;
     }
     void FiniteVolume::CopyReconstructionState(ReconstructionState &destination,
-                                               const ReconstructionState &source, std::optional<R::ExecutionStream> stream) const
+                                               const ReconstructionState &source, std::optional<R::ExecutionStream> stream,
+                                               bool collectiveChecks) const
     {
         DNDS_check_throw_info(&destination != &source && destination.owner == _data && source.owner == _data,
                               "reconstruction state copy requires distinct states from this finite-volume plan");
@@ -137,7 +138,7 @@ namespace DNDS::Cauchy
         const auto history = source.limitedVRHistory
                                  ? OptionalRef<const R::Array<real>>(*source.limitedVRHistory)
                                  : OptionalRef<const R::Array<real>>{};
-        auto restore = ReserveReconstructionRestoreImpl(destination, source.WarmValues(), history, {}, true,
+        auto restore = ReserveReconstructionRestoreImpl(destination, source.WarmValues(), history, {}, collectiveChecks,
                                                         OptionalRef<const EquationDofs>(source.FinalizedValues()), stream);
         restore.Commit();
         destination.PublishFinalized();
@@ -168,8 +169,13 @@ namespace DNDS::Cauchy
     {
         const auto validate = [&]
         { DNDS_check_throw_info(bool(state), "null equation reconstruction state"); };
-        R::CommunicationDetail::LocalStage(Metrics().Communicator(), collectiveChecks && _data->settings.implicit.collectiveChecks,
-                                           validate, "reconstruction workspace validation failed");
+        // External admission must let the caller collect local exceptions.
+        // Unchecked standalone communication would abort on local rejection.
+        if (collectiveChecks)
+            R::CommunicationDetail::LocalStage(Metrics().Communicator(), _data->settings.implicit.collectiveChecks,
+                                               validate, "reconstruction workspace validation failed");
+        else
+            validate();
         auto &reference = *state;
         return ReserveReconstructionRestoreImpl(reference, guess, limitedVRHistory, std::move(state), collectiveChecks, {}, stream);
     }
@@ -181,8 +187,11 @@ namespace DNDS::Cauchy
         const auto *historyInput = limitedVRHistory.Get();
         const auto stage = [&](const auto &run)
         {
-            R::CommunicationDetail::LocalStage(Metrics().Communicator(), collectiveChecks && _data->settings.implicit.collectiveChecks,
-                                               run, "reconstruction restore preparation failed");
+            if (collectiveChecks)
+                R::CommunicationDetail::LocalStage(Metrics().Communicator(), _data->settings.implicit.collectiveChecks,
+                                                   run, "reconstruction restore preparation failed");
+            else
+                run();
         };
         struct Reservation
         {

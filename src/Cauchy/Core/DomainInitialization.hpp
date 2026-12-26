@@ -20,7 +20,10 @@ namespace DNDS::Cauchy
         };
         static void BindImmersed(Domain &);
         static DomainCoupledStageOperator BuildMiddle(Domain &, EquationDofs &, const DomainSettings &);
-        static void BindImplicit(Domain &, const DomainSettings &);
+        static void BindSpatial(const MPIInfo &, const std::vector<Input> &, size_t);
+        static void BindImplicit(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,
+                                 const std::vector<Input> &, size_t,
+                                 const std::vector<std::optional<DomainSettings>> *migration = nullptr);
         static void Complete(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,
                              const std::vector<Input> &, const std::vector<index> &membership, bool gauges, bool nccl);
 
@@ -31,10 +34,14 @@ namespace DNDS::Cauchy
         /// Private to a setup or detached restart transaction. Publish this
         /// bundle together with the prepared time stepper.
         static std::optional<DomainCoupledStageOperator> PrepareMiddle(Domain &, EquationTimeStepper &, const DomainSettings &);
-        /// Reuse solver binding after a migration has transferred the
-        /// gauge and all time controls on its provider group.
-        static void Rebind(Domain &, const DomainSettings &);
         static void Standalone(Domain &, const Diagnostics::SetupProgress &);
+        /// Migrate a set of detached, already placed domain candidates.
+        /// All control ranks participate, including ranks with no candidates.
+        static void Migrate(const std::shared_ptr<Runtime::CommunicationContext> &control, RankExecution &rank,
+                            const std::vector<std::unique_ptr<Domain>> &sources,
+                            std::vector<std::unique_ptr<Domain>> &candidates,
+                            const std::vector<CFV::DerivedDataTransfer *> &transfers,
+                            const InterfaceCoupling *oldInterfaces, InterfaceCoupling *newInterfaces);
         /// Joint initial and replacement construction. Resolve physical
         /// inputs on each rank before admitting any mesh provider. Keep all
         /// candidates private until initial means and bindings are accepted.

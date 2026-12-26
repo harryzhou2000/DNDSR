@@ -39,15 +39,8 @@ namespace DNDS::Cauchy
         DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
             : name(std::move(domainName)), equation(std::move(physics)), finiteVolume(std::move(spatial)) {}
 
-    private:
-        // Only Domain can consume the controller's prior activity check.
-        friend class Domain;
-        struct ActivityChecked
-        {
-        };
-        DomainProblem(ActivityChecked, std::string name, PreparedDomainGeometry geometry,
-                      const DomainSettings &, const TimeSettings &, EquationSystem,
-                      Diagnostics::SetupProgress, std::shared_ptr<Runtime::CommunicationWorker>);
+        /// Spatial source selection must match for standalone and grouped construction.
+        static DomainSettings SpatialSettings(const DomainSettings &, const TimeSettings &);
     };
 
     /// Restart-relevant mutable numerical state. Every member either appears
@@ -63,6 +56,7 @@ namespace DNDS::Cauchy
         /// Owned rows [anchor domain, persistent anchor cell, physical, target bits].
         /// Replaced atomically on restart. Negative domain marks a hole.
         std::optional<Runtime::Array<index>> pressureComponents;
+        /// Bound after placement by the setup controller, or restored by migration.
         std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction;
         std::optional<EquationDofs> reconstructionBackup;
         std::optional<Runtime::Array<real>> limitedVRBackup;
@@ -79,6 +73,11 @@ namespace DNDS::Cauchy
         int coordinatedStage = 0;
         bool coordinatedPrepared = false;
 
+    private:
+        static EquationDofs BuildState(const FiniteVolume &, const EquationSystem &, const DomainSettings &,
+                                       const std::optional<Physics::Chemistry::ChemicalWorkerPool> &, const std::vector<real> &);
+
+    public:
         DomainState(const DomainProblem &problem, const DomainSettings &settings,
                     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
                     const std::vector<real> &initialConservative,
@@ -157,9 +156,13 @@ namespace DNDS::Cauchy
         std::unique_ptr<NonlinearSolveSetup> nonlinearSetup;
         DomainExecutionContext context;
 
-        /// Construction-only placement happens after host setup/initialization
-        /// and before workspace binding. Thereafter problem/state bindings are
-        /// stable; no numerical-loop migration or host fallback is permitted.
+        /// Common capture policy for grouped setup and migration.
+        static FiniteVolume::WorkspaceOptions WorkspaceSettings(const DomainSettings &);
+
+        /// Construction-only placement follows host initialization. Initial
+        /// and replacement domains defer workspace binding to the controller.
+        /// Migration supplies a previously placed state. Domain bindings are
+        /// then stable throughout numerical iterations.
         DomainExecution(DomainProblem &problem, DomainState &state,
                         const ExecutionSettings &settings,
                         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,

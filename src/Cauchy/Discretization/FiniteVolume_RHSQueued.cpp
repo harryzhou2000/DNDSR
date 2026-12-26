@@ -66,12 +66,6 @@ namespace DNDS::Cauchy
             wallReceive = R::Array<real>(R::RowLayout::Dense(data.route->DestinationRows(), width), context.device);
             wallSend.SetName("Cauchy/WallModel/donorSend", DNDS_ALLOCATION_SITE());
             wallReceive.SetName("Cauchy/WallModel/donorReceive", DNDS_ALLOCATION_SITE());
-            if (mpi.size > 1)
-            {
-                const R::PayloadPlan payload(*data.route, wallSend.Layout(), wallReceive.Layout(), R::ElementSchema::Arithmetic<real>());
-                wallBinding.emplace(payload.Bind(wallSend, wallReceive, R::TransferTransport::DevicePacked,
-                                                 owner->HaloTransferOptions("wall-column-payload")));
-            }
             if (mpi.rank == 0)
                 std::cout << "Wall model: " << (data.sparse ? "sparse" : "dense") << ", "
                           << (equilibrium ? "Fu equilibrium" : "mixed") << ", eta=" << mixedWallControls.etaOverride
@@ -278,6 +272,24 @@ namespace DNDS::Cauchy
         }
     };
 #endif
+
+    void FiniteVolume::Workspace::BindDeviceWallColumns()
+    {
+#ifdef DNDS_USE_CUDA
+        DNDS_check_throw_info(deviceFlux && deviceFlux->wallExchange && !deviceFlux->wallBinding,
+                              "CUDA wall column buffers are missing or already bound");
+        if (owner->geometry.UnstructuredOwner()->getMPI().size > 1)
+        {
+            auto &flux = *deviceFlux;
+            const R::PayloadPlan payload(*flux.wallExchange->route, flux.wallSend.Layout(), flux.wallReceive.Layout(),
+                                         R::ElementSchema::Arithmetic<real>());
+            flux.wallBinding.emplace(payload.Bind(flux.wallSend, flux.wallReceive, R::TransferTransport::DevicePacked,
+                                                  owner->HaloTransferOptions("wall-column-payload")));
+        }
+#else
+        DNDS_check_throw_info(false, "CUDA wall columns are not built");
+#endif
+    }
 
     const R::TransferBinding *FiniteVolume::Workspace::WallBinding() const
     {

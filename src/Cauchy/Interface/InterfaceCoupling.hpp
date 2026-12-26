@@ -31,6 +31,19 @@ namespace DNDS::Cauchy
     /// No conservative interface flux is imposed by this point-value coupling.
     class InterfaceCoupling
     {
+        friend class DomainInitialization;
+        /// Detached packet handles at a quiescent ownership boundary.
+        /// Both operations are local. The controller remaps published rows
+        /// together with active and paired stage operands between them.
+        struct MigrationHistory
+        {
+            std::vector<std::optional<BoundaryInputs>> incoming, accepted;
+            bool useAccepted;
+            uint64_t mapBuilds;
+            index remoteValueBytes;
+        };
+        MigrationHistory CaptureHistory() const;
+        void PublishHistory(MigrationHistory history);
         struct Data;
         std::shared_ptr<Data> _data;
 

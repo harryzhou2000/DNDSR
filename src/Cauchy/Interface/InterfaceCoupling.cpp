@@ -691,27 +691,37 @@ namespace DNDS::Cauchy
         auto session = _data->Enter(true);
         _data->useAccepted = true;
     }
+    InterfaceCoupling::MigrationHistory InterfaceCoupling::CaptureHistory() const
+    {
+        auto lease = _data->Enter();
+        MigrationHistory history{_data->incoming, _data->accepted, _data->useAccepted, _data->mapBuilds, _data->remoteValueBytes};
+        for (auto *packets : {&history.incoming, &history.accepted})
+            for (auto &packet : *packets)
+                if (packet && !packet->IsPublished())
+                    packet.reset();
+        return history;
+    }
+    void InterfaceCoupling::PublishHistory(MigrationHistory history)
+    {
+        auto lease = _data->Enter();
+        DNDS_check_throw_info(_data->incoming.size() == history.incoming.size() && _data->accepted.size() == history.accepted.size(),
+                              "interface migration changed domain count");
+        _data->incoming.swap(history.incoming);
+        _data->accepted.swap(history.accepted);
+        _data->useAccepted = history.useAccepted;
+        _data->rebuildValueRoute.fill(true);
+        _data->mapBuilds = history.mapBuilds;
+        _data->remoteValueBytes = history.remoteValueBytes;
+    }
     void InterfaceCoupling::TransferHistory(const InterfaceCoupling &source,
                                             const std::function<BoundaryInputs(index, const BoundaryInputs &)> &transfer)
     {
-        auto oldLease = source._data->Enter();
-        auto nextLease = _data->Enter();
-        DNDS_check_throw_info(_data->incoming.size() == source._data->incoming.size(), "interface migration changed domain count");
-        for (index i = 0; i < index(_data->incoming.size()); ++i)
-        {
-            const auto copy = [&](const std::optional<BoundaryInputs> &packet) -> std::optional<BoundaryInputs>
-            {
-                if (!packet || !packet->IsPublished())
-                    return {};
-                return transfer(i, *packet);
-            };
-            _data->incoming[i] = copy(source._data->incoming[i]);
-            _data->accepted[i] = copy(source._data->accepted[i]);
-        }
-        _data->useAccepted = source._data->useAccepted;
-        _data->rebuildValueRoute.fill(true);
-        _data->mapBuilds = source._data->mapBuilds;
-        _data->remoteValueBytes = source._data->remoteValueBytes;
+        auto history = source.CaptureHistory();
+        for (size_t i = 0; i < history.incoming.size(); ++i)
+            for (auto *packet : {&history.incoming[i], &history.accepted[i]})
+                if (*packet)
+                    *packet = transfer(index(i), **packet);
+        PublishHistory(std::move(history));
     }
     InterfaceDiagnostics InterfaceCoupling::Diagnostics() const
     {

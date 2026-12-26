@@ -127,6 +127,9 @@ namespace DNDS::Cauchy
         struct HostWallColumns;
         std::shared_ptr<HostWallColumns> hostWallColumns;
         void PrepareHostWallColumns();
+        /// Provider setup after all device wall buffers have been allocated
+        /// and the controller has admitted the wall profile on every member.
+        void BindDeviceWallColumns();
 
         mutable std::optional<BoundaryForceReduction> boundaryForceReduction;
         mutable std::optional<BoundaryFluxReduction> boundaryFluxReduction;
@@ -406,7 +409,6 @@ namespace DNDS::Cauchy
         static EquationDofs BindBoundary(const EquationDofs &state, const std::vector<Field> &fields, index rows);
         Workspace(std::shared_ptr<const Data> data, EquationDofs &state,
                   std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, bool meanTrial, bool capture);
-        void BindHalos(EquationDofs &state);
         void RefreshDirectGradients(const EquationDofs &state, bool ghost, real time);
         /// Queue physical-gradient copies/projections without acquiring
         /// mutable payload leases on the controller. Native direct gradients

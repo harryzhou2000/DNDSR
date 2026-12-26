@@ -1,5 +1,6 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 
@@ -13,27 +14,77 @@ namespace DNDS::Cauchy
         SpatialBatch &_spatial;
         const NumericalReductions &_control;
 
+        /// A rank may have no domains or a ready cache while a peer has
+        /// just rebuilt its mesh. Admit cold slots together. All members
+        /// of a selected slot rebuild, including those with zero local rows.
+        template <class DomainType, class NeedsSetup>
+        std::vector<size_t> ColdSlots(const std::vector<DomainType *> &domains, NeedsSetup &&needsSetup) const
+        {
+            std::vector<int> cold(domains.size());
+            for (size_t i = 0; i < domains.size(); ++i)
+                cold[i] = domains[i] && needsSetup(*domains[i]);
+            _control.Reduce<Runtime::Reduction::Max>(SpanView<int>{cold.data(), index(cold.size())});
+            std::vector<size_t> slots;
+            for (size_t i = 0; i < cold.size(); ++i)
+                if (cold[i])
+                    slots.push_back(i);
+            return slots;
+        }
+
+        void PrepareSpectral(const std::vector<const Domain *> &domains) const
+        {
+            const auto slots = ColdSlots(domains, [](const Domain &d)
+                                         { return !d._execution.timeAuxiliary; });
+            if (slots.empty())
+                return;
+            struct Pending
+            {
+                EquationDofs state;
+                AuxiliaryValues values;
+                std::optional<MeanGradients> gradients;
+            };
+            const MPIInfo control(_spatial.ControlCommunicator());
+            std::vector<std::optional<Pending>> pending(slots.size());
+            std::vector<std::vector<SpatialPreparation::Halo>> halos(slots.size());
+            MPI::LocalStage(control, [&]
+                            {
+                AuxiliaryRequest request;
+                request.meanThermodynamics = request.cellSpectralSum = true;
+                for (size_t k = 0; k < slots.size(); ++k)
+                    if (const auto *d = domains[slots[k]])
+                    {
+                        const auto &fv = d->Discretization();
+                        auto &row = pending[k].emplace(Pending{d->_state.accepted.NumericAlias(), fv.BuildAuxiliaryValues(request), {}});
+                        if (SpatialPreparation::UsesMeanGradientHalo(fv))
+                            SpatialPreparation::CollectMeanHalos(fv, row.state, row.gradients.emplace(), halos[k]);
+                        else
+                            for (index i = 0; i < row.state.PhysicalFieldNumber(); ++i)
+                                halos[k].push_back({fv, row.state.PhysicalField(i)});
+                    } });
+            auto bindings = SpatialPreparation::BindHalos(control, halos);
+            MPI::LocalStage(control, [&]
+                            {
+                for (size_t k = 0; k < slots.size(); ++k)
+                    if (pending[k] && pending[k]->gradients)
+                        SpatialPreparation::InstallMeanHalos(*pending[k]->gradients, std::move(bindings[k])); });
+            for (size_t k = 0; k < slots.size(); ++k)
+                if (auto &row = pending[k])
+                {
+                    const auto &execution = domains[slots[k]]->_execution;
+                    execution.timeMeanGradients = std::move(row->gradients);
+                    if (execution.timeMeanGradients)
+                        execution.timeMeanHalo.clear();
+                    else
+                        execution.timeMeanHalo = std::move(bindings[k]);
+                    execution.timeAuxiliary.emplace(std::move(row->values));
+                }
+        }
+
         static SpectralInput SpectralRows(const Domain &d)
         {
             const auto &fv = d.Discretization();
             const auto &execution = d._execution;
             auto state = d._state.accepted.NumericAlias();
-            if (!execution.timeAuxiliary)
-            {
-                AuxiliaryRequest request;
-                request.meanThermodynamics = request.cellSpectralSum = true;
-                auto values = fv.BuildAuxiliaryValues(request);
-                if (d._problem.equation.HasRANS() && d._problem.equation.RANS().ComponentNumber() == 2)
-                    execution.timeMeanGradients.emplace(fv.BuildMeanGradients(state));
-                else
-                {
-                    std::vector<Runtime::TransferBinding> halos;
-                    for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
-                        halos.push_back(fv.BindHalo(state.PhysicalField(field)));
-                    execution.timeMeanHalo = std::move(halos);
-                }
-                execution.timeAuxiliary.emplace(std::move(values));
-            }
             AuxiliaryInputs inputs;
             if (execution.interfaces->active)
                 inputs.boundary.Emplace(*execution.interfaces->active);
@@ -50,20 +101,36 @@ namespace DNDS::Cauchy
             return *ops;
         }
 
-        static MeanResidual MeanRows(Domain &d)
+        void PrepareMeans(const std::vector<Domain *> &domains) const
         {
-            auto &execution = d._execution;
-            const auto &fv = d.Discretization();
-            if (!execution.timePPWorkspace)
-            {
-                auto residual = EquationDofOperations::NewVector(d._state.accepted);
-                auto work = fv.BuildMeanWorkspace(d._state.accepted, execution.ChemicalWorkers());
-                if (execution.interfaces->active)
-                    fv.SetBoundaryInputs(*work, *execution.interfaces->active);
-                execution.timePPResidual.emplace(std::move(residual));
-                execution.timePPWorkspace = std::move(work);
-            }
-            return {fv, d._state.accepted, *execution.timePPResidual, *execution.timePPWorkspace, d._state.time};
+            const auto slots = ColdSlots(domains, [](const Domain &d)
+                                         { return !d._steady && d._timePP.enabled && !d._execution.timePPWorkspace; });
+            if (slots.empty())
+                return;
+            const MPIInfo control(_spatial.ControlCommunicator());
+            std::vector<std::optional<SpatialPreparation::Input>> inputs(slots.size());
+            std::vector<std::optional<EquationDofs>> residuals(slots.size());
+            MPI::LocalStage(control, [&]
+                            {
+                for (size_t k = 0; k < slots.size(); ++k)
+                    if (auto *d = domains[slots[k]])
+                    {
+                        DNDS_check_throw_info(!d->_steady && d->_timePP.enabled, "inconsistent physical timestep positivity settings");
+                        inputs[k].emplace(SpatialPreparation::Input{d->Discretization(), d->_state.accepted, d->_execution.ChemicalWorkers()});
+                        residuals[k].emplace(EquationDofOperations::NewVector(d->_state.accepted));
+                    } });
+            auto work = SpatialPreparation::BuildMeanWorkspaces(control, inputs);
+            MPI::LocalStage(control, [&]
+                            {
+                for (size_t k = 0; k < slots.size(); ++k)
+                    if (auto *d = domains[slots[k]]; d && d->_execution.interfaces->active)
+                        d->Discretization().SetBoundaryInputs(*work[k], *d->_execution.interfaces->active); });
+            for (size_t k = 0; k < slots.size(); ++k)
+                if (auto *d = domains[slots[k]])
+                {
+                    d->_execution.timePPResidual.emplace(std::move(*residuals[k]));
+                    d->_execution.timePPWorkspace = std::move(work[k]);
+                }
         }
 
     public:
@@ -72,6 +139,7 @@ namespace DNDS::Cauchy
 
         real Stable(const std::vector<const Domain *> &domains, real cfl, real maximum)
         {
+            PrepareSpectral(domains);
             std::vector<SpectralInput> inputs;
             inputs.reserve(domains.size());
             for (const auto *d : domains)
@@ -93,10 +161,12 @@ namespace DNDS::Cauchy
         real Limit(const std::vector<Domain *> &domains, real requestedDt, std::vector<PhysicalStepLimit> &result)
         {
             result.assign(domains.size(), PhysicalStepLimit{requestedDt});
+            PrepareMeans(domains);
             std::vector<MeanResidual> rows;
             for (auto *d : domains)
                 if (d && !d->_steady && d->_timePP.enabled)
-                    rows.push_back(MeanRows(*d));
+                    rows.push_back({d->Discretization(), d->_state.accepted, *d->_execution.timePPResidual,
+                                    *d->_execution.timePPWorkspace, d->_state.time});
             _spatial.EvaluateMeans(rows);
 
             std::vector<index> counts(domains.size());

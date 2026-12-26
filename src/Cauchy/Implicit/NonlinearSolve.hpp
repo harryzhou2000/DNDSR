@@ -30,6 +30,11 @@ namespace DNDS::Cauchy
     class NonlinearSession
     {
         friend struct NonlinearSolveGroup;
+        friend class Simulation;
+        /// Prepare writes only the detached controller record. Publish is
+        /// used exclusively after all replacements pass common admission.
+        void PrepareRebind(NonlinearSession &replacement) const;
+        void PublishRebind(NonlinearSession &&replacement) noexcept;
         struct Data;
         std::shared_ptr<Data> _data;
         explicit NonlinearSession(std::shared_ptr<Data> data)

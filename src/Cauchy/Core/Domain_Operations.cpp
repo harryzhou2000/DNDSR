@@ -22,7 +22,6 @@ namespace DNDS::Cauchy
     {
         std::reference_wrapper<Domain> domain;
         std::unique_ptr<IO::DomainCheckpointRead> candidate;
-        std::shared_ptr<FiniteVolume::ReconstructionState> traces;
         Data(Domain &owner, std::unique_ptr<IO::DomainCheckpointRead> value)
             : domain(owner), candidate(std::move(value)) {}
     };
@@ -221,9 +220,7 @@ namespace DNDS::Cauchy
                 *this,
                 PrepareInternalCheckpointRead(path, resolved)));
     }
-    InterfaceDonorPublication
-    Domain::PrepareCheckpointInterfaceDonor(
-        CheckpointCandidate &candidate, bool reconstructed)
+    IO::DomainCheckpointRead &Domain::CheckpointInput(CheckpointCandidate &candidate)
     {
         DNDS_check_throw_info(
             candidate._data &&
@@ -231,51 +228,7 @@ namespace DNDS::Cauchy
                 candidate._data->candidate && candidate._data->candidate->trialClaim &&
                 !candidate._data->candidate->source,
             "interface donor requires this domain's unreserved checkpoint candidate");
-        auto &guess = candidate._data->candidate->equationGuess;
-        if (reconstructed)
-        {
-            // DITR consumes accepted traces before the first implicit group.
-            // Work on a separate candidate so a failed restore cannot warm
-            // the live reconstruction or replace the archived guess.
-            auto &traces = candidate._data->traces;
-            const auto &fv = _problem.finiteVolume;
-            if (!traces)
-            {
-                traces = fv.BuildReconstructionState(_state.trial);
-                if (guess)
-                {
-                    const auto &history = candidate._data->candidate->limitedVRHistory;
-                    fv.RestoreReconstructionGuess(*traces, *guess,
-                                                  history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{});
-                }
-            }
-            fv.Execute(_state.trial, *traces, *_execution.workspace, _execution.Context(),
-                       FiniteVolumeEvaluation::Reconstruction(candidate.Time()));
-            _execution.Synchronize();
-            return fv.PublishInterfaceDonor(_state.trial, *traces, *_execution.workspace, true);
-        }
-        const auto restored = _execution.ComputeStream().Record();
-        const auto exchange = [&](CFV::FVField &field)
-        {
-            _problem.finiteVolume.BindHalo(field)
-                .SubmitAfter(_execution.Engine(), _execution.CommunicationStream(), restored)
-                .Wait();
-        };
-        for (index iField = 0; iField < _state.trial.PhysicalFieldNumber(); ++iField)
-        {
-            exchange(_state.trial.PhysicalField(iField));
-            if (guess)
-                exchange(guess->PhysicalField(iField));
-        }
-        // Match the accepted-time predictor in Simulation::Advance. Direct P1
-        // publishes means here. It rebuilds gradients with stage-time packets
-        // when the next step prepares its first reconstruction.
-        if (guess)
-            return _problem.finiteVolume.PublishVariationalInterfaceDonor(_state.trial, *guess);
-        DNDS_check_throw_info(!_problem.finiteVolume.PolynomialReconstruction(),
-                              "missing variational checkpoint donor coefficients");
-        return _problem.finiteVolume.PublishInterfaceDonor(
-            _state.trial, *_state.reconstruction, *_execution.workspace, false);
+        return *candidate._data->candidate;
     }
     void Domain::ReserveCheckpoint(CheckpointCandidate &candidate,
                                    bool collectiveChecks)

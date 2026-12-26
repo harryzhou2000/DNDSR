@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/IO/BoundaryOutputGeometry.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/RANSWallProjection.hpp"
@@ -200,7 +201,7 @@ namespace DNDS::Cauchy
         void BuildSourceQuadrature();
         /// Build compact canonical face routing and incidence matrix slots.
         /// No expanded sample/rotation/BC geometry is retained or published.
-        void BuildStencil();
+        DNDS_LOCAL_OPERATOR void BuildStencil(int rank);
         /// Allocate/fill PP query maps, borrowing face/source caches without
         /// changing the canonical per-cell point order or sampling rules.
         void BuildPositivityQuadrature(bool limitedVR);
@@ -360,13 +361,31 @@ namespace DNDS::Cauchy
                 "fixed-flow thermal policy is unavailable for this equation");
             return *fixedFlowThermalBounds;
         }
-        Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics,
+        /// Resolve all point operators during local admission. A bad
+        /// boundary or flux on one member must fail before any other member
+        /// can enter collective metric construction.
+        struct PointOperators
+        {
+            BoundaryPointOperator boundaryPoint;
+            RigidMotion motion;
+            Riemann::RiemannFlux flux;
+            FiniteVolumeDetail::FluxKernelPolicy fluxPolicy;
+            BoundarySystem boundary;
+
+            PointOperators(const DomainSettings &settings, const EquationSystem &equation)
+                : boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension),
+                  flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
+                  fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
+                  boundary(settings.boundaries, equation) {}
+        };
+        Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics, PointOperators &&operators,
              Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
              std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
              std::shared_ptr<const CFV::ImmersedConstraints> immersed)
-            : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)), boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension), flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
-              fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
-              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress, std::move(immersed))),
+            : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)),
+              boundaryPoint(std::move(operators.boundaryPoint)), motion(std::move(operators.motion)),
+              flux(std::move(operators.flux)), fluxPolicy(std::move(operators.fluxPolicy)), boundary(std::move(operators.boundary)),
+              metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress, std::move(immersed))),
               // Only the variational family owns Taylor bases, reconstruction
               // matrices and modal coefficient storage. Direct P0/P1 consume
               // means or physical gradients without a compatibility plan.

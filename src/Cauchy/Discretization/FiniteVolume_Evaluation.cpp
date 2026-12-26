@@ -120,7 +120,7 @@ namespace DNDS::Cauchy
                                              const Runtime::ExecutionStream &stream,
                                              const Runtime::ExecutionStream &communication) const
     {
-        SpatialBatch::Run(*Metrics().Communication(), engine, stream, communication,
+        SpatialBatch::Run({*Metrics().Communication()}, engine, stream, communication,
                           {{{*this, state, reconstruction, work, 0}}}, 0, 0, true);
     }
     void FiniteVolume::Execute(EquationDofs &state,
@@ -243,7 +243,7 @@ namespace DNDS::Cauchy
                 requests.back().purpose = entry.finalized ? FiniteVolume::SpatialPurpose::Observe
                                                           : FiniteVolume::SpatialPurpose::FinalizeForObservation;
             }
-            Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, _orders, false, this);
+            Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, _orders, false, this);
         }
         catch (...)
         {
@@ -918,18 +918,18 @@ namespace DNDS::Cauchy
         };
     }
 
-    void SpatialBatch::Run(const R::CommunicationContext &control, R::EagerEngine &engine,
+    void SpatialBatch::Run(Admission checks, R::EagerEngine &engine,
                            const R::ExecutionStream &compute, const R::ExecutionStream &communication,
                            const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, SpatialBatch *batch, bool asynchronous, const std::vector<index> *explicitSlots)
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         using Frame = FiniteVolume::SpatialFrame;
+        const auto &control = checks.local;
         const auto standalone = !batch && control.ChecksCollectivePreflight() &&
                                         !requests.front().input.plan.Settings().CheckTransferBatch()
                                     ? control.WithPreflight(false)
                                     : nullptr;
-        const auto &admission = batch ? *batch->_transfers : standalone ? *standalone
-                                                                        : control;
+        const auto &admission = standalone ? *standalone : checks.transfers;
         std::vector<std::shared_ptr<Frame>> frames;
         // Destroy the schedule first on failure. Its cleanup orders retained
         // callbacks before releasing any workspace ticket.
@@ -1262,7 +1262,7 @@ namespace DNDS::Cauchy
             requests.push_back({input});
             requests.back().seedSweep = true;
         }
-        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 1, _orders, false, this, false, &slots);
+        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 1, _orders, false, this, false, &slots);
     }
 
     void SpatialBatch::EvaluateMeans(const std::vector<MeanResidual> &inputs)
@@ -1270,7 +1270,7 @@ namespace DNDS::Cauchy
         std::vector<Request> requests;
         for (const auto &r : inputs)
             requests.push_back({{r.plan, r.state, *r.workspace.reconstruction, *r.workspace.work, r.time}, std::ref(r.residual)});
-        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, 0, false, this);
+        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, 0, false, this);
     }
 
     void SpatialBatch::PrepareSpectral(std::vector<SpectralInput> &inputs)
@@ -1431,14 +1431,47 @@ namespace DNDS::Cauchy
         }
     }
 
-    void SpatialBatch::PrepareDonors(const std::vector<SpatialInput> &inputs, bool reconstruct)
+    std::vector<SpatialBatch::Request> SpatialBatch::DonorRequests(const std::vector<SpatialInput> &inputs) const
     {
         std::vector<Request> requests;
         requests.reserve(inputs.size());
         for (const auto &input : inputs)
             requests.push_back({input});
         DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete donor batch");
-        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, !reconstruct, this);
+        return requests;
+    }
+
+    void SpatialBatch::PrepareDonors(const std::vector<SpatialInput> &inputs, bool reconstruct)
+    {
+        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(),
+            DonorRequests(inputs), _sweeps, _orders, !reconstruct, this);
+    }
+
+    void SpatialBatch::ExchangeRestoredFields(const R::CommunicationContext &checked,
+                                              const std::vector<std::vector<R::TransferBinding>> &bindings)
+    {
+        OperatorSchedule schedule(_rank.Engine(), _rank.Compute(), _rank.Communication(), true);
+        SpatialHalos halos;
+        checked.LocalStage([&]
+                           {
+            DNDS_check_throw_info(checked.ChecksCollectivePreflight() && bindings.size() == _slotCount,
+                                  "checkpoint field exchange requires checked admission and all domain slots");
+            for (const auto &slot : bindings)
+                halos.Add(slot); });
+        halos.Post(checked, _rank.Engine(), _rank.Compute(), _rank.Communication());
+        halos.Consume(schedule, _rank.Compute());
+        checked.LocalStage([&]
+                           { schedule.RecordCompute().WaitHost(); });
+    }
+
+    void SpatialBatch::PrepareRestoredDonors(const R::CommunicationContext &checked, const std::vector<SpatialInput> &inputs)
+    {
+        std::vector<Request> requests;
+        checked.LocalStage([&]
+                           {
+            DNDS_check_throw_info(checked.ChecksCollectivePreflight(), "checkpoint traces require checked admission");
+            requests = DonorRequests(inputs); });
+        Run({checked}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, this);
     }
 
     void SpatialBatch::EvaluateExplicit(const std::vector<ExplicitResidual> &inputs)
@@ -1453,7 +1486,7 @@ namespace DNDS::Cauchy
             auto &dependency = dependencies.emplace_back(r.context.AcquireEvaluationDependency());
             requests.push_back({r.input, std::ref(r.residual), {}, dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency) : OptionalRef<const QueuedEvaluationDependency>{}});
         }
-        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, this);
+        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, this);
     }
 
     void SpatialBatch::EvaluateResiduals(const std::vector<SpatialResidual> &inputs)
@@ -1473,7 +1506,7 @@ namespace DNDS::Cauchy
             auto &dependency = dependencies.emplace_back(r.context.AcquireEvaluationDependency());
             requests.push_back({r.input, std::ref(r.residual), std::ref(r.auxiliary), dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency) : OptionalRef<const QueuedEvaluationDependency>{}, r.sourceDerivative, {}, std::ref(r.publication)});
         }
-        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, level ? 0 : _sweeps, level ? 0 : _orders, false, this, true, &slots);
+        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, level ? 0 : _sweeps, level ? 0 : _orders, false, this, true, &slots);
     }
 
     void FiniteVolume::EvaluateImpl(EquationDofs &state,
@@ -1492,7 +1525,7 @@ namespace DNDS::Cauchy
         const int sweeps = !modal || purpose != SpatialPurpose::Solver ? 0 : seedSweep ? 1
                                                                                        : numerics.reconstructionIterations;
         const int orders = modal && numerics.limiter == "WBAP" ? numerics.cfv.maxOrder : 0;
-        SpatialBatch::Run(*Metrics().Communication(), engine, stream, communication,
+        SpatialBatch::Run({*Metrics().Communication()}, engine, stream, communication,
                           {{{*this, state, reconstruction, work, time}, residual, auxiliary, dependency, sourceDerivative, submitResidualConsumer, publication, seedSweep, purpose}}, sweeps, orders, false);
     }
 }

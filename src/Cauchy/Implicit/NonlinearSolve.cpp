@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <type_traits>
 
 namespace DNDS::Cauchy
 {
@@ -128,11 +129,8 @@ namespace DNDS::Cauchy
             }
         }
 
-        void PublishState(bool terminal)
+        void PublishState(NonlinearSolveState &state, bool terminal) const
         {
-            if (!problem.control.state)
-                return;
-            auto &state = *problem.control.state;
             state.iteration = currentIteration;
             state.consecutiveReady = consecutiveReady;
             state.converged = localConverged;
@@ -330,7 +328,8 @@ namespace DNDS::Cauchy
                               "nonlinear iteration cannot finish before local readiness");
         auto &data = *_data;
         data.report.converged = data.localConverged;
-        data.PublishState(coordinatedTerminal);
+        if (data.problem.control.state)
+            data.PublishState(*data.problem.control.state, coordinatedTerminal);
         // The residual of a before-update policy describes the state used
         // for this correction. At termination there is no further correction.
         const index reportedIteration = data.currentIteration +
@@ -412,15 +411,24 @@ namespace DNDS::Cauchy
                                   _data->report.residual.size() == next.report.residual.size(),
                               "nonlinear migration changed stage, policy or equation components");
     }
-    void NonlinearSession::RebindNumerics(NonlinearSession replacement)
+    void NonlinearSession::PrepareRebind(NonlinearSession &replacement) const
     {
         ValidateRebind(replacement);
-        auto &next = *replacement._data;
-        _data->problem = std::move(next.problem);
-        _data->rank = next.rank;
-        // PublishState writes the migrated controller record, but never resets
-        // the live convergence monitor or replays an observation/CFL update.
-        _data->PublishState(_data->phase == Data::Phase::Complete);
+        // Populate the detached state from the continuing controller. This
+        // can allocate, but never replays an observation or pseudo-CFL update.
+        if (auto &state = replacement._data->problem.control.state)
+            _data->PublishState(*state, _data->phase == Data::Phase::Complete);
+    }
+    void NonlinearSession::PublishRebind(NonlinearSession &&replacement) noexcept
+    {
+        static_assert(std::is_nothrow_move_assignable_v<NonlinearProblem>);
+        _data->problem = std::move(replacement._data->problem);
+        _data->rank = replacement._data->rank;
+    }
+    void NonlinearSession::RebindNumerics(NonlinearSession replacement)
+    {
+        PrepareRebind(replacement);
+        PublishRebind(std::move(replacement));
     }
 
     void NonlinearSession::UpdateSettings(const ImplicitSettings &settings, bool updatePseudoCFL)

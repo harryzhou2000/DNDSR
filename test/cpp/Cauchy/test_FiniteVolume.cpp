@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include <cstdlib>
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
@@ -33,6 +34,11 @@ static C::EquationDofs Bind(const C::FiniteVolume &fv, const DNDS::CFV::FVField 
 }
 static std::atomic<bool> countReductions{false};
 static std::atomic<int> reductions{0};
+struct CountingScope
+{
+    CountingScope() { countReductions = true; }
+    ~CountingScope() { countReductions = false; }
+};
 extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
 {
     if (countReductions)
@@ -352,11 +358,6 @@ TEST_CASE("Cauchy collective switch reaches prepared halos without changing the 
                     write.View()(iCell, j) = values[j];
             }
         }
-        struct CountingScope
-        {
-            CountingScope() { countReductions = true; }
-            ~CountingScope() { countReductions = false; }
-        };
         if (!checks)
         {
             const auto countBinding = [&](const auto &bind)
@@ -403,6 +404,98 @@ TEST_CASE("Cauchy collective switch reaches prepared halos without changing the 
                 else
                     CHECK(value == reference[size_t(iCell * 5 + j)]);
             }
+    }
+}
+TEST_CASE("Spatial preparation batches independent equation bindings and refreshes their own halos")
+{
+    using Preparation = C::SpatialPreparation;
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 3);
+    C::DomainSettings settings;
+    settings.numerics.reconstruction = "variational";
+    settings.numerics.cfv.maxOrder = 2;
+    settings.numerics.reconstructionIterations = 2;
+    settings.numerics.limiter = "WBAP";
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    C::FiniteVolume fv(mesh, settings, equation);
+    R::EagerEngine engine(2, std::make_shared<R::AccessTrackingContext>());
+    const auto stream = engine.CreateCPUStream();
+
+    // Bind before assigning any numerical values. Exercise a second halo
+    // refresh on the same warm reconstruction with a different mean field.
+    const auto evaluate = [&](C::EquationDofs &state, const Preparation::Result &prepared, int slot)
+    {
+        auto output = Bind(fv, fv.Metrics().BuildField(5));
+        std::vector<double> rhs;
+        for (int step = 0; step < 2; ++step)
+        {
+            {
+                auto write = state.CoupledField().Owned().Write();
+                for (DNDS::index cell = 0; cell < fv.Metrics().NumCell(); ++cell)
+                {
+                    const auto center = fv.Metrics().GetCellCent(cell);
+                    const auto wave = .01 * (1 + slot + 4 * step) * std::sin(6.283185307179586 * center[0]);
+                    const auto values = equation.Gas().Conservative({1 + wave, .3, -.1, .2, 1});
+                    for (int j = 0; j < 5; ++j)
+                        write.View()(cell, j) = values[j];
+                }
+            }
+            fv.Evaluate(state, output, *prepared.reconstruction, *prepared.workspace, engine, stream);
+            engine.Synchronize();
+            const auto read = output.CoupledField().Owned().Read();
+            for (DNDS::index cell = 0; cell < fv.Metrics().NumCell(); ++cell)
+                for (int j = 0; j < 5; ++j)
+                    rhs.push_back(read.View()(cell, j));
+        }
+        return rhs;
+    };
+
+    std::vector<std::vector<double>> reference;
+    for (int slot = 0; slot < 4; ++slot)
+    {
+        auto state = Bind(fv, fv.Metrics().BuildField(5));
+        reference.push_back(evaluate(state, {fv.BuildReconstructionState(state), fv.BuildWorkspace(state)}, slot));
+    }
+    int singleVotes = 0;
+    for (int count : {1, 2, 4})
+    {
+        std::vector<C::EquationDofs> states;
+        states.reserve(count);
+        std::vector<std::optional<Preparation::Input>> inputs;
+        for (int slot = 0; slot < count; ++slot)
+        {
+            states.push_back(Bind(fv, fv.Metrics().BuildField(5)));
+            inputs.emplace_back(Preparation::Input{fv, states.back()});
+        }
+        if (mpi.size > 1 && count == 2)
+        {
+            auto missing = inputs;
+            if (!mpi.rank)
+                missing.clear();
+            CHECK_THROWS(Preparation::Build(mpi, missing));
+            inputs.back()->options.captureBoundaryFlux = !mpi.rank;
+            CHECK_THROWS(Preparation::Build(mpi, inputs));
+            inputs.back()->options.captureBoundaryFlux = false;
+        }
+        reductions = 0;
+        const auto prepared = [&]
+        {
+            CountingScope countScope;
+            return Preparation::Build(mpi, inputs);
+        }();
+        if (count == 1)
+        {
+            singleVotes = reductions.load();
+            CHECK(singleVotes > 0);
+        }
+        CHECK(reductions.load() == singleVotes);
+        inputs.clear();
+        REQUIRE(prepared.size() == states.size());
+        for (int slot = 0; slot < count; ++slot)
+        {
+            REQUIRE(prepared[slot].reconstruction);
+            REQUIRE(prepared[slot].workspace);
+            CHECK(evaluate(states[slot], prepared[slot], slot) == reference[slot]);
+        }
     }
 }
 TEST_CASE("Semantic finite-volume dispatch preserves the trusted flow kernel and rejects an incompatible model before communication")

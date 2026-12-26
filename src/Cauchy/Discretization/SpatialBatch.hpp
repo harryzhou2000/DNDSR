@@ -123,7 +123,15 @@ namespace DNDS::Cauchy
             bool seedSweep = false;
             FiniteVolume::SpatialPurpose purpose = FiniteVolume::SpatialPurpose::Solver;
         };
-        static void Run(const Runtime::CommunicationContext &control, Runtime::EagerEngine &engine,
+        /// Normal execution can tune the two checks separately. Restore uses
+        /// the checked placement context for both, even on idle ranks.
+        struct Admission
+        {
+            const Runtime::CommunicationContext &local;
+            const Runtime::CommunicationContext &transfers = local;
+        };
+        std::vector<Request> DonorRequests(const std::vector<SpatialInput> &) const;
+        static void Run(Admission checks, Runtime::EagerEngine &engine,
                         const Runtime::ExecutionStream &compute, const Runtime::ExecutionStream &communication,
                         const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly,
                         SpatialBatch *batch = nullptr, bool asynchronous = false, const std::vector<index> *explicitSlots = nullptr);
@@ -133,6 +141,13 @@ namespace DNDS::Cauchy
         /// changing the stored reconstruction. Reconstruction uses the previous
         /// packet and publishes new coefficients before interface sampling.
         void PrepareDonors(const std::vector<SpatialInput> &, bool reconstruct);
+        /// Archive predictors use the stored warm coefficients directly.
+        /// Exchange every slot's restored fields before sampling the predictor.
+        void ExchangeRestoredFields(const Runtime::CommunicationContext &checked,
+                                    const std::vector<std::vector<Runtime::TransferBinding>> &bindings);
+        /// Subsequent traces reconstruct into private state. Reject a failed
+        /// restore collectively without changing the live stepping policy.
+        void PrepareRestoredDonors(const Runtime::CommunicationContext &checked, const std::vector<SpatialInput> &);
         /// Resolve table layout once, in simulation order including nonmembers.
         SpatialBatch(std::shared_ptr<Runtime::CommunicationContext>, RankExecution &, const DomainPlacement &,
                      const SimulationConfig &, std::vector<index> components);

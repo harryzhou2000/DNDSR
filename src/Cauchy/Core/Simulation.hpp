@@ -114,6 +114,7 @@ namespace DNDS::Cauchy
         void PrepareDonors(std::vector<std::unique_ptr<Domain>> &domains, int slot, bool reconstruct, real time);
         int InitialTraceSweeps() const;
         int AcceptedTraceSweeps() const;
+        void RestoreCheckpointDonors(std::vector<std::optional<Domain::CheckpointCandidate>> &checkpoints, real time, uint64_t step);
         std::vector<real> EvaluateOversetContinuity(const std::vector<std::unique_ptr<Domain>> &,
                                                     const std::vector<EquationDofs *> &, real time);
         StepResult CheckOversetEndpoint(real time);

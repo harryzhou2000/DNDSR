@@ -1,6 +1,8 @@
 #include "Cauchy/Config/BuildFeatures.hpp"
 #include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/FlowErrorOperator.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
@@ -100,11 +102,27 @@ namespace DNDS::Cauchy
                                std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
                                const FiniteVolume *source, CFV::DerivedDataTransfer *transfer)
     {
-        // Public FV constructors admit the policy as a single group. Domain
-        // construction admits every slot together. Stages and redistribution
-        // inherit the immutable settings of an already admitted plan.
-        R::CommunicationDetail::LocalStage(geometry.Communicator(), settings.implicit.collectiveChecks, [&]
-                                           {
+        const MPIInfo control(geometry.Communicator());
+        std::vector<std::optional<FiniteVolumePreparation::Input>> inputs;
+        inputs.emplace_back(FiniteVolumePreparation::Input{std::move(geometry), settings, equation, std::move(progress),
+                                                           std::move(worker), std::move(preparedMetrics), std::move(preparedReconstruction), source, transfer});
+        auto plans = FiniteVolumePreparation::Build(control, std::move(inputs));
+        _data = std::move(plans.front()->_data);
+    }
+
+    struct FiniteVolumePreparation::Candidate
+    {
+        Input &input;
+        ImmersedWall::ProjectionPreparation immersed;
+        std::shared_ptr<FiniteVolume::Data> data;
+        FiniteVolume::Data::PointOperators operators;
+        explicit Candidate(Input &input) : input(input), operators(input.settings, input.equation) {}
+
+        DNDS_LOCAL_OPERATOR void Validate() const
+        {
+            const auto &geometry = input.geometry;
+            const auto &settings = input.settings;
+            const auto &equation = input.equation;
             geometry.Validate();
             settings.bodyForcing.Validate();
             DNDS_check_throw_info(!settings.bodyForcing.enabled || geometry.IsCartesian(),
@@ -114,8 +132,8 @@ namespace DNDS::Cauchy
             {
                 DNDS_check_throw_info(settings.mesh.dimension == geometry.Dimension(), "domain dimension differs from prepared geometry");
                 DNDS_check_throw_info((settings.numerics.reconstruction == "constant" || settings.numerics.reconstruction == "gradient" ||
-                                      settings.numerics.reconstruction == "variational") &&
-                                      !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
+                                       settings.numerics.reconstruction == "variational") &&
+                                          !operators.motion.At(0).moving,
                                       "Cartesian Cauchy requires a supported stationary reconstruction policy");
                 for (const auto &[zone, condition] : settings.boundaries)
                     DNDS_check_throw_info(condition.kind != "interface" || geometry.Activity(), "Cartesian interfaces require a settled overset assembly");
@@ -127,8 +145,8 @@ namespace DNDS::Cauchy
                 const auto closure = geometry.UnstructuredOwner()->AcquireRead(required);
             }
             settings.numerics.riemann.ValidateDissipation(!equation.IsACM(),
-                equation.HasRANS() ? std::string_view(equation.RANS().Settings().model) : "none",
-                equation.HasRANS() ? equation.RANS().Settings().desScale : veryLargeReal);
+                                                          equation.HasRANS() ? std::string_view(equation.RANS().Settings().model) : "none",
+                                                          equation.HasRANS() ? equation.RANS().Settings().desScale : veryLargeReal);
             settings.numerics.riemann.ValidatePressureBlend(!equation.IsACM(), !equation.HasMixture());
             settings.numerics.ValidatePositivity();
             DNDS_check_throw_info(settings.execution.redistributionSetup != CFV::DerivedDataPolicy::Unknown,
@@ -167,71 +185,139 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(settings.numerics.limiter != "LVR" || (settings.numerics.reconstruction == "variational" && settings.numerics.cfv.maxOrder >= 2),
                                   "LVR requires degree2/3 variational reconstruction");
             DNDS_check_throw_info(settings.numerics.viscousGradient == "primitive" || settings.numerics.viscousGradient == "polynomial",
-                                  "unknown Cauchy viscous gradient scheme"); }, "invalid Cauchy finite-volume setup");
-        if (geometry.IsCartesian())
-            geometry = preparedMetrics ? geometry.WithCartesianNumbering(preparedMetrics->CartesianNumbering())
-                                       : geometry.PrepareNumericalSpace();
-        ImmersedWall::ProjectionPreparation immersed;
-        if (settings.immersedWall.Reconstructed())
-            R::CommunicationDetail::LocalStage(geometry.Communicator(), settings.implicit.collectiveChecks, [&]
-                                               { immersed = ImmersedWall::PrepareConstraints(geometry, settings); }, "invalid stationary immersed projection setup");
-        auto data = std::make_shared<Data>(std::move(geometry), ResolveSweepOrdering(settings), equation, progress,
-                                           std::move(preparedMetrics), std::move(preparedReconstruction), immersed.constraints);
-        // A standalone FV has no enclosing RankExecution. Only that entry
-        // needs its own worker for the lifetime of this prepared plan.
-        if (settings.execution.communicationExecution == "worker")
-            data->communicationWorker = worker ? std::move(worker) : std::make_shared<Runtime::CommunicationWorker>();
-        const bool limitedVR = settings.numerics.limiter == "LVR" && settings.numerics.limitedVR.Active();
-        {
-            auto setupStage = progress.Stage("FV/stencil");
-            data->BuildStencil();
+                                  "unknown Cauchy viscous gradient scheme");
         }
+
+        void PrepareMetrics()
         {
-            auto setupStage = progress.Stage("FV/source-quadrature");
-            if (source && source->_data->quadrature.volumeSampling)
-                data->quadrature.volumeSampling.emplace(data->metrics, *data->reconstruction,
-                                                        settings.numerics.RHSIntegrationOrder(), equation.HasRANS() ? 1 : 0,
-                                                        &*source->_data->quadrature.volumeSampling, transfer);
-            else if (transfer)
-                transfer->Record("CFV/sampling/volumeBasis", 0, false, "operator rebuild policy or absent cache");
-            data->BuildSourceQuadrature();
+            auto &geometry = input.geometry;
+            if (geometry.IsCartesian())
+                geometry = input.preparedMetrics ? geometry.WithCartesianNumbering(input.preparedMetrics->CartesianNumbering())
+                                                 : geometry.PrepareNumericalSpace();
+            if (input.settings.immersedWall.Reconstructed())
+                R::CommunicationDetail::LocalStage(geometry.Communicator(), input.settings.implicit.collectiveChecks, [&]
+                                                   { immersed = ImmersedWall::PrepareConstraints(geometry, input.settings); }, "invalid stationary immersed projection setup");
+            data = std::make_shared<FiniteVolume::Data>(std::move(geometry), ResolveSweepOrdering(std::move(input.settings)),
+                                                        input.equation, std::move(operators), input.progress, std::move(input.preparedMetrics), std::move(input.preparedReconstruction),
+                                                        immersed.constraints);
         }
-        if (!equation.IsACM())
+
+        void Finish()
         {
-            auto setupStage = progress.Stage("FV/positivity-quadrature");
-            data->BuildPositivityQuadrature(limitedVR);
-        }
-        data->stencil.Freeze(data->metrics);
-        if (settings.immersedWall.Reconstructed())
-        {
-            auto stage = progress.Stage("FV/immersed-reconstruction");
-            data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints));
-            if (equation.HasRANS())
-                data->shiftedWallCenters.emplace(settings.numerics.reconstruction == "variational"
-                                                     ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints, true)
-                                                     : *data->shiftedWallSites);
-            if (immersed.cache)
+            const auto &settings = data->settings;
+            const auto &equation = data->equation;
+            const auto &progress = input.progress;
+            const auto *source = input.source;
+            auto *transfer = input.transfer;
+            const bool limitedVR = settings.numerics.limiter == "LVR" && settings.numerics.limitedVR.Active();
             {
-                const auto [evaluated, reused] = immersed.Counts();
-                auto projections = progress.Stage("FV/IBM-projection-reuse", fmt::format("local evaluated {}, reused {}", evaluated, reused));
-                immersed.cache.reset();
+                auto setupStage = progress.Stage("FV/source-quadrature");
+                if (source && source->_data->quadrature.volumeSampling)
+                    data->quadrature.volumeSampling.emplace(data->metrics, *data->reconstruction,
+                                                            settings.numerics.RHSIntegrationOrder(), equation.HasRANS() ? 1 : 0,
+                                                            &*source->_data->quadrature.volumeSampling, transfer);
+                else if (transfer)
+                    transfer->Record("CFV/sampling/volumeBasis", 0, false, "operator rebuild policy or absent cache");
+                data->BuildSourceQuadrature();
             }
-            data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
-            if (settings.numerics.wallModel.search.enabled)
-                data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
+            if (!equation.IsACM())
+            {
+                auto setupStage = progress.Stage("FV/positivity-quadrature");
+                data->BuildPositivityQuadrature(limitedVR);
+            }
+            data->stencil.Freeze(data->metrics);
+            if (settings.immersedWall.Reconstructed())
+            {
+                auto stage = progress.Stage("FV/immersed-reconstruction");
+                data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints));
+                if (equation.HasRANS())
+                    data->shiftedWallCenters.emplace(settings.numerics.reconstruction == "variational"
+                                                         ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints, true)
+                                                         : *data->shiftedWallSites);
+                if (immersed.cache)
+                {
+                    const auto [evaluated, reused] = immersed.Counts();
+                    auto projections = progress.Stage("FV/IBM-projection-reuse", fmt::format("local evaluated {}, reused {}", evaluated, reused));
+                    immersed.cache.reset();
+                }
+                data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
+                if (settings.numerics.wallModel.search.enabled)
+                    data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
+            }
+            if (limitedVR)
+            {
+                auto setupStage = progress.Stage("FV/limited-VR");
+                data->limitedVRGeometry = std::make_shared<FiniteVolume::LimitedVRGeometry>(*data);
+            }
+            if (data->settings.execution.device == "cpu")
+                data->PrepareWallColumns({});
         }
-        if (limitedVR)
-        {
-            auto setupStage = progress.Stage("FV/limited-VR");
-            data->limitedVRGeometry = std::make_shared<LimitedVRGeometry>(*data);
-        }
-        if (data->settings.execution.device == "cpu")
-            data->PrepareWallColumns({});
-        _data = std::move(data);
-        if (_data->equation.HasRANS())
-            Metrics().Communication()->LocalStage([&]
-                                                  { BuildRANSWallFunctionTargets(); },
-                                                  "RANS wall-function target setup failed on another rank");
+    };
+
+    std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::Build(
+        const MPIInfo &control, std::vector<std::optional<Input>> inputs)
+    {
+        std::vector<std::optional<Candidate>> slots;
+        std::vector<size_t> members;
+        std::vector<std::optional<BoundaryUsage>> usage;
+        std::vector<std::optional<FiniteVolume>> plans;
+        MPI::LocalStage(control, [&]
+                        {
+            slots.resize(inputs.size());
+            usage.resize(inputs.size());
+            plans.resize(inputs.size());
+            for(size_t i=0;i<inputs.size();++i)
+                if(auto &input=inputs[i])
+                {
+                    slots[i].emplace(*input).Validate();
+                    members.push_back(i);
+                } }, "invalid finite-volume setup on another rank");
+
+        // Geometry and quadrature providers may communicate on their own
+        // membership. The stencil phase between them is strictly local.
+        Geom::Setup::PrepareGroups(control, members, [&](size_t i)
+                                   {
+            const auto started = MPI_Wtime();
+            slots[i]->PrepareMetrics();
+            if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume metrics failed on another group");
+
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto i:members)
+            {
+                const auto started = MPI_Wtime();
+                auto &candidate=*slots[i];
+                auto &data=*candidate.data;
+                auto setupStage=candidate.input.progress.Stage("FV/stencil");
+                // Only the standalone FV entry can lack a supplied worker.
+                if(data.settings.execution.communicationExecution=="worker")
+                {
+                    auto &worker=candidate.input.worker;
+                    data.communicationWorker=worker ? std::move(worker) : std::make_shared<Runtime::CommunicationWorker>();
+                }
+                data.BuildStencil(MPIInfo(data.metrics.Communicator()).rank);
+                usage[i].emplace(BoundaryUsage{data.boundary,data.boundaryZones,bool(data.geometry.Activity())});
+                if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+            } }, "finite-volume stencil failed on another rank");
+        const auto anchors = AdmitBoundaries(control, usage);
+        Geom::Setup::PrepareGroups(control, members, [&](size_t i)
+                                   {
+            slots[i]->data->hasPressureBoundary=anchors[i];
+            const auto started = MPI_Wtime();
+            slots[i]->Finish();
+            if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume operator preparation failed on another group");
+
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto i:members)
+            {
+                const auto started = MPI_Wtime();
+                FiniteVolume fv(std::move(slots[i]->data));
+                if(fv.Equation().HasRANS()) fv.BuildRANSWallFunctionTargets();
+                plans[i].emplace(std::move(fv));
+                if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+            } }, "RANS wall-function target setup failed on another rank");
+        return plans;
     }
     const CFV::FiniteVolumePlan &FiniteVolume::Metrics() const { return _data->metrics; }
     const NumericalReductions &FiniteVolume::Reductions() const { return _data->reductions; }
@@ -278,34 +364,37 @@ namespace DNDS::Cauchy
     void FiniteVolume::Initialize(EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive) const
     {
         Metrics().Communication()->LocalStage([&]
-                                              {
-            state.RequireSchema(_data->equation.Schema());
-            DNDS_check_throw_info(!_data->equation.HasMixture() && !_data->equation.HasRANS() && state.ComponentNumber() == 5,
-                                  "analytic flow-profile initialization currently requires a pure flow5 equation");
-            DNDS_check_throw_info(Device() == R::Device::Host() && state.Device() == Device() &&
-                                      state.Space().Same(Metrics().Space()),
-                                  "flow profile initialization requires matching host geometry and state");
-            const auto frame = _data->motion.At(0);
-            if (_data->geometry.IsCartesian())
-            {
-                const auto baseline = frame.LocalState(_data->equation.Gas().Conservative(primitive));
-                DNDS_check_throw_info(_data->equation.Gas().Admissible(baseline), "flow profile baseline is not admissible");
-                constexpr int order = Geom::Elem::INT_ORDER_MAX;
-                const auto prepared = Metrics().WithCellQuadratures({{order, false, true, true}});
-                const auto quadrature = prepared.AcquireVolumeQuadratureRead(order);
-                auto write = state.WriteOwned();
-                const auto flow = write.Block("flow");
-                quadrature.VisitTyped([&](const auto &rule)
-                                      { RequireNumericalSuccess(CPU::InitializeFlowProfile(rule, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization"); });
-            }
-            else
-            {
-                auto meshRead = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-                const auto mesh = meshRead.HostView();
-                auto write = state.WriteOwned();
-                const auto flow = write.Block("flow");
-                RequireNumericalSuccess(CPU::InitializeFlowProfile(mesh, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization");
-            } });
+                                              { InitializeLocal(state, profile, primitive); });
+    }
+    void FiniteVolume::InitializeLocal(EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive) const
+    {
+        state.RequireSchema(_data->equation.Schema());
+        DNDS_check_throw_info(!_data->equation.HasMixture() && !_data->equation.HasRANS() && state.ComponentNumber() == 5,
+                              "analytic flow-profile initialization currently requires a pure flow5 equation");
+        DNDS_check_throw_info(Device() == R::Device::Host() && state.Device() == Device() &&
+                                  state.Space().Same(Metrics().Space()),
+                              "flow profile initialization requires matching host geometry and state");
+        const auto frame = _data->motion.At(0);
+        if (_data->geometry.IsCartesian())
+        {
+            const auto baseline = frame.LocalState(_data->equation.Gas().Conservative(primitive));
+            DNDS_check_throw_info(_data->equation.Gas().Admissible(baseline), "flow profile baseline is not admissible");
+            constexpr int order = Geom::Elem::INT_ORDER_MAX;
+            const auto prepared = Metrics().WithCellQuadratures({{order, false, true, true}});
+            const auto quadrature = prepared.AcquireVolumeQuadratureRead(order);
+            auto write = state.WriteOwned();
+            const auto flow = write.Block("flow");
+            quadrature.VisitTyped([&](const auto &rule)
+                                  { RequireNumericalSuccess(CPU::InitializeFlowProfile(rule, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization"); });
+        }
+        else
+        {
+            auto meshRead = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+            const auto mesh = meshRead.HostView();
+            auto write = state.WriteOwned();
+            const auto flow = write.Block("flow");
+            RequireNumericalSuccess(CPU::InitializeFlowProfile(mesh, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization");
+        }
     }
     std::array<FlowState, 3> FiniteVolume::Error(const EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive, real time,
                                                  std::optional<R::ExecutionStream> stream) const
@@ -517,21 +606,18 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(
             _data->equation.HasMixture() == bool(workers),
             "equation admissibility needs exactly its mixture worker pool");
-        std::optional<AdmissibilityPolicy> result;
-        Metrics().Communication()->LocalStage([&]
-                                              { result.emplace(
-                                                    _data->equation, _data->settings.numerics.densityFloor,
-                                                    _data->settings.numerics.temperatureFloor,
-                                                    _data->settings.numerics.sensibleEnergyFloor,
-                                                    _data->settings.numerics.pressureFloor,
-                                                    _data->equation.HasRANS()
-                                                        ? ResolveRANSStatePolicy(
-                                                              _data->equation,
-                                                              _data->settings.numerics.ransState)
-                                                        : RANSStateView{},
-                                                    workers ? workers->Acquire()
-                                                            : Physics::Chemistry::ChemicalWorkerPool::Lease{}); });
-        return std::move(*result);
+        return AdmissibilityPolicy(
+            _data->equation, _data->settings.numerics.densityFloor,
+            _data->settings.numerics.temperatureFloor,
+            _data->settings.numerics.sensibleEnergyFloor,
+            _data->settings.numerics.pressureFloor,
+            _data->equation.HasRANS()
+                ? ResolveRANSStatePolicy(
+                      _data->equation,
+                      _data->settings.numerics.ransState)
+                : RANSStateView{},
+            workers ? workers->Acquire()
+                    : Physics::Chemistry::ChemicalWorkerPool::Lease{});
     }
     const ThermalBounds &FiniteVolume::ThermalConstraints() const
     {

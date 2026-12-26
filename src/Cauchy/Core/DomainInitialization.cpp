@@ -3,6 +3,8 @@
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Cauchy/Core/Simulation.hpp"
@@ -36,6 +38,17 @@ namespace DNDS::Cauchy
     {
         PhysicsResources resources;
         ResolvedPhysicalInputs inputs;
+        std::optional<DomainProblem> problem{};
+        std::optional<DomainState> state{};
+
+        /// Resolve every host field before any device placement begins.
+        /// The caller coordinates exceptions once across all participants.
+        void Initialize(std::string name, FiniteVolume spatial, const Diagnostics::SetupProgress &progress)
+        {
+            problem.emplace(std::move(name), std::move(resources.equation), std::move(spatial));
+            state.emplace(*problem, inputs.settings, resources.workers, inputs.initialConservative, progress);
+            problem->admissibility.emplace(problem->finiteVolume.PrepareAdmissibility(resources.workers));
+        }
 
         DNDS_LOCAL_OPERATOR static PendingSetup Resolve(const std::string &name, const DomainSettings &settings,
                                                         const PreparedDomainGeometry &geometry)
@@ -56,8 +69,15 @@ namespace DNDS::Cauchy
             return {std::move(resources), std::move(inputs)};
         }
 
-        static PendingSetup Single(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry,
-                                   const Diagnostics::SetupProgress &progress)
+        FiniteVolumePreparation::Input SpatialInput(PreparedDomainGeometry geometry, const TimeSettings &time,
+                                                    Diagnostics::SetupProgress progress, const std::shared_ptr<RankExecution> &rank) const
+        {
+            return {std::move(geometry), DomainProblem::SpatialSettings(inputs.settings, time), resources.equation, std::move(progress),
+                    rank ? rank->PayloadWorker(inputs.settings.execution) : nullptr};
+        }
+
+        static PendingSetup Single(const std::string &name, const DomainSettings &settings, PreparedDomainGeometry geometry,
+                                   const TimeSettings &time, const Diagnostics::SetupProgress &progress, const std::shared_ptr<RankExecution> &rank)
         {
             std::optional<PendingSetup> result;
             MPI::LocalStage(MPIInfo(geometry.Communicator()), [&]
@@ -65,23 +85,28 @@ namespace DNDS::Cauchy
             if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
                                                                         result->inputs.settings.implicit.collectiveChecks}}))
                 EnsureDomainWallDistance(geometry.UnstructuredOwner(), result->inputs.settings, progress);
+            const MPIInfo control(geometry.Communicator());
+            std::vector<std::optional<FiniteVolumePreparation::Input>> pending;
+            MPI::LocalStage(control, [&]
+                            { pending.emplace_back(result->SpatialInput(std::move(geometry), time, progress, rank)); });
+            auto plans = FiniteVolumePreparation::Build(control, std::move(pending));
+            ValidateIndependentGeometry(plans.front().value(), result->resources.equation);
+            MPI::LocalStage(control, [&]
+                            { result->Initialize(name, std::move(plans.front().value()), progress); });
             return std::move(result.value());
         }
     };
 
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : Domain(PendingSetup::Single(name, settings, geometry, progress), name, geometry, time, progress, std::move(rank))
+        : Domain(PendingSetup::Single(name, settings, std::move(geometry), time, progress, rank), time, progress, rank)
     {
         DomainInitialization::Standalone(*this, progress);
     }
 
-    Domain::Domain(PendingSetup setup, std::string name, PreparedDomainGeometry geometry, const TimeSettings &time,
+    Domain::Domain(PendingSetup setup, const TimeSettings &time,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : _problem(DomainProblem::ActivityChecked{}, std::move(name), std::move(geometry), setup.inputs.settings, time,
-                   std::move(setup.resources.equation), progress, rank ? rank->PayloadWorker(setup.inputs.settings.execution) : nullptr),
-          _state(_problem, setup.inputs.settings, setup.resources.workers,
-                 setup.inputs.initialConservative, progress),
+        : _problem(std::move(setup.problem.value())), _state(std::move(setup.state.value())),
           _execution(_problem, _state, setup.inputs.settings.execution,
                      std::move(setup.resources.workers), progress, false, std::move(rank)),
           _timeSettings(time)
@@ -94,7 +119,6 @@ namespace DNDS::Cauchy
         _state.accepted.RequireSchema(_problem.equation.Schema());
         _fluxMeanEpochs.resize(_state.accepted.PhysicalFieldNumber());
         DNDS_check_throw_info(_problem.finiteVolume.Metrics().Dimension() == settings.mesh.dimension, "Cauchy config/mesh dimension differs");
-        _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
     }
 
     std::vector<std::unique_ptr<Domain>> DomainInitialization::Build(
@@ -152,14 +176,38 @@ namespace DNDS::Cauchy
                 } });
             EnsureDomainWallDistances(group, walls);
         }
-        // The FV and linear setup providers retain group-specific plans.
-        // Their construction must finish before the initial gauge reduction.
+        // Retain the physical resources for all slots until the spatial
+        // controller has admitted the complete boundary inventory.
+        std::vector<std::optional<FiniteVolumePreparation::Input>> pending;
+        MPI::LocalStage(group, [&]
+                        {
+            pending.resize(sources.size());
+            for (auto id : members)
+            {
+                auto &input = pending[id].emplace(prepared[id]->SpatialInput(std::move(sources[id].value()), config.Time(), observer(id), rank));
+                if (timings) input.seconds = &timings->at(id).domainSetup;
+            } });
+        auto plans = FiniteVolumePreparation::Build(group, std::move(pending));
+        // Component detection and device providers have their own protocols.
+        // Host state evaluation in between uses only the shared control group.
         Geom::Setup::PrepareGroups(control, members, [&](index id)
                                    {
             const auto started=MPI_Wtime();
-            domains[id].reset(new Domain(std::move(prepared[id].value()),config.Domains()[id].placement.name,
-                                  std::move(sources[id].value()),config.Time(),observer(id),rank));
-            if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started; }, "domain setup failed on another rank");
+            ValidateIndependentGeometry(plans[id].value(),prepared[id]->resources.equation);
+            if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started; }, "geometry validation failed on another rank");
+        MPI::LocalStage(group, [&]
+                        {
+            for(auto id:members)
+            {
+                const auto started=MPI_Wtime();
+                prepared[id]->Initialize(config.Domains()[id].placement.name,std::move(plans[id].value()),observer(id));
+                if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started;
+            } }, "a domain failed to initialize its fields");
+        Geom::Setup::PrepareGroups(control, members, [&](index id)
+                                   {
+            const auto started=MPI_Wtime();
+            domains[id].reset(new Domain(std::move(prepared[id].value()),config.Time(),observer(id),rank));
+            if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started; }, "domain placement failed on another rank");
         prepared.clear();
         MPI::LocalStage(MPIInfo(control->Communicator()), [&]
                         {
@@ -169,9 +217,42 @@ namespace DNDS::Cauchy
         return domains;
     }
 
+    void DomainInitialization::BindSpatial(const MPIInfo &control, const std::vector<Input> &local, size_t count)
+    {
+        const auto start = MPI_Wtime();
+        std::vector<std::optional<SpatialPreparation::Input>> slots;
+        std::vector<Diagnostics::SetupProgress::Scope> stages;
+        MPI::LocalStage(control, [&]
+                        {
+            slots.resize(count);
+            for (const auto &input : local)
+            {
+                auto &d = input.domain;
+                auto &slot=slots.at(input.slot);
+                DNDS_check_throw_info(!slot, "duplicate domain in spatial setup");
+                stages.emplace_back(input.progress.Stage("state/workspace", "reconstruction and workspace halos"));
+                const auto &fv=d.Discretization();
+                slot.emplace(SpatialPreparation::Input{fv, d._state.trial, d.ChemicalWorkers(),
+                                                       DomainExecution::WorkspaceSettings(fv.Settings())});
+            } }, "invalid domain spatial setup on another rank");
+        auto ready = SpatialPreparation::Build(control, slots);
+        // Shared setup time is charged once per rank. A domain's
+        // contribution is its share of this batch, never a separate wait.
+        const real share = local.empty() ? 0 : (MPI_Wtime() - start) / local.size();
+        for (const auto &input : local)
+        {
+            auto &result = ready[input.slot];
+            input.domain._state.reconstruction = std::move(result.reconstruction);
+            input.domain._execution.workspace = std::move(result.workspace);
+            if (input.seconds)
+                *input.seconds += share;
+        }
+    }
+
     void DomainInitialization::Complete(const std::shared_ptr<Runtime::CommunicationContext> &control, RankExecution &rank,
                                         const std::vector<Input> &local, const std::vector<index> &membership, bool gauges, bool nccl)
     {
+        BindSpatial(MPIInfo(control->Communicator()), local, membership.size());
         struct Datum
         {
             const Input &input;
@@ -306,14 +387,11 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(d.LocalAdmissible(d.Dofs()),"Cauchy initial means violate density or minimum-temperature internal-energy bounds");
                 d.PrepareImplicit(fv.Settings(),d._timeSettings,MPIInfo(d.Communicator()).rank);
             } }, "a domain rejected its initial state");
+        BindImplicit(control, rank, local, membership.size());
         Geom::Setup::PrepareGroups(control, local, [](const Input &input)
                                    {
-            auto &d=input.domain;
-            const auto &settings=d.Discretization().Settings();
             const auto start=MPI_Wtime();
-            auto stage=input.progress.Stage("implicit/setup");
-            BindImplicit(d,settings);
-            d.InitializeStatistics();
+            input.domain.InitializeStatistics();
             if(input.seconds) *input.seconds+=MPI_Wtime()-start; }, "implicit setup failed on another rank");
     }
 }

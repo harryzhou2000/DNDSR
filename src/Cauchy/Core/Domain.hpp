@@ -126,13 +126,13 @@ namespace DNDS::Cauchy
         // Only the assembly controller can hold a domain before its
         // pressure reference, initial-state admission and implicit bindings.
         struct PendingSetup;
-        Domain(PendingSetup, std::string name, PreparedDomainGeometry geometry, const TimeSettings &time,
+        Domain(PendingSetup, const TimeSettings &time,
                Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank);
         void BeginTrial(real dt);
         struct MigrationTag
         {
         };
-        Domain(MigrationTag, const Domain &, FiniteVolume, CFV::DerivedDataTransfer &, BoundaryMigrationCache &, Diagnostics::SetupProgress);
+        Domain(MigrationTag, const Domain &, FiniteVolume, Diagnostics::SetupProgress);
 
     public:
         /// The public step boundary methods are one-domain adapters for
@@ -243,8 +243,13 @@ namespace DNDS::Cauchy
                                               const Json &resolved, CheckpointLoadMode mode = CheckpointLoadMode::Resume);
         InternalCheckpointCandidate PrepareInternalCheckpoint(
             const std::string &path, const Json &resolved);
-        InterfaceDonorPublication PrepareCheckpointInterfaceDonor(
-            CheckpointCandidate &candidate, bool reconstructed = false);
+
+    private:
+        /// Borrow the unpublished restore state for controller-led halo and
+        /// reconstruction preparation while the trial claim is held.
+        IO::DomainCheckpointRead &CheckpointInput(CheckpointCandidate &candidate);
+
+    public:
         void ReserveCheckpoint(CheckpointCandidate &candidate, bool collectiveChecks = true);
         void CommitCheckpoint(CheckpointCandidate &candidate);
         void CommitInternalCheckpoint(InternalCheckpointCandidate &candidate);

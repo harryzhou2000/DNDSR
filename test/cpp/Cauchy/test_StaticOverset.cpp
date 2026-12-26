@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "StaticOversetFixture.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
 #include "Cauchy/Geometry/BackgroundConstruction.hpp"
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
@@ -16,6 +17,14 @@
 namespace T = StaticOversetTest;
 namespace C = DNDS::Cauchy;
 static DNDS::MPIInfo mpi;
+static thread_local unsigned zoneUnions = 0;
+
+extern "C" int MPI_Allgatherv(const void *send, int count, MPI_Datatype type, void *receive,
+                              const int counts[], const int offsets[], MPI_Datatype target, MPI_Comm comm)
+{
+    ++zoneUnions;
+    return PMPI_Allgatherv(send, count, type, receive, counts, offsets, target, comm);
+}
 
 namespace
 {
@@ -74,6 +83,47 @@ namespace
     }
 }
 
+TEST_CASE("FV boundary union respects placement, masks and physical pressure per slot")
+{
+    using Preparation = C::FiniteVolumePreparation;
+    using Usage = Preparation::BoundaryUsage;
+    std::map<std::string, C::BoundarySettings> settings;
+    settings["7"].kind = "slipWall";
+    settings["19"].kind = "pressureOutlet";
+    const C::BoundarySystem conditions(settings);
+    const std::vector<int> wall{7}, outlet{19}, unknown{19, 20};
+    std::vector<int> mixed;
+    if (mpi.rank == 0)
+        mixed.push_back(7);
+    if (mpi.rank == mpi.size - 1)
+        mixed.push_back(19);
+    std::vector<std::optional<Usage>> slots(3);
+    slots[0].emplace(Usage{conditions, mixed, false});
+    if (mpi.rank == 0)
+        slots[1].emplace(Usage{conditions, wall, true});
+    if (mpi.rank == mpi.size - 1)
+        slots[2].emplace(Usage{conditions, outlet, true});
+
+    const auto before = zoneUnions;
+    const auto anchors = Preparation::AdmitBoundaries(mpi, slots);
+    CHECK(zoneUnions == before + 1);
+    REQUIRE(anchors.size() == slots.size());
+    CHECK(anchors[0] == 1);
+    CHECK(anchors[1] == 0);
+    CHECK(anchors[2] == (mpi.rank == mpi.size - 1));
+
+    // A complete removal is tolerated under a mask only. Conversely
+    // every used zone still needs a condition, even after an anchor.
+    if (slots[1])
+        slots[1]->masked = false;
+    CHECK_THROWS(Preparation::AdmitBoundaries(mpi, slots));
+    if (slots[1])
+        slots[1]->masked = true;
+    if (slots[2])
+        slots[2].emplace(Usage{conditions, unknown, true});
+    CHECK_THROWS(Preparation::AdmitBoundaries(mpi, slots));
+}
+
 TEST_CASE("Static overset preserves active receivers across retained and weighted placements")
 {
     std::vector<T::I> reference;
@@ -109,6 +159,7 @@ TEST_CASE("Static overset preserves active receivers across retained and weighte
             if (simulation.Local(d))
             {
                 auto &domain = simulation.GetDomain(d);
+                CHECK_FALSE(domain.Discretization().HasPressureBoundary());
                 const auto &activity = domain.Discretization().PreparedGeometry().Activity();
                 REQUIRE(activity);
                 const auto holes = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(

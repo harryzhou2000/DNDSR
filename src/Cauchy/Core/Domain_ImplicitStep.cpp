@@ -1,6 +1,9 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
+#include "Cauchy/Implicit/NonlinearPreparation.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
@@ -111,28 +114,85 @@ namespace DNDS::Cauchy
                                                                        local, ditr, QueuedEquationOperations(_execution.Context().ComputeStream()), history);
         }
     }
-    void DomainInitialization::Rebind(Domain &domain, const DomainSettings &settings)
+    void DomainInitialization::BindImplicit(
+        const std::shared_ptr<R::CommunicationContext> &control, RankExecution &rank, const std::vector<Input> &local,
+        size_t count, const std::vector<std::optional<DomainSettings>> *migration)
     {
-        const MPIInfo mpi(domain.Communicator());
+        const MPIInfo mpi(control->Communicator());
+        const auto start = MPI_Wtime();
+        std::vector<Diagnostics::SetupProgress::Scope> stages;
+        std::vector<std::optional<SpatialPreparation::Reconstruction>> middle;
+        std::vector<std::optional<NonlinearPreparation::Input>> requests;
+        auto settings = [&](const Input &input) -> const DomainSettings &
+        {
+            return migration ? migration->at(input.slot).value() : input.domain.Discretization().Settings();
+        };
+        // The two temporal slots share FV scratch but own different means
+        // and halo bindings. A moving IBM builds its stage-specific midpoint
+        // only when the sweep geometry becomes available.
         MPI::LocalStage(mpi, [&]
-                        { domain.PrepareImplicit(settings, domain._timeSettings, mpi.rank); });
-        BindImplicit(domain, settings);
-    }
-    void DomainInitialization::BindImplicit(Domain &domain, const DomainSettings &settings)
-    {
-        if (!domain._state.timeStepper)
-            return;
-        auto &execution = domain._execution;
-        auto &state = domain._state;
-        const auto &fv = domain._problem.finiteVolume;
-        execution.implicit = std::make_unique<NonlinearSolver>(
-            fv, state.trial, state.reconstruction, execution.workspace,
-            execution.Context(), settings,
-            Algebra::ComponentSelection(state.trial.ComponentNumber(), domain._ditrComponents), state.pressureGauge);
-        if (settings.implicit.multigrid.levels)
-            execution.multigrid = std::make_unique<PolynomialMultigrid>(
-                fv, state.trial, *execution.implicit, execution.Context(), settings);
-        domain._coupledMiddle = PrepareMiddle(domain, *state.timeStepper, settings);
+                        {
+            middle.resize(count);
+            requests.resize(2*count);
+            for(const auto &input:local)
+            {
+                auto &d=input.domain;
+                const auto &s=settings(input);
+                stages.emplace_back(input.progress.Stage("implicit/setup"));
+                if(migration)
+                    d.PrepareImplicit(s,d._timeSettings,MPIInfo(d.Communicator()).rank);
+                auto &stepper=d._state.timeStepper;
+                if(!stepper) continue;
+                if(stepper->CoupledStageNumber()==2 && !(s.immersedWall.enabled && !s.immersedWall.Stationary()))
+                {
+                    auto &state=stepper->InitializeIntermediate(d._state.trial);
+                    middle[input.slot].emplace(SpatialPreparation::Reconstruction{d.Discretization(),state});
+                }
+            } }, "initial implicit state failed on another rank");
+        auto rec = SpatialPreparation::Reconstruct(mpi, middle);
+        MPI::LocalStage(mpi, [&]
+                        {
+            for(const auto &input:local)
+            {
+                auto &d=input.domain;
+                if(!d._state.timeStepper) continue;
+                const auto index=input.slot;
+                const auto append=[&](size_t slot,EquationDofs &state,const auto &binding)
+                {
+                    requests[slot].emplace(NonlinearPreparation::Input{
+                        d.Discretization(),state,binding,d._execution.workspace,d._execution.Context(),settings(input),
+                        Algebra::ComponentSelection(state.ComponentNumber(),d._ditrComponents),d._state.pressureGauge});
+                };
+                append(2*index,d._state.trial,d._state.reconstruction);
+                if(middle[index]) append(2*index+1,middle[index]->state,rec[index]);
+            } }, "implicit operator inputs failed on another rank");
+        auto built = NonlinearPreparation::Build(control, rank, requests);
+        Geom::Setup::PrepareGroups(control, local, [&](const Input &input)
+                                   {
+            auto &d=input.domain;
+            auto &execution=d._execution;
+            if(!d._state.timeStepper) return;
+            const auto &s=settings(input);
+            const auto &fv=d.Discretization();
+            const auto index=input.slot;
+            execution.implicit=std::move(built[2*index]);
+            if(s.implicit.multigrid.levels)
+                execution.multigrid=std::make_unique<PolynomialMultigrid>(fv,d._state.trial,*execution.implicit,execution.Context(),s);
+            if(middle[index])
+            {
+                auto &state=middle[index]->state;
+                std::shared_ptr<NonlinearSolver> solver(std::move(built[2*index+1]));
+                std::shared_ptr<PolynomialMultigrid> hierarchy;
+                if(s.implicit.multigrid.levels)
+                    hierarchy=std::make_shared<PolynomialMultigrid>(fv,state,*solver,execution.Context(),s);
+                d._coupledMiddle.emplace(DomainCoupledStageOperator{state.PhysicalField(0).Owned().SharedStorage(),
+                    hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
+                    std::move(rec[index]),std::move(solver),std::move(hierarchy)});
+            } }, "solver hierarchy failed on another rank");
+        const auto share = local.empty() ? 0 : (MPI_Wtime() - start) / local.size();
+        for (const auto &input : local)
+            if (input.seconds)
+                *input.seconds += share;
     }
     void Domain::UpdateImplicitSettings(const ImplicitSettings &settings)
     {

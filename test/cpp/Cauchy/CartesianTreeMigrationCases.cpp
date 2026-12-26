@@ -71,8 +71,13 @@ namespace
             {
                 const auto settings = T::Settings(fixture.geometry, acm);
                 const C::FiniteVolume host(source, settings, C::EquationSystem::Resolve(settings.equation));
-                T::Backends(host, [&](const auto &plan, auto &, const auto &lane, int layout)
-                            {
+                for (int layout = 0; layout < 3; ++layout)
+                {
+                    const auto device = layout == 2 ? T::TestDevice() : R::Device::Host();
+                    INFO("migration layout=", layout, ", CUDA=", device != R::Device::Host());
+                    C::RankExecution rank(device, layout == 1 ? 1 : 0, true);
+                    const auto &lane = rank.Compute();
+                    const auto plan = device == R::Device::Host() ? host : host.Placed(device, lane.Context());
                     auto transition = C::PreparedGeometryRedistribution::Prepare(plan.PreparedGeometry(), request, 1, communication);
                     CHECK(transition->Transfer().IsCartesian());
                     CHECK_THROWS(transition->Transfer().Mesh());
@@ -104,28 +109,77 @@ namespace
                     const auto sourceRows = G::CompactRows(expectedSource, plan.PreparedGeometry().CartesianNumbering());
                     T::Upload(original.CoupledField().Owned(), sourceRows, lane.Context());
                     T::Upload(original.CoupledField().Ghost(), Matrix::Constant(original.CoupledField().Ghost().RowCount(), expectedSource.cols(), T::Poison), lane.Context());
-                    const C::FieldMigration fields(destination, transition->Transfer());
-                    const auto moved = fields.Move(original);
+                    auto moved = C::FieldMigration(destination).Allocate(original);
+                    auto &transfer = transition->Transfer();
+                    const auto before = transfer.Records().size();
+                    const auto rows = transfer.Cells().DestinationRows();
+                    // A second slot uses the same namespace for host-only
+                    // labels. Encode the physical marker bits independently.
+                    static_assert(sizeof(I) == sizeof(double));
+                    R::Array<I> labels(R::RowLayout::Dense(sourceRows.rows(), 4));
+                    R::Array<I> migrated(R::RowLayout::Dense(rows, 4, 4 + mpi.rank % 2));
+                    {
+                        auto write = labels.Write();
+                        for (I row = 0; row < sourceRows.rows(); ++row)
+                            for (I col = 0; col < 4; ++col)
+                                std::memcpy(&write.View()(row, col), &sourceRows(row, col), sizeof(I));
+                    }
+                    if (layout == 0)
+                    {
+                        R::Array<I> bad(R::RowLayout::Dense(rows, mpi.rank == 0 ? 3 : 4));
+                        C::FieldMigrationBatch rejected(*communication, rank, 2);
+                        rejected.Add(0, destination, transfer, moved, original);
+                        rejected.Add(1, destination, transfer, bad, labels, "labels");
+                        CHECK_THROWS(rejected.Execute());
+                        CHECK(transfer.Records().size() == before);
+                    }
+                    C::FieldMigrationBatch batch(*communication, rank, 2);
+                    batch.Add(0, destination, transfer, moved, original);
+                    batch.Add(1, destination, transfer, migrated, labels, "labels");
+                    if (layout == 1)
+                    {
+                        // One blocked destination in the last slot must cancel
+                        // earlier reservations. Reuse the batch after release.
+                        const auto version = moved.CoupledField().Owned().Version();
+                        std::optional<R::Array<I>::ReadLease> busy;
+                        if (mpi.rank == 0)
+                            busy.emplace(migrated.Read());
+                        CHECK_THROWS(batch.Execute());
+                        CHECK(moved.CoupledField().Owned().Version() == version);
+                        CHECK(transfer.Records().size() == before);
+                    }
+                    batch.Execute();
+                    REQUIRE(transfer.Records().size() == before + 2);
+                    CHECK(transfer.Records()[before].field == original.Fields().Name(0));
+                    CHECK(transfer.Records()[before].ownedBytes == rows * sourceRows.cols() * sizeof(double));
+                    CHECK(transfer.Records()[before + 1].field == "labels");
+                    CHECK(transfer.Records()[before + 1].ownedBytes == rows * 4 * sizeof(I));
                     CHECK(moved.CoupledField().Owned().Layout().Kind() == original.CoupledField().Owned().Layout().Kind());
                     CHECK(moved.CoupledField().Width() == original.CoupledField().Width());
                     EqualBytes(T::Read(original.CoupledField().Owned()), sourceRows);
                     transition->Transfer().VisitCartesian([&](const auto &geometry)
-                    {
+                                                          {
                         if constexpr (std::decay_t<decltype(geometry)>::dimension == dim)
                         {
                             const auto target = T::Fixture<dim>::BuildGeometry(geometry.destinationSpace, T::Solid::Low, dim - 1);
                             const auto expected = Marker<dim>(target, acm);
-                            EqualBytes(T::Read(moved.CoupledField().Owned()), G::CompactRows(expected, *geometry.destinationNumbering));
+                            const auto expectedOwned = G::CompactRows(expected, *geometry.destinationNumbering);
+                            EqualBytes(T::Read(moved.CoupledField().Owned()), expectedOwned);
+                            const auto read = migrated.Read();
+                            for (I row = 0; row < expectedOwned.rows(); ++row)
+                                for (I col = 0; col < 4; ++col)
+                                    CHECK(std::memcmp(&read.View()(row, col), &expectedOwned(row, col), sizeof(I)) == 0);
                             EqualBytes(T::Read(moved.CoupledField().Ghost()), G::CompactRows(expected, *geometry.destinationNumbering, true));
                             CHECK(geometry.sourceSolid.Generation() == geometry.destinationSolid.Generation());
                             if (mpi.size > 1) CHECK((geometry.destinationSpace.Cells().NumOwned() == 0) == (mpi.rank != 0));
-                        }
-                    });
+                        } });
                     transition->Publish();
                     CHECK_THROWS(transition->Transfer());
                     transition.reset();
                     CHECK_NOTHROW(destination.Metrics().Validate());
-                    CHECK_NOTHROW(moved.Validate()); });
+                    CHECK_NOTHROW(moved.Validate());
+                    rank.Engine().Synchronize();
+                }
             }
         }
     }

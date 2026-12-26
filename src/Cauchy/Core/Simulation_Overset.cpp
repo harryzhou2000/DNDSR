@@ -1,5 +1,5 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
@@ -210,31 +210,41 @@ namespace DNDS::Cauchy
                           const auto start = MPI_Wtime();
                           std::vector<std::optional<AcceptedDonor>> donors(_domains.size());
                           replacement = DomainInitialization::Build(_config, _placement, _rank, std::move(sources));
-                          Geom::Setup::PrepareGroups(_placement.ControlContext(), _placement.LocalDomains(), [&](index i)
-                                                     {
-                              auto &old=*_domains[i];
-                              replacement[i]->InheritAcceptedControls(old);
-                              if (!request.reconstruct)
-                                  return;
-                              const auto &fv = old.Discretization();
-                              auto &execution = old._execution;
-                              auto &donor = donors[i].emplace(AcceptedDonor{EquationDofOperations::NewVector(old.Dofs()), {}, {}, {}});
-                              EquationDofOperations::Copy(execution.Engine(), execution.ComputeStream(), donor.state, old.Dofs());
-                              execution.Synchronize();
-                              donor.reconstruction = fv.BuildReconstructionState(donor.state);
-                              if (fv.PolynomialReconstruction())
-                                  fv.CopyReconstructionState(*donor.reconstruction, *old._state.reconstruction, execution.ComputeStream());
-                              donor.workspace = fv.BuildWorkspace(donor.state, old.ChemicalWorkers());
-                              if (const auto &input = execution.interfaces->active)
-                                  fv.SetBoundaryInputs(*donor.workspace, *input); }, "moving assembly preparation failed on another group");
+                          const MPIInfo groupControl(control);
+                          std::vector<std::optional<SpatialPreparation::Input>> pending;
+                          MPI::LocalStage(groupControl, [&]
+                                          {
+                              if(request.reconstruct) pending.resize(_domains.size());
+                              for(auto i : _placement.LocalDomains())
+                              {
+                                  auto &old=*_domains[i];
+                                  replacement[i]->InheritAcceptedControls(old);
+                                  if(!request.reconstruct) continue;
+                                  auto &execution=old._execution;
+                                  auto &donor=donors[i].emplace(AcceptedDonor{EquationDofOperations::NewVector(old.Dofs()), {}, {}, {}});
+                                  EquationDofOperations::Copy(execution.Engine(), execution.ComputeStream(), donor.state, old.Dofs());
+                                  execution.Synchronize();
+                                  pending[i].emplace(SpatialPreparation::Input{old.Discretization(),donor.state,old.ChemicalWorkers()});
+                              } }, "moving assembly preparation failed on another group");
                           if (request.reconstruct)
                           {
+                              auto ready = SpatialPreparation::Build(groupControl, pending);
                               std::vector<SpatialInput> inputs;
-                              for (auto i : _placement.LocalDomains())
-                              {
-                                  auto &donor = *donors[i];
-                                  inputs.push_back({_domains[i]->Discretization(), donor.state, *donor.reconstruction, *donor.workspace, _time});
-                              }
+                              MPI::LocalStage(groupControl, [&]
+                                              {
+                                  for (auto i : _placement.LocalDomains())
+                                  {
+                                      auto &old=*_domains[i];
+                                      const auto &fv=old.Discretization();
+                                      auto &donor = *donors[i];
+                                      donor.reconstruction=std::move(ready[i].reconstruction);
+                                      donor.workspace=std::move(ready[i].workspace);
+                                      if(fv.PolynomialReconstruction())
+                                          fv.CopyReconstructionState(*donor.reconstruction,*old._state.reconstruction,old._execution.ComputeStream(),false);
+                                      if(const auto &input=old._execution.interfaces->active)
+                                          fv.SetBoundaryInputs(*donor.workspace,*input);
+                                      inputs.push_back({fv, donor.state, *donor.reconstruction, *donor.workspace, _time});
+                                  } }, "old-mesh donor setup failed on another group");
                               _spatialBatch->PrepareDonors(inputs, true);
                               _placement.ControlContext()->LocalStage([&]
                                                                       {

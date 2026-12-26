@@ -178,6 +178,7 @@ namespace DNDS::Cauchy
     /// off mode aborts; candidate acceptance and solve-entry remain coordinated.
     class NonlinearSolver
     {
+        friend class NonlinearPreparation;
         struct Data;
         std::shared_ptr<Data> _data;
         std::weak_ptr<const Runtime::SessionAccess::Ticket> _nestedSession;
