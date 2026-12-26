@@ -235,6 +235,18 @@ namespace DNDS::ODE
         void BeginStep(const Field &initial, Field &trial, real time, real dt,
                        const Evaluate &evaluate = {}, bool steady = false)
         {
+            if (auto *rate = PrepareBeginStep(initial, trial, time, dt, steady))
+            {
+                DNDS_check_throw_info(evaluate, "DITR needs an initial rate evaluator");
+                evaluate(trial, *rate, time, 1);
+                PublishInitialRate(trial);
+            }
+        }
+
+        /// A non-null result is writable method storage. Keep trial and its
+        /// initial values unchanged until the matching PublishInitialRate.
+        Field *PrepareBeginStep(const Field &initial, Field &trial, real time, real dt, bool steady = false)
+        {
             Discard();
             RunLocal([&]
                      {
@@ -250,8 +262,24 @@ namespace DNDS::ODE
             _startTime = time;
             _nextStage = 0;
             if (_ditr)
-                _ditr->Begin(initial, trial, time, dt, evaluate);
+                return &_ditr->PrepareBegin(initial, trial, time, dt);
             _stagesActive = true;
+            return nullptr;
+        }
+
+        void PublishInitialRate(Field &trial)
+        {
+            DNDS_check_throw_info(_ditr && !_stagesActive, "no pending initial rate");
+            _ditr->PublishInitialRate(trial);
+            _stagesActive = true;
+        }
+
+        /// Borrow DIRK history for a batched evaluation or validation
+        /// before CompleteGroup. Other methods have no single DIRK rate.
+        Field *GroupRate(const StageGroup &group, Field &trial)
+        {
+            ValidateGroup(group, trial);
+            return _dirk ? &_dirk->Rate(_nextStage) : nullptr;
         }
 
         /// Prepare the next mathematical group. Ordinary DIRK stages contain

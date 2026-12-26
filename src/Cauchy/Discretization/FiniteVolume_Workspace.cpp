@@ -160,6 +160,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(!owner->equation.HasMixture() && flow.componentNumber == 5,
                                   "LVR requires a five-component perfect-gas flow block");
             limitedVR = std::make_unique<LimitedVRWorkspace>(*owner, state);
+            limiterRoutes.emplace(LimiterRoutes{owner->BindHalo(limitedVR->branches), owner->BindHalo(limitedVR->seeds), owner->BindHalo(limitedVR->temporary)});
         }
         const auto &numerics = owner->settings.numerics;
         const auto &p1Limiter = numerics.P1Limiter();

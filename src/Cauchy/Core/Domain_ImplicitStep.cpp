@@ -176,26 +176,17 @@ namespace DNDS::Cauchy
             _coupledMiddle->updateSettings(_implicitControls);
     }
 
-    void Domain::EvaluateImplicitRate(EquationDofs &state, EquationDofs &rate, FiniteVolume::Workspace &workspace, real time, int stage)
+    void Domain::CopyImmersedInitialRate(EquationDofs &rate, real time)
     {
-        SetTimeStage(stage);
-        DNDS_check_throw_info(_execution.implicit && _execution.workspace.get() == &workspace,
-                              "implicit equation rate belongs to another workspace");
-        if (_immersed)
-        {
-            // DITR Begin and the explicit DIRK first stage both need the
-            // accepted-mesh rate, checked before remapping and extension.
-            DNDS_check_throw_info(time == _state.time, "unexpected immersed initial rate clock");
-            _execution.Synchronize();
-            auto &owned = rate.CoupledField().Owned();
-            const auto read = _immersed->initialRate.Read();
-            auto write = owned.Write();
-            for (index i = 0; i < owned.RowCount(); ++i)
-                for (int j = 0; j < 4; ++j)
-                    write.View()(i, j) = read.View()(i, j);
-            return;
-        }
-        _execution.implicit->EvaluateRate(state, rate, time, _execution.StageDerivative(1));
+        // The accepted rate was checked on its old support before remapping.
+        DNDS_check_throw_info(_immersed && time == _state.time, "unexpected immersed initial rate clock");
+        _execution.Synchronize();
+        auto &owned = rate.CoupledField().Owned();
+        const auto read = _immersed->initialRate.Read();
+        auto write = owned.Write();
+        for (index i = 0; i < owned.RowCount(); ++i)
+            for (int j = 0; j < 4; ++j)
+                write.View()(i, j) = read.View()(i, j);
     }
     bool Domain::RecordImplicitStage(NonlinearIterationReport report)
     {
@@ -231,7 +222,11 @@ namespace DNDS::Cauchy
     }
     StepResult Domain::ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage) const
     {
-        const real rms = AlgebraicRateRMS(rate, stage);
+        return CheckRateRMS(AlgebraicRateRMS(rate, stage), point, stage);
+    }
+
+    StepResult Domain::CheckRateRMS(real rms, const char *point, int stage) const
+    {
         const auto ratio = AlgebraicRateRatio(rms, stage);
         if (ratio <= 1 || (stage >= 0 && AcceptsCappedRate()))
             return {};
@@ -249,13 +244,13 @@ namespace DNDS::Cauchy
             _state.restoreReconstruction = true;
             return;
         }
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      {
+        {
             if (_state.restoreReconstruction)
                 _problem.finiteVolume.RestoreReconstructionGuess(*_state.reconstruction, *_state.reconstructionBackup,
-                                               _state.limitedVRBackup
-                                                   ? OptionalRef<const Runtime::Array<real>>(*_state.limitedVRBackup)
-                                                   : OptionalRef<const Runtime::Array<real>>{}, _execution.ComputeStream());
+                                                                 _state.limitedVRBackup
+                                                                     ? OptionalRef<const Runtime::Array<real>>(*_state.limitedVRBackup)
+                                                                     : OptionalRef<const Runtime::Array<real>>{},
+                                                                 _execution.ComputeStream());
             else
             {
                 const auto &guess = _problem.finiteVolume.ReconstructionGuess(*_state.reconstruction);
@@ -276,7 +271,8 @@ namespace DNDS::Cauchy
                 }
                 _execution.Synchronize();
                 _state.restoreReconstruction = true;
-            } });
+            }
+        }
     }
     void Domain::PrepareGroupOperators(bool resume)
     {
@@ -310,11 +306,8 @@ namespace DNDS::Cauchy
     {
         PrepareGroupOperators(resume);
         auto &endpoint = _state.trial;
-        const MPIInfo mpi(_problem.finiteVolume.Metrics().Communicator());
-        MPI::LocalStage(mpi, [&]
-                        {
-            if (!_execution.coupledResidual)
-                _execution.coupledResidual.emplace(EquationDofOperations::NewVector(endpoint)); });
+        if (!_execution.coupledResidual)
+            _execution.coupledResidual.emplace(EquationDofOperations::NewVector(endpoint));
         const auto &settings = _implicitControls;
         NonlinearIterationReport initial;
         initial.residual.resize(size_t(endpoint.ComponentNumber()));

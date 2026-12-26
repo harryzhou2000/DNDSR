@@ -8,6 +8,11 @@
 #include "CFV/Plans/CartesianRadialGeometry.hpp"
 #include "CFV/Math/SmallFilteredInverse.hpp"
 
+namespace DNDS::Runtime
+{
+    class LocalCompute;
+}
+
 namespace DNDS::CFV::Detail
 {
     /// Immutable shared class weights. Boundary faces are addressing metadata;
@@ -313,7 +318,7 @@ namespace DNDS::CFV::Detail
                                  const FVField &, const Runtime::Array<real> &, FVField &, FVField *,
                                  const GradientWorkspace &, ReconstructionRegion);
     void SubmitCartesianGradientConversion(std::shared_ptr<const CartesianGradientData>, const FiniteVolumePlan &,
-                                           Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                           const Runtime::LocalCompute &,
                                            const FVField &, FVField &, index, bool, bool, index, index);
     void SubmitCartesianGradientLimiter(std::shared_ptr<const CartesianGradientData>, const FiniteVolumePlan &,
                                         const CellRegionRows &, Runtime::EagerEngine &, const Runtime::ExecutionStream &,

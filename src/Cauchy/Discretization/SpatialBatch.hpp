@@ -19,6 +19,13 @@ namespace DNDS::Cauchy
         real time;
     };
 
+    struct ExplicitResidual
+    {
+        SpatialInput input;
+        EquationDofs &residual;
+        DomainExecutionContext &context;
+    };
+
     class LocalNorm;
     using LocalNormSlots = std::array<std::shared_ptr<LocalNorm>, 4>;
     /// Keep the solver session until all queued consumers have left the
@@ -54,7 +61,8 @@ namespace DNDS::Cauchy
         int _limiterLayers = -1;
         static int LimiterLayers(const NumericsSettings &);
         std::vector<bool> _measureSweeps;
-        std::unique_ptr<PackedSums> _sweepSums, _residualSums;
+        std::unique_ptr<PackedSums> _sweepSums, _residualSums, _rateSums;
+        void Combine(PackedSums *, const std::vector<LocalNormSlots> &, size_t width, bool required);
         bool _ditr;
 
         struct Request
@@ -82,10 +90,14 @@ namespace DNDS::Cauchy
         /// Resolve table layout once, in simulation order including nonmembers.
         SpatialBatch(std::shared_ptr<Runtime::CommunicationContext>, RankExecution &, const DomainPlacement &,
                      const SimulationConfig &, std::vector<index> components);
-        /// One-domain DITR driver for the public standalone stepping API.
-        SpatialBatch(RankExecution &, const FiniteVolume &, index components);
+        /// One-domain driver for the public standalone stepping API.
+        SpatialBatch(RankExecution &, const FiniteVolume &, index components, const TimeSettings &);
         bool DITR() const { return _ditr; }
+        /// Synchronous SSPRK publication across all participating domains.
+        void EvaluateExplicit(const std::vector<ExplicitResidual> &);
         void EvaluateResiduals(const std::vector<SpatialResidual> &);
+        /// Optional slots for startup, explicit DIRK and capped stage checks.
+        void CombineRateChecks(const std::vector<LocalNormSlots> &);
         void CombineResiduals(const std::vector<LocalNormSlots> &);
     };
 }

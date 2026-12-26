@@ -24,7 +24,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(components.size() == config.Domains().size(), "missing domain shapes");
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{components.data(), components.size()},
                                                    _control->Communicator());
-        std::vector<PackedSums::Slot> residuals, sweeps;
+        std::vector<PackedSums::Slot> residuals, sweeps, rates;
+        bool checkRates = false;
         bool measure = false;
         for (size_t id = 0; id < components.size(); ++id)
         {
@@ -34,6 +35,8 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(components[id] > 0, "absent numerical domain");
             const index width = components[id] + 1;
             const bool acm = settings.equation.system == "incompressibleACM";
+            checkRates |= acm;
+            rates.push_back({width, members});
             residuals.push_back({width + int(acm && !_ditr), members});
             if (_ditr)
                 for (int i = 1; i < 4; ++i)
@@ -59,12 +62,14 @@ namespace DNDS::Cauchy
             return;
         if (measure)
             _sweepSums = std::make_unique<PackedSums>(participants, rank.Device(), std::move(sweeps));
+        if (implicit && checkRates && !_ditr)
+            _rateSums = std::make_unique<PackedSums>(participants, rank.Device(), std::move(rates));
         if (implicit)
             _residualSums = std::make_unique<PackedSums>(participants, rank.Device(), std::move(residuals));
     }
 
-    SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan, index components)
-        : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(true)
+    SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan, index components, const TimeSettings &time)
+        : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(!time.steady && time.method == "ditr")
     {
         const auto &n = plan.Settings().numerics;
         _limiterLayers = LimiterLayers(n);
@@ -72,9 +77,18 @@ namespace DNDS::Cauchy
         _orders = _sweeps && n.limiter == "WBAP" ? n.cfv.maxOrder : 0;
         _measureSweeps.resize(_sweeps);
         const index members = MPIInfo(_control->Communicator()).size;
+        const bool implicit = time.steady || time.method != "ssprk3";
+        if (!implicit && !(n.reconstructionTolerance > 0 && _sweeps))
+            return;
         NumericalParticipants participants(_control, rank.Device(), plan.Settings().execution.nonlinearReduction == "nccl");
-        _residualSums = std::make_unique<PackedSums>(participants, rank.Device(),
-                                                     std::vector<PackedSums::Slot>(4, {components + 1, members}));
+        if (implicit)
+        {
+            const bool acm = plan.Settings().equation.system == "incompressibleACM";
+            if (acm && !_ditr)
+                _rateSums = std::make_unique<PackedSums>(participants, rank.Device(), std::vector<PackedSums::Slot>{{components + 1, members}});
+            _residualSums = std::make_unique<PackedSums>(participants, rank.Device(),
+                                                         std::vector<PackedSums::Slot>(_ditr ? 4 : 1, {components + 1 + int(acm && !_ditr), members}));
+        }
         if (n.reconstructionTolerance > 0 && _sweeps)
         {
             _sweepSums = std::make_unique<PackedSums>(participants, rank.Device(),
@@ -86,25 +100,40 @@ namespace DNDS::Cauchy
 
     void SpatialBatch::CombineResiduals(const std::vector<LocalNormSlots> &norms)
     {
+        Combine(_residualSums.get(), norms, _ditr ? 4 : 1, true);
+    }
+
+    void SpatialBatch::CombineRateChecks(const std::vector<LocalNormSlots> &norms)
+    {
+        auto *table = _ditr ? _residualSums.get() : _rateSums.get();
+        if (table)
+            Combine(table, norms, _ditr ? 4 : 1, false);
+        else
+            for (const auto &slots : norms)
+                for (const auto &slot : slots)
+                    DNDS_check_throw_info(!slot, "unregistered algebraic rate check");
+    }
+
+    void SpatialBatch::Combine(PackedSums *table, const std::vector<LocalNormSlots> &norms, size_t width, bool required)
+    {
         DNDS_check_throw_info(norms.size() == _domains.size(), "incomplete norm batch");
-        if (!_residualSums)
+        if (!table)
         {
             DNDS_check_throw_info(norms.empty(), "missing reduction participant");
             return;
         }
         std::vector<PackedSums::Contribution> parts;
-        const size_t width = _ditr ? 4 : 1;
         for (size_t i = 0; i < norms.size(); ++i)
         {
-            DNDS_check_throw_info(norms[i][0], "missing stopping residual");
+            DNDS_check_throw_info(!required || norms[i][0], "missing stopping residual");
             for (size_t stage = 0; stage < width; ++stage)
                 if (const auto &norm = norms[i][stage])
                     parts.push_back({size_t(_domains[i]) * width + stage, norm->Local()});
         }
-        _residualSums->Combine(_rank, parts);
+        table->Combine(_rank, parts);
         for (size_t i = 0; i < norms.size(); ++i)
             for (size_t stage = 0; stage < width; ++stage)
                 if (const auto &norm = norms[i][stage])
-                    norm->Publish(_residualSums->Read(size_t(_domains[i]) * width + stage));
+                    norm->Publish(table->Read(size_t(_domains[i]) * width + stage));
     }
 }

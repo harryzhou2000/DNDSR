@@ -15,6 +15,7 @@
 #include "DNDS/Algebra/DofHalo.hpp"
 #include "Cauchy/Core/DomainExecutionContext.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
+#include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
 #include "Cauchy/Physics/PhysicalFlux.hpp"
@@ -726,7 +727,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(reconstruction.limitedVRHistory, "LVR reconstruction state has no history");
             const auto flow = state.LocateBlock("flow");
             limiter.emplace(LimitedVRWorkspace::Pass{*_data, state, work.directGradients, *work.fields[flow.physicalField].gradient,
-                                                     *reconstruction.limitedVRHistory, engine, stream, reconstruction.newLimitedVRStage});
+                                                     *reconstruction.limitedVRHistory, R::LocalCompute(engine, stream), reconstruction.newLimitedVRStage});
             work.limitedVR->Prepare(*limiter);
         }
 
@@ -1115,7 +1116,7 @@ namespace DNDS::Cauchy
                     limiter.Sample(*pass, f->rest);
                     limiter.Gather(*pass);
                     if (pass->NeedsBranches())
-                        halos.Add(limiter.branchHalo);
+                        halos.Add(f->work.limiterRoutes->branches);
                 }
             halos.Post(admission, engine, compute, communication);
             for (auto &f : frames)
@@ -1134,8 +1135,8 @@ namespace DNDS::Cauchy
                 for (auto &f : frames)
                     if (f->limiter && layer < f->limiter->Layers())
                     {
-                        auto &limiter = *f->work.limitedVR;
-                        halos.Add(layer % 2 ? limiter.temporaryHalo : limiter.seedHalo);
+                        auto &routes = *f->work.limiterRoutes;
+                        halos.Add(layer % 2 ? routes.temporary : routes.seeds);
                     }
                 halos.Post(admission, engine, compute, communication);
                 for (auto &f : frames)
@@ -1150,10 +1151,13 @@ namespace DNDS::Cauchy
                                {
                 if (std::any_of(frames.begin(), frames.end(), [](const auto &f){return bool(f->limiter);}))
                     schedule.Join();
+                for(const auto &f: frames)
+                    if(f->limiter)
+                        RequireNumericalSuccess(f->work.limitedVR->Status(*f->limiter), "limited VR preparation");
                 for(auto &f: frames)
                     if(f->limiter)
                     {
-                        f->work.limitedVR->Publish(*f->limiter);
+                        f->work.limitedVR->inactiveInitialized = true;
                         f->reconstruction.newLimitedVRStage = false;
                         f->limiter.reset();
                     } });
@@ -1272,6 +1276,21 @@ namespace DNDS::Cauchy
             requests.push_back({input});
         DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete donor batch");
         Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, !reconstruct, this);
+    }
+
+    void SpatialBatch::EvaluateExplicit(const std::vector<ExplicitResidual> &inputs)
+    {
+        DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete explicit RHS batch");
+        std::vector<std::optional<QueuedEvaluationDependency>> dependencies;
+        std::vector<Request> requests;
+        dependencies.reserve(inputs.size());
+        requests.reserve(inputs.size());
+        for (const auto &r : inputs)
+        {
+            auto &dependency = dependencies.emplace_back(r.context.AcquireEvaluationDependency());
+            requests.push_back({r.input, std::ref(r.residual), {}, dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency) : OptionalRef<const QueuedEvaluationDependency>{}});
+        }
+        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, this);
     }
 
     void SpatialBatch::EvaluateResiduals(const std::vector<SpatialResidual> &inputs)

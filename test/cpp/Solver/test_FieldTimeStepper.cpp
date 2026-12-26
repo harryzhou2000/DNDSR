@@ -152,6 +152,30 @@ TEST_CASE("U2R1 at one third recovers the two-stage Radau IIA rows")
     CHECK(h[3] + h[1] * w[2] == doctest::Approx(-1. / 12.));
     CHECK(std::abs(c.AlgebraicSweepFactor(theta)) < 1.e-15);
 }
+TEST_CASE("DITR controllers can post all initial rates before publishing either guess")
+{
+    const A::DofSpace space(1);
+    Field initial(space, 1), a(space, 1), b(space, 1);
+    A::Fill(initial, 3.);
+    O::DITRMethod<Field, O::FieldTimeOperations> first(initial), second(initial);
+    auto &firstRate = first.PrepareBegin(initial, a, 0., .1);
+    auto &secondRate = second.PrepareBegin(initial, b, 0., .1);
+    CHECK_THROWS(first.PrepareCoupledStage(a, 0));
+    CHECK_THROWS(second.CheckpointControl());
+    A::Fill(secondRate, 5.);
+    A::Fill(firstRate, 7.);
+    second.PublishInitialRate(b);
+    first.PublishInitialRate(a);
+    CHECK(Value(first.IntermediateRate()) == 7.);
+    CHECK(Value(first.EndpointRate()) == 7.);
+    CHECK(Value(second.IntermediateRate()) == 5.);
+    CHECK(Value(second.EndpointRate()) == 5.);
+    CHECK_THROWS(first.PublishInitialRate(a));
+    first.PrepareBegin(initial, a, 0., .1);
+    first.Discard();
+    CHECK_THROWS(first.PublishInitialRate(a));
+}
+
 TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus H stopping")
 {
     const A::DofSpace space(1);

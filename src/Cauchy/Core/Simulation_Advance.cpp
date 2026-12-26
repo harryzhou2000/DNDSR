@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
@@ -112,36 +113,14 @@ namespace DNDS::Cauchy
         }
         // A one-domain simulation is the degenerate coordinated case. Keep one
         // accepted-step transaction and one stage cursor regardless of rank
-        // placement; standalone Domain::Advance remains a debugging oracle.
+        // placement. Standalone Domain::Advance uses the same stage loop.
         {
             uint64_t trialIdentifier = 0;
-            const auto localPhase = [&](const auto &action, const std::string &name)
+            const auto localPhase = [&](const auto &action)
             {
-                // Numerical rejection is a normal result, already agreed on
-                // each domain. Unexpected exceptions abort before this control
-                // agreement; they must never masquerade as a rejected step.
-                int ready = 1;
-                std::string error;
-                for (index iDomain = 0; iDomain < index(_domains.size()); ++iDomain)
-                    if (_domains[iDomain])
-                    {
-                        if constexpr (std::is_same_v<decltype(action(iDomain, *_domains[iDomain])), StepResult>)
-                        {
-                            auto result = action(iDomain, *_domains[iDomain]);
-                            if (!result)
-                            {
-                                ready = 0;
-                                error = std::move(result.reason);
-                            }
-                        }
-                        else
-                            action(iDomain, *_domains[iDomain]);
-                    }
-                // Void actions have no numerical rejection to agree on.
-                // Exceptions follow the solver failure policy above.
-                if constexpr (std::is_same_v<decltype(action(index{}, std::declval<Domain &>())), StepResult>)
-                    ready = _controlReductions.Value<Runtime::Reduction::Min>(ready);
-                return ready ? StepResult{} : StepResult::Rejected("coordinated " + name + " rejected; accepted states unchanged: " + error);
+                for (index i = 0; i < index(_domains.size()); ++i)
+                    if (_domains[i])
+                        action(i, *_domains[i]);
             };
             const auto ports = [&](bool prepared, int coupledStage)
             {
@@ -179,7 +158,7 @@ namespace DNDS::Cauchy
                 localPhase([&](index iDomain, Domain &domain)
                            {
                     if (const auto input = _interfaces->Inputs(iDomain))
-                        domain.BindInterfaceInputs(*input, coupledStage); }, "interface binding");
+                        domain.BindInterfaceInputs(*input, coupledStage); });
             };
             const auto beginNonlinearRefresh =
                 [&](real stageTime, int stage, int coupledStage,
@@ -312,53 +291,12 @@ namespace DNDS::Cauchy
             std::vector<std::optional<Domain::CandidateReservation>> candidates(_domains.size());
             const auto prepareAndCommit = [&]() -> StepResult
             {
-                if (auto start = localPhase([&](index, Domain &domain)
-                                            {
-                    auto &control = domain;
-                    control.Discretization().Reductions().LocalStage([&]
-                    {
-                        control.RequireAcceptedClock(_time, _step);
-                    });
-                    return control.BeginStep(dt); }, "step preparation");
-                    !start)
-                    return start;
-                if (Local(0))
-                    trialIdentifier = _domains[0]->TrialIdentifier();
-                MPI_Bcast(&trialIdentifier, 1, MPI_UINT64_T, _placement.SimulationRank(0, 0), _placement.Control());
-                int more = Local(0) ? int(_domains[0]->HasNextGroup()) : 0;
-                MPI_Bcast(&more, 1, MPI_INT, _placement.SimulationRank(0, 0),
-                          _placement.Control());
-                while (more)
+                localPhase([&](index, Domain &d)
+                           { d.RequireAcceptedClock(_time, _step); });
+                StageCoordinator stages(_domains, _spatialBatch, _controlReductions,
+                                        _placement.Control(), _placement.SimulationRank(0, 0), _config.Time());
+                const auto prime = [&](const DomainStageGroup &group)
                 {
-                    std::vector<std::optional<DomainStageGroup>> prepared(_domains.size());
-                    localPhase([&](index iDomain, Domain &domain)
-                               { prepared[size_t(iDomain)] = domain.PrepareGroup(); },
-                               "time-group preparation");
-                    int shape[3]{};
-                    std::array<real, 2> times{};
-                    if (Local(0))
-                    {
-                        const auto &group = *prepared[0];
-                        shape[0] = group.stage;
-                        shape[1] = group.coupledStages;
-                        shape[2] = int(group.implicit);
-                        times = group.times;
-                    }
-                    MPI_Bcast(shape, 3, MPI_INT, _placement.SimulationRank(0, 0),
-                              _placement.Control());
-                    MPI_Bcast(times.data(), 2, MPI_DOUBLE,
-                              _placement.SimulationRank(0, 0), _placement.Control());
-                    const DomainStageGroup group{shape[0], shape[1], shape[2] != 0, times};
-                    localPhase([&](index iDomain, Domain &)
-                               {
-                        const auto &local = *prepared[size_t(iDomain)];
-                        DNDS_check_throw_info(
-                            local.stage == group.stage &&
-                                local.coupledStages == group.coupledStages &&
-                                local.implicit == group.implicit &&
-                                local.times == group.times,
-                            "domain time-group descriptions differ"); },
-                               "time-group agreement");
                     // This loop prepares independent frozen stage packets.
                     // Nonlinear update ordering belongs to the chosen policy.
                     if (_interfaces)
@@ -374,41 +312,9 @@ namespace DNDS::Cauchy
                                 refresh(time, group.stage, true, false, slot);
                             }
                         }
-
-                    if (group.implicit)
-                    {
-                        std::vector<std::optional<NonlinearSession>> sessions(_domains.size());
-                        localPhase([&](index iDomain, Domain &domain)
-                                   {
-                            sessions[size_t(iDomain)] = domain.PrepareGroupSolve();
-                            DNDS_check_throw_info(sessions[size_t(iDomain)],
-                                                  "implicit group has no solve record"); },
-                                   "nonlinear group preparation");
-                        if (solveGroup(sessions, group))
-                            return StepResult::Interrupted();
-                        if (auto result = localPhase(
-                                [&](index iDomain, Domain &domain)
-                                { return domain.FinishGroupSolve(*sessions[size_t(iDomain)]); },
-                                "nonlinear group completion");
-                            !result)
-                            return result;
-                    }
-                    else if (auto result = localPhase(
-                                 [](index, Domain &domain)
-                                 { return domain.ApplyExplicitGroup(); },
-                                 "explicit group update");
-                             !result)
-                        return result;
-                    if (auto result = localPhase(
-                            [](index, Domain &domain)
-                            { return domain.CompleteGroup(); },
-                            "time-group completion");
-                        !result)
-                        return result;
-                    more = Local(0) ? int(_domains[0]->HasNextGroup()) : 0;
-                    MPI_Bcast(&more, 1, MPI_INT, _placement.SimulationRank(0, 0),
-                              _placement.Control());
-                }
+                };
+                if (auto result = stages.Run(dt, trialIdentifier, prime, solveGroup); !result)
+                    return result;
                 if (_interfaces)
                 {
                     localPhase([](index, Domain &domain)
@@ -416,7 +322,7 @@ namespace DNDS::Cauchy
                                    // An idle residual must read the accepted
                                    // endpoint packet, never the previous
                                    // nonlinear evaluation's queued input.
-                                   domain._execution.Context().ClearEvaluationDependency(); }, "clear trial packet bindings");
+                                   domain._execution.Context().ClearEvaluationDependency(); });
                     PrepareDonors(_domains, 0, false, 0);
                     // The accepted packet must use the exact controller
                     // clock. A rounded (_time + dt) can differ by an ulp.
@@ -507,8 +413,7 @@ namespace DNDS::Cauchy
                 // Endpoint flux preparation may exchange halos collectively
                 // on each domain, even for one stale rank.
                 localPhase([&](index, Domain &domain)
-                           { domain.RecordStatistics(previousTime); },
-                           "accepted statistics");
+                           { domain.RecordStatistics(previousTime); });
             }
             return {};
         }

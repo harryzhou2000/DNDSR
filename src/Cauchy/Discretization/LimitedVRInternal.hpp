@@ -3,6 +3,8 @@
 // Compressible model adapter. CFV owns equation-independent gate
 // stencils/penalties; this private module assembles an accepted physical P1 target.
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
+#include "DNDS/Runtime/Execution/LocalCompute.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "CFV/Plans/LimitedVRPlan.hpp"
 #include "Cauchy/Discretization/LimitedVREvaluation.hpp"
 
@@ -28,7 +30,6 @@ namespace DNDS::Cauchy
         std::optional<DeviceStorage> device;
         std::optional<Runtime::Array<real>> cpuSensors;
         Runtime::Array<NumericalStatus> emptyStatus{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::TransferBinding branchHalo, seedHalo, temporaryHalo;
         /// Private inactive rows are initialized once, then held by CFV
         /// conversion/neighborhood operations for this immutable publication.
         bool inactiveInitialized = false;
@@ -43,8 +44,7 @@ namespace DNDS::Cauchy
             const std::vector<CFV::FVField> &gradients;
             const CFV::FVField &rawFlowGradient;
             Runtime::Array<real> &previous;
-            Runtime::EagerEngine &engine;
-            Runtime::ExecutionStream stream;
+            Runtime::LocalCompute compute;
             bool newStage;
             std::shared_ptr<FiniteVolumeStencilStorage::ReadAccess> stencil;
             std::shared_ptr<CFV::FiniteVolumeRead> metrics;
@@ -60,14 +60,15 @@ namespace DNDS::Cauchy
                         seedSettings.weakAlphaDecayRetention, newStage, refreshWeak};
             }
         };
-        void Prepare(Pass &);
-        void PrepareScalars(const Pass &);
-        void Sample(const Pass &, CFV::ReconstructionRegion);
-        void Gather(const Pass &);
-        void Seed(const Pass &, CFV::ReconstructionRegion);
-        void Merge(const Pass &);
-        void Propagate(const Pass &, int layer, CFV::ReconstructionRegion);
-        void Publish(const Pass &);
-        void Accumulate(const Pass &, const Runtime::Array<NumericalStatus> &);
+        DNDS_LOCAL_OPERATOR void Prepare(Pass &);
+        DNDS_LOCAL_OPERATOR void PrepareScalars(const Pass &);
+        DNDS_LOCAL_OPERATOR void Sample(const Pass &, CFV::ReconstructionRegion);
+        DNDS_LOCAL_OPERATOR void Gather(const Pass &);
+        DNDS_LOCAL_OPERATOR void Seed(const Pass &, CFV::ReconstructionRegion);
+        DNDS_LOCAL_OPERATOR void Merge(const Pass &);
+        DNDS_LOCAL_OPERATOR void Propagate(const Pass &, int layer, CFV::ReconstructionRegion);
+        /// Read only after the controller has retired all queued layers.
+        DNDS_LOCAL_OPERATOR NumericalStatus Status(const Pass &) const;
+        DNDS_LOCAL_OPERATOR void Accumulate(const Pass &, const Runtime::Array<NumericalStatus> &);
     };
 }

@@ -37,6 +37,7 @@ set(CPPS
     Core/PressureComponents.cpp
     Core/Simulation.cpp
     Core/Simulation_Advance.cpp
+    Core/StageCoordinator.cpp
     Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp

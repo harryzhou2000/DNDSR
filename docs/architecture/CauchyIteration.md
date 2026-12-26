@@ -45,21 +45,37 @@ flowchart TD
 flowchart TD
     Start["ResolveCollective → ResolveRestartConfiguration if restarting<br/>Construct Simulation → ReadCheckpoint if requested"] --> Budget["PreparePhysicalInterval<br/>reassemble fitted meshes at an expired interval"]
     Budget --> Step["CLI selects a bounded dt and calls BeginAttempt"]
-    Step --> S["Simulation::Advance<br/>prepare optional immersed trial, then Domain::BeginStep"]
-    S --> G["Domain::PrepareGroup<br/>Agree on group shape and stage times"]
+    Step --> S["Simulation::Advance<br/>prepare optional immersed trial, then StageCoordinator::Begin"]
+    S --> G["StageCoordinator::PrepareGroup<br/>collect local group descriptions and agree on stage times"]
     G --> If["For coupled domains: prepare predictor and refined interface packets per slot"]
     If --> T{"Time group"}
-    T -->|explicit| E["Domain::ApplyExplicitGroup"]
+    T -->|explicit| E["StageCoordinator::Explicit<br/>batch SSPRK residuals and blend statistics"]
     T -->|one implicit stage| I["Domain::PrepareGroupSolve<br/>NonlinearSolver::PrepareSolve or PolynomialMultigrid::PrepareSolve"]
     T -->|two coupled stages| D["Domain::CreateCoupledNonlinearSession"]
     I & D --> Policy["SolveNonlinearGroup → UpdatePolicy::Solve"]
     Policy --> F["Domain::FinishGroupSolve"]
-    E & F --> End["Domain::CompleteGroup"]
+    E & F --> End["StageCoordinator::Complete<br/>check stage rates before completing local history"]
     End -->|more groups| G
     End -->|last group| C["Refresh accepted interface traces if needed<br/>Reserve every candidate, then CommitCandidate"]
     C --> Out["OutputCoordinator::CompleteAcceptedStep"]
     Out -->|more work| Budget
 ```
+
+[StageCoordinator](../../src/Cauchy/Core/StageCoordinator.hpp) owns the physical
+group loop for both simulation and standalone calls. It reads domain slots
+again after a solve that may replace their contents. A control-only rank
+participates in decisions with empty numerical inputs. The simulation primes
+the packets and selects one update policy for the whole ready group.
+
+DITR exposes its initial rate buffer before either stage guess can be used.
+The controller prepares all required RHS inputs, evaluates them together,
+and checks the initial algebraic rates before publishing the guesses. An
+exact resume retains its saved rates. A mapped immersed rate has already
+been checked on the previous support. DIRK exposes its stage rate at group
+completion. Only an explicit DIRK stage needs a new RHS there. For SSPRK,
+each domain has separate count, minimum and endpoint safety slots. The
+candidate update uses the agreed blend for that domain. Other domains
+cannot change that blend.
 
 On a recoverable rejection the solver discards the trial, and the CLI retries
 with half the physical step within the configured retry limit. Steady solves

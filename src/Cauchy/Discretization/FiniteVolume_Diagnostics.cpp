@@ -115,10 +115,15 @@ namespace DNDS::Cauchy
 
     index FiniteVolume::LastFaceFallbacks(const Workspace &work) const
     {
+        return Reductions().Value<Runtime::Reduction::Sum>(LocalFaceFallbacks(work));
+    }
+
+    index FiniteVolume::LocalFaceFallbacks(const Workspace &work) const
+    {
         DNDS_check_throw_info(work.owner == _data, "foreign equation workspace");
         // Keep the last solver count independent of any newer force sample,
         // including when the fixed flow kernel produces both in one pass.
-        return Reductions().Value<Runtime::Reduction::Sum>(work.faceFallbacks[0] + work.faceFallbacks[1]);
+        return work.faceFallbacks[0] + work.faceFallbacks[1];
     }
 
     index FiniteVolume::LastCharacteristicFallbacks(const Workspace &work) const

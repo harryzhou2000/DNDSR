@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Core/StepResult.hpp"
+#include "Cauchy/Core/TimeStageValues.hpp"
 #include "Cauchy/Core/DomainComponents.hpp"
 #include "Cauchy/Core/DomainStateSnapshot.hpp"
 #include "Cauchy/Physics/PhysicsResources.hpp"
@@ -28,6 +29,7 @@ namespace DNDS::Cauchy
     {
         friend class DomainStateSnapshot;
         friend class Simulation;
+        friend class StageCoordinator;
         std::shared_ptr<TemporalStatistics> _statistics;
         void RecordStatistics(real previousTime);
         void InitializeStatistics();
@@ -73,6 +75,7 @@ namespace DNDS::Cauchy
         std::array<real, 2> _coupledAlgebraicRateRMS{};
         real AlgebraicRateRMS(const EquationDofs &rate, int stage = -1) const;
         real AlgebraicRateRatio(real rms, int stage) const;
+        StepResult CheckRateRMS(real rms, const char *point, int stage) const;
         bool AcceptsCappedRate() const;
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
@@ -90,7 +93,12 @@ namespace DNDS::Cauchy
         real _lastAlpha = 1, _lastBeta = 1;
         index _lastAlphaCells = 0, _lastBetaCells = 0;
         index _lastCharacteristicFallbacks = 0;
-        StepResult UpdateStage(real dt, real historyWeight, real stageWeight, real stageTime);
+        ExplicitStageStatistics MeasureExplicit(const ExplicitStageCoefficients &);
+        StepResult ApplyExplicit(const ExplicitStageCoefficients &, real time, const ExplicitStageStatistics &);
+        bool LocalAdmissible(const EquationDofs &) const;
+        int StepAdmission(real dt) const;
+        EquationDofs *BeginTrialState(real dt);
+        StepResult FinishStageState();
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
         [[nodiscard]] StepResult FinishChemicalStep();
         void PublishTrial(real time, StateEpoch epoch);
@@ -102,7 +110,7 @@ namespace DNDS::Cauchy
         NonlinearSolveControl ProgressControl();
         void SetTimeStage(int stage);
         void PreserveReconstructionGuess();
-        void EvaluateImplicitRate(EquationDofs &state, EquationDofs &rate, FiniteVolume::Workspace &workspace, real time, int stage);
+        void CopyImmersedInitialRate(EquationDofs &rate, real time);
         bool RecordImplicitStage(NonlinearIterationReport report);
         Json UpdatePolicyMetadata() const;
         bool Admissible(const EquationDofs &state) const;
@@ -123,8 +131,9 @@ namespace DNDS::Cauchy
         /// session in the same serialized controller boundary.
         std::unique_ptr<Domain> PrepareRedistribution(CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
                                                       Diagnostics::SetupProgress = {}) const;
-        /// Domain-local preparation operations used by the simulation's
-        /// selected update policy. None owns a cross-domain iteration loop.
+        /// The public step boundary methods are one-domain adapters for
+        /// Python and checkpoint clients. Simulation calls StageCoordinator
+        /// directly and never enters the standalone communication path.
         [[nodiscard]] StepResult BeginStep(real dt);
         DomainStageGroup PrepareGroup();
         std::optional<NonlinearSession> PrepareGroupSolve();

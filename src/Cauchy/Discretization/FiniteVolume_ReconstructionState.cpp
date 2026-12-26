@@ -508,6 +508,14 @@ namespace DNDS::Cauchy
             work.positivity->Apply(state, reconstruction.WarmValues(), reconstruction.MutableFinalized(), true);
             reconstruction.PublishFinalized(); });
     }
+    std::pair<index, real> FiniteVolume::LocalPositivityStats(const Workspace &work) const
+    {
+        DNDS_check_throw_info(work.owner == _data, "foreign equation workspace");
+        if (work.positivity)
+            return work.positivity->LocalStatistics();
+        return {work.directPPLimited, work.directPPMinimum};
+    }
+
     std::pair<index, real> FiniteVolume::PositivityReconstructionStats(const Workspace &work) const
     {
         DNDS_check_throw_info(work.owner == _data, "foreign equation workspace");

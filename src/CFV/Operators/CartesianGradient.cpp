@@ -1,3 +1,4 @@
+#include "DNDS/Runtime/Execution/LocalCompute.hpp"
 #include "CFV/Detail/CartesianGradientKernels.hpp"
 #include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
@@ -95,14 +96,14 @@ namespace DNDS::CFV::Detail
         }
         template <int dim>
         void SubmitConversion(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
-                              R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
+                              const R::LocalCompute &compute, const FVField &input, FVField &output,
                               index modes, bool toCoefficients, bool ghost, index first, index count)
         {
-            auto read = std::make_shared<Read<dim>>(std::move(data), metrics, stream.Context());
+            auto read = std::make_shared<Read<dim>>(std::move(data), metrics, compute.Context());
             auto &destination = ghost ? output.Ghost() : output.Owned();
             const auto operand = R::ReadWriteAs<R::UniformTableRows>(destination);
-            R::SubmitArrays(engine, stream, [read, firstCell = ghost ? metrics.NumCell() : 0, modes, toCoefficients, first, count](R::ExecutionContext context, auto source, auto destination)
-                            {
+            compute.SubmitArrays([read, firstCell = ghost ? metrics.NumCell() : 0, modes, toCoefficients, first, count](R::ExecutionContext context, auto source, auto destination)
+                                 {
                     if (context.device == R::Device::Host())
                         OMP::ForRows(0, destination.RowCount(), [&](index row) noexcept
                         { CartesianGradientConversionRow(read->view, source, destination, row, firstCell, modes, toCoefficients, first, count); });
@@ -155,13 +156,13 @@ namespace DNDS::CFV::Detail
             SubmitEvaluation<3>(std::move(data), metrics, selected, engine, stream, mean, boundary, raw, limited, work, region);
     }
     void SubmitCartesianGradientConversion(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
-                                           R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
+                                           const R::LocalCompute &compute, const FVField &input, FVField &output,
                                            index modes, bool toCoefficients, bool ghost, index first, index count)
     {
         if (metrics.Dimension() == 2)
-            SubmitConversion<2>(std::move(data), metrics, engine, stream, input, output, modes, toCoefficients, ghost, first, count);
+            SubmitConversion<2>(std::move(data), metrics, compute, input, output, modes, toCoefficients, ghost, first, count);
         else
-            SubmitConversion<3>(std::move(data), metrics, engine, stream, input, output, modes, toCoefficients, ghost, first, count);
+            SubmitConversion<3>(std::move(data), metrics, compute, input, output, modes, toCoefficients, ghost, first, count);
     }
     void SubmitCartesianGradientLimiter(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
                                         const CellRegionRows &selected, R::EagerEngine &engine, const R::ExecutionStream &stream,

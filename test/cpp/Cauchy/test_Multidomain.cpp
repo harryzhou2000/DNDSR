@@ -879,6 +879,49 @@ TEST_CASE("Execution lanes are shared within each simulation rank and isolated b
     REQUIRE(first.Advance(.001).accepted);
 }
 
+TEST_CASE("SSPRK collective count follows the physical stage count across domain widths")
+{
+    if (mpi.size < 2)
+        return;
+    for (bool split : {false, true})
+    {
+        std::optional<std::pair<int, int>> expected;
+        for (int width : {2, 4, 6})
+        {
+            CAPTURE(split);
+            CAPTURE(width);
+            auto domains = Domains(split);
+            const auto pair = domains;
+            for (int i = 2; i < width; ++i)
+            {
+                auto entry = pair[i % 2];
+                entry["name"] = "side" + std::to_string(i);
+                domains.push_back(entry);
+            }
+            C::Json input{{"domains", domains}, {"time", {{"method", "ssprk3"}}}, {"defaults", {{"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}, {"initialPrimitive", {1, .1, .2, .03, 1}}}}};
+            const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                              { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+            // Exclude setup, including collective communicator allocation.
+            // Repeat to catch a route that is used only after the first step.
+            for (int step = 0; step < 2; ++step)
+            {
+                blockingNormVotes = postedNormVotes = 0;
+                countingNorms = true;
+                const auto result = run.Advance(.001);
+                countingNorms = false;
+                REQUIRE(result.accepted);
+                const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+                REQUIRE(calls.first + calls.second > 0);
+                if (!expected)
+                    expected = calls;
+                CHECK(calls.first == expected->first);
+                CHECK(calls.second == expected->second);
+            }
+        }
+    }
+}
+
 TEST_CASE("Coordinated domains retain single-domain time equations and atomic publication")
 {
     for (const std::string method : {"ssprk3", "bdf2", "esdirk4", "ditr"})

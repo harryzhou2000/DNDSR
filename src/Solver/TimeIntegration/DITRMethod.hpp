@@ -115,10 +115,20 @@ namespace DNDS::ODE
         }
         void Begin(const State &initial, State &endpoint, real time, real dt, const Evaluate &evaluate)
         {
+            DNDS_check_throw_info(evaluate, "DITR needs an initial rate evaluator");
+            auto &rate = PrepareBegin(initial, endpoint, time, dt);
+            evaluate(endpoint, rate, time, 1);
+            PublishInitialRate(endpoint);
+        }
+
+        /// Freeze the endpoint while the enclosing controller fills the
+        /// method-owned initial rate. No stage may read the guesses yet.
+        State &PrepareBegin(const State &initial, State &endpoint, real time, real dt)
+        {
             Discard();
             Local([&]
                   {
-                DNDS_check_throw_info(evaluate && std::isfinite(time) && std::isfinite(dt) && dt > 0 &&
+                DNDS_check_throw_info(std::isfinite(time) && std::isfinite(dt) && dt > 0 &&
                                           std::isfinite(1 / dt) && std::isfinite(time + dt) && time + dt > time,
                                       "invalid DITR method trial");
                 _operations.CheckCompatible(_initial, initial);
@@ -133,9 +143,19 @@ namespace DNDS::ODE
             _time = time;
             _dt = dt;
             _inverseDt = 1 / dt;
-            EvaluateChecked(evaluate, endpoint, _initialRate, time, 1);
+            _otherRateBinding.emplace(_initialRate);
+            return _initialRate;
+        }
+
+        /// Publish the completed initial rate once into both stage guesses.
+        void PublishInitialRate(State &endpoint)
+        {
             Local([&]
                   {
+                DNDS_check_throw_info(!_active && _endpointBinding && _otherRateBinding, "no pending DITR initialization");
+                _endpointBinding->Check(endpoint, true);
+                _otherRateBinding->Check(_initialRate);
+                _otherRateBinding.reset();
                 _operations.Copy(_middleRate, _initialRate);
                 _operations.Copy(_endRate, _initialRate); });
             _active = true;

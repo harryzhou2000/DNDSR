@@ -1,0 +1,91 @@
+#pragma once
+
+#include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
+
+namespace DNDS::Cauchy
+{
+    /// Own the physical stage cursor and the agreements between stages.
+    /// Slots follow simulation order even on a control-only rank. Always
+    /// reload the domain from its slot after a solve that may redistribute.
+    /// The standalone API enters the same controller with a single slot.
+    class StageCoordinator
+    {
+        using Slots = std::vector<std::unique_ptr<Domain>>;
+        const Slots *_domains = nullptr;
+        Domain *_single = nullptr;
+        std::optional<SpatialBatch> _standalone;
+        const std::unique_ptr<SpatialBatch> *_batch = nullptr;
+        const NumericalReductions &_control;
+        MPI_Comm _comm;
+        int _root = 0;
+        bool _ssprk = false;
+
+        size_t Size() const { return _domains ? _domains->size() : 1; }
+        Domain *At(size_t i) const { return _domains ? (*_domains)[i].get() : _single; }
+        SpatialBatch &Spatial() { return _batch ? **_batch : *_standalone; }
+        template <class F>
+        void Visit(F &&f) const
+        {
+            for (size_t i = 0; i < Size(); ++i)
+                if (auto *domain = At(i))
+                    f(i, *domain);
+        }
+        StepResult Agree(StepResult local, const char *phase) const;
+        bool Pending() const;
+        DomainStageGroup PrepareGroup();
+        void EvaluateRates(const std::vector<EquationDofs *> &rates, bool initial);
+        StepResult CheckRates(const std::vector<EquationDofs *> &rates, bool initial);
+
+    public:
+        explicit StageCoordinator(Domain &);
+        StageCoordinator(const Slots &, const std::unique_ptr<SpatialBatch> &,
+                         const NumericalReductions &, MPI_Comm, int root, const TimeSettings &);
+        StepResult Begin(real dt);
+        StepResult Explicit();
+        StepResult Complete();
+
+        /// Both hooks belong to the outer simulation. They receive the
+        /// entire ready group. No domain can invoke a network operation
+        /// by returning an operand or registering an implicit callback.
+        template <class PrimeInterfaces, class SolveGroup>
+        StepResult Run(real dt, uint64_t &trial, PrimeInterfaces prime, SolveGroup solve)
+        {
+            if (auto result = Begin(dt); !result)
+                return result;
+            if (At(0))
+                trial = At(0)->TrialIdentifier();
+            if (!_single)
+                MPI_Bcast(&trial, 1, MPI_UINT64_T, _root, _comm);
+            while (Pending())
+            {
+                const auto description = PrepareGroup();
+                prime(description);
+                if (description.implicit)
+                {
+                    std::vector<std::optional<NonlinearSession>> sessions(Size());
+                    Visit([&](size_t i, Domain &domain)
+                          {
+                        sessions[i] = domain.PrepareGroupSolve();
+                        DNDS_check_throw_info(sessions[i], "implicit group has no solve record"); });
+                    if (solve(sessions, description))
+                        return StepResult::Interrupted();
+                    StepResult local;
+                    Visit([&](size_t i, Domain &domain)
+                          {
+                        if (auto state = domain.FinishGroupSolve(*sessions[i]); !state)
+                            local = std::move(state); });
+                    if (auto outcome = Agree(std::move(local), "nonlinear group completion"); !outcome)
+                        return outcome;
+                }
+                else if (auto result = Explicit(); !result)
+                    return result;
+                if (auto result = Complete(); !result)
+                    return result;
+            }
+            return {};
+        }
+
+        StepResult PrepareStandalone(real dt);
+    };
+}

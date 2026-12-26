@@ -116,18 +116,21 @@ namespace DNDS::Cauchy
         InitializeImplicit(settings, time);
         InitializeStatistics();
     }
+    bool Domain::LocalAdmissible(const EquationDofs &state) const
+    {
+        DNDS_assert(_problem.admissibility);
+        if (!_execution.meanCheck)
+            _execution.meanCheck.emplace(_problem.finiteVolume.Metrics(), *_problem.admissibility, _execution.ComputeStream().Context());
+        return bool(_execution.meanCheck->Evaluate(_execution.Engine(), _execution.ComputeStream(), state));
+    }
+
     bool Domain::Admissible(const EquationDofs &state) const
     {
         try
         {
-            DNDS_assert(_problem.admissibility);
             int valid = 0;
             _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          {
-                if (!_execution.meanCheck)
-                    _execution.meanCheck.emplace(_problem.finiteVolume.Metrics(), *_problem.admissibility,
-                                                 _execution.ComputeStream().Context());
-                valid = bool(_execution.meanCheck->Evaluate(_execution.Engine(), _execution.ComputeStream(), state)); });
+                                                          { valid = LocalAdmissible(state); });
             return _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
         }
         catch (...)
@@ -198,19 +201,19 @@ namespace DNDS::Cauchy
                 _execution.timeAuxiliary->cellSpectralSum->Owned(), cfl); });
         return _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(local);
     }
+    int Domain::StepAdmission(real dt) const
+    {
+        if (_state.internalResume)
+            return _state.timeStepper && (_steady || dt == _state.trialDt);
+        if (_statistics && !_problem.finiteVolume.PreparedGeometry().IsCurrent())
+            return -1;
+        if (!std::isfinite(dt) || dt <= 0 || (!_steady && (!std::isfinite(_state.time + dt) || _state.time + dt <= _state.time)))
+            return 0;
+        return LocalAdmissible(_state.accepted) ? 1 : -2;
+    }
+
     void Domain::BeginTrial(real dt)
     {
-        int valid = std::isfinite(dt) && dt > 0 && (_steady || (std::isfinite(_state.time + dt) && _state.time + dt > _state.time));
-        if (_statistics && !_problem.finiteVolume.PreparedGeometry().IsCurrent())
-            valid = -1;
-        valid = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
-        DNDS_check_throw_info(valid >= 0, "statistics require a fixed mesh and hole mask");
-        DNDS_check_throw_info(valid, "invalid Cauchy physical timestep");
-        real min = dt, max = dt;
-        min = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(min);
-        max = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Max>(max);
-        DNDS_check_throw_info(min == max, "Cauchy timestep differs between domain ranks");
-        DNDS_check_throw_info(Admissible(_state.accepted), "accepted Cauchy mean is inadmissible");
         _acceptedFlux.reset();
         _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
         _state.separateInitial = _sourceStrang || _problem.finiteVolume.HasRANSWallFunctionTargets();
@@ -218,8 +221,7 @@ namespace DNDS::Cauchy
         // Drain earlier engine work, then queue both copies on the same lane.
         // Trial initialization is an explicit publication boundary before the
         // method may take immediate reconstruction/history reservations.
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      {
+        {
             _execution.Synchronize();
             EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.accepted);
             // Establish the constraints on the new trial before taking any
@@ -228,7 +230,8 @@ namespace DNDS::Cauchy
             _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
                                                         _state.trial, _state.time);
             EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.trial);
-            _execution.Synchronize(); });
+            _execution.Synchronize();
+        }
         _lastFallbacks = 0;
         _lastAlpha = _lastBeta = 1;
         _lastAlphaCells = _lastBetaCells = 0;
@@ -241,9 +244,10 @@ namespace DNDS::Cauchy
         if (_sourceStrang)
         {
             ChemicalHalfStep(_state.accepted, _state.trial, .5 * dt);
-            _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          { EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.trial);
-                              _execution.Synchronize(); });
+            {
+                EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.trial);
+                _execution.Synchronize();
+            }
             // Euler's physical split does not reuse multistep transport
             // history across source jumps. Accepted split history is empty.
             if (_state.timeStepper)
@@ -252,12 +256,12 @@ namespace DNDS::Cauchy
     }
     void Domain::ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt)
     {
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      {
+        {
             _execution.Synchronize();
             const auto &workers = _execution.ChemicalWorkers();
             DNDS_check_throw_info(_problem.equation.HasMixture() && workers, "chemical source step requires its explicit mixture worker");
-            AdvanceChemicalSource(_problem.finiteVolume.Metrics(), _problem.equation, input, output, *workers, dt, _reactorControls); });
+            AdvanceChemicalSource(_problem.finiteVolume.Metrics(), _problem.equation, input, output, *workers, dt, _reactorControls);
+        }
     }
     StepResult Domain::FinishChemicalStep()
     {
@@ -266,10 +270,11 @@ namespace DNDS::Cauchy
         // The transport method has finished using its initial state. Reuse
         // that allocation as a distinct source output, then copy into trial.
         ChemicalHalfStep(_state.trial, _state.initial, .5 * _state.trialDt);
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      { EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.initial);
-                          _execution.Synchronize(); });
-        if (!Admissible(_state.trial))
+        {
+            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.initial);
+            _execution.Synchronize();
+        }
+        if (!LocalAdmissible(_state.trial))
             return StepResult::Rejected("chemical source candidate is inadmissible");
         return {};
     }
@@ -289,33 +294,6 @@ namespace DNDS::Cauchy
         UpdateImplicitSettings(source._implicitControls);
     }
 
-    StepResult Domain::PrepareStep(real dt)
-    {
-        DNDS_check_throw_info(!_problem.finiteVolume.PreparedGeometry().Immersed(),
-                              "immersed wall motion must advance through Simulation");
-        DNDS_check_throw_info(!_problem.finiteVolume.HasInterfaces(),
-                              "interface domains must advance through their Simulation");
-        if (auto start = BeginStep(dt); !start)
-            return start;
-        while (HasNextGroup())
-        {
-            PrepareGroup();
-            if (auto session = PrepareGroupSolve())
-            {
-                std::optional<SpatialBatch> observations;
-                if (session->CoupledStageNumber() == 2)
-                    observations.emplace(*_execution.Context().Rank(), _problem.finiteVolume, _state.trial.ComponentNumber());
-                SolveNonlinear(*session, observations ? &*observations : nullptr);
-                if (auto result = FinishGroupSolve(*session); !result)
-                    return result;
-            }
-            else if (auto result = ApplyExplicitGroup(); !result)
-                return result;
-            if (auto result = CompleteGroup(); !result)
-                return result;
-        }
-        return {};
-    }
     int Domain::GroupNumber() const
     {
         return _state.timeStepper ? _state.timeStepper->GroupNumber() : 3;
@@ -330,19 +308,17 @@ namespace DNDS::Cauchy
     {
         PrepareInterfaceReceiver(coupledStage)(RetainInterfaceInput(input, coupledStage));
     }
-    StepResult Domain::BeginStep(real dt)
+    EquationDofs *Domain::BeginTrialState(real dt)
     {
         // An exact restart already owns the restored trial. Keep ownership
         // continuously, including between groups and after PrepareStep.
         auto claim = _state.internalResume ? _stepClaim : _trialSlot.Acquire();
         DNDS_check_throw_info(claim && !_state.coordinatedPrepared, "domain step already in progress");
-        StepResult result;
+        EquationDofs *result = nullptr;
         _execution.Context().ClearEvaluationDependency();
         if (_state.internalResume)
         {
-            int valid = _steady || dt == _state.trialDt;
-            valid = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
-            DNDS_check_throw_info(valid && _state.timeStepper,
+            DNDS_check_throw_info((_steady || dt == _state.trialDt) && _state.timeStepper,
                                   "exact internal resume requires its stored physical dt");
             _state.coordinatedStage = _state.timeStepper->ActiveGroup().stage;
         }
@@ -352,20 +328,7 @@ namespace DNDS::Cauchy
             _problem.finiteVolume.BeginLimitedVRStage(*_state.reconstruction);
             _state.coordinatedStage = 0;
             if (_state.timeStepper)
-                _state.timeStepper->BeginStep(
-                    _state.initial, _state.trial, _state.time, dt,
-                    [this, &result](auto &state, auto &rate, real time, int stage)
-                    {
-                        EvaluateImplicitRate(state, rate, *_execution.workspace, time, stage);
-                        // DITR retains the initial rate as a term in both
-                        // implicit equations. DIRK checks its explicit stage
-                        // through the ordinary CompleteGroup rate callback.
-                        // Mapped rates already passed this check on the
-                        // original equation set, before any transfer.
-                        if (_algebraicRateComponent >= 0 && !_immersed)
-                            result = ValidateAlgebraicRate(rate, "initial state");
-                    },
-                    _steady);
+                result = _state.timeStepper->PrepareBeginStep(_state.initial, _state.trial, _state.time, dt, _steady);
         }
         _lastImplicit.clear();
         _lastCoupledIterations = 0;
@@ -521,52 +484,16 @@ namespace DNDS::Cauchy
         return {};
     }
 
-    StepResult Domain::ApplyExplicitGroup()
+    StepResult Domain::FinishStageState()
     {
-        DNDS_check_throw_info(_state.coordinatedPrepared &&
-                                  (!_state.stageGroup || !_state.stageGroup->implicit),
-                              "domain group is not explicit");
-        if (_state.stageGroup)
-            return {}; // The DIRK method prepared this explicit stage's state.
-        static constexpr real history[]{0, .75, 1. / 3};
-        static constexpr real weight[]{1, .25, 2. / 3}, times[]{0, 1, .5};
-        const int stage = _state.coordinatedStage;
-        return UpdateStage(_state.trialDt, history[stage], weight[stage],
-                           _state.time + times[stage] * _state.trialDt);
-    }
-
-    StepResult Domain::CompleteGroup()
-    {
-        StepResult result;
-        DNDS_check_throw_info(_state.coordinatedPrepared,
-                              "no prepared domain group to complete");
-        // The coupled stopping check already measured both rates in a fresh
-        // converged DITR solve. A resumed terminal cursor or an explicitly
-        // accepted cap must verify the immutable rates before publication.
-        if (_algebraicRateComponent >= 0 && _state.stageGroup->coupledStages == 2 &&
-            (_state.internalResume || !_lastImplicit.back().converged))
-            for (int stage = 0; stage < 2; ++stage)
-            {
-                const auto &rate = _state.timeStepper->CompletedCoupledRate(*_state.stageGroup, stage);
-                if (auto checked = ValidateAlgebraicRate(rate, stage == 0 ? "DITR midpoint" : "DITR endpoint", stage); !checked)
-                    return checked;
-            }
+        DNDS_check_throw_info(_state.coordinatedPrepared, "no prepared domain group to complete");
         if (_state.timeStepper)
-            _state.timeStepper->CompleteGroup(
-                *_state.stageGroup, _state.trial,
-                [this, &result](auto &state, auto &rate, real time, int stage)
-                {
-                    // Implicit stages already saved the terminal observed rate. Only the
-                    // explicit first stage needs its first spatial evaluation here.
-                    if (!_state.stageGroup->implicit)
-                        EvaluateImplicitRate(state, rate, *_execution.workspace, time, stage);
-                    if (_algebraicRateComponent >= 0 && (!_immersed || _state.stageGroup->implicit))
-                        result = ValidateAlgebraicRate(rate, stage == 0 ? "explicit initial stage" : "completed implicit stage", stage);
-                    if (_immersed && _state.stageGroup->implicit && result)
-                        _immersed->stages.at(stage).Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
-                });
-        if (!result)
-            return result;
+            _state.timeStepper->CompleteGroup(*_state.stageGroup, _state.trial,
+                                              [this](auto &state, auto &rate, real, int stage)
+                                              {
+                                                  if (_immersed && _state.stageGroup->implicit)
+                                                      _immersed->stages.at(stage).Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
+                                              });
         _state.coordinatedPrepared = false;
         _state.internalResume = false;
         _state.stageGroup.reset();
@@ -578,7 +505,7 @@ namespace DNDS::Cauchy
             if (_problem.finiteVolume.HasRANSWallFunctionTargets())
                 _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
                                                             _state.trial, candidateTime);
-            if (!Admissible(_state.trial))
+            if (!LocalAdmissible(_state.trial))
                 return StepResult::Rejected("coordinated candidate is inadmissible");
             _state.trialTime = candidateTime;
             _state.trialReady = true;

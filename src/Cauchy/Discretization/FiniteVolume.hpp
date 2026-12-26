@@ -915,6 +915,10 @@ namespace DNDS::Cauchy
         bool Admissible(const EquationDofs &state,
                         const AdmissibilityPolicy &policy) const;
         index LastFaceFallbacks(const Workspace &workspace) const;
+        /// Owned contributions. Read after RHS publication. The stage coordinator
+        /// reduces independent count and minimum slots before applying a blend.
+        index LocalFaceFallbacks(const Workspace &) const;
+        std::pair<index, real> LocalPositivityStats(const Workspace &) const;
         /// Prepare the correction's mean-state signals. For centered RANS,
         /// prepare the common mean gradient used by dTau and the source Jacobian.
         /// Quadrature derivatives stay paired with their original rates.

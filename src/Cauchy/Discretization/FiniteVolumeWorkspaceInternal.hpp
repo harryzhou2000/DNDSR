@@ -217,6 +217,12 @@ namespace DNDS::Cauchy
         };
         std::shared_ptr<PositivityWorkspace> positivity;
         std::unique_ptr<LimitedVRWorkspace> limitedVR;
+        /// Bound once after field construction, consumed only by SpatialBatch.
+        struct LimiterRoutes
+        {
+            R::TransferBinding branches, seeds, temporary;
+        };
+        std::optional<LimiterRoutes> limiterRoutes;
         ThermalPolicy thermal;
         /// Setup-resolved fixed-flow leaf. It owns immutable kernel reads; the
         /// surrounding Workspace still owns the only reconstruction/RHS
