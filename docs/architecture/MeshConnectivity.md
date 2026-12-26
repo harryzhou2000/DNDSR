@@ -501,12 +501,26 @@ transition code with `NativeMeshTransition::BuildOwned`.
    the same leader. The controller submits a combined lookup across mesh
    groups, waits and returns results to the corresponding local builders.
    The rank numbers in those results are in the mesh communicator.
-3. The controller constructs placement routes, then uses another combined
-   lookup to remap remote references. It submits relation payloads for
-   every slot before retiring the batch and sorting ordered aliases.
-   Companion payloads have a separate completion point. Final assembly
-   materializes the requested ghost closure. The coordinator reserves all
-   destination handles and field attachments before publishing any.
+3. The numbering phase packs counts for all entity families. Its provider
+   posts independent reductions, inclusive prefix scans and incoming counts
+   on member communicators before waiting. The resulting offsets also
+   define the new owned spaces. A combined lookup resolves remote references.
+4. The payload phase groups relations and companions by element type.
+   Runtime binds the joint routes and starts one transfer group. The local
+   finish restores each storage layout, attaches aliases and sorts only the
+   required relations. The final assembler builds the ghost closure. All
+   destination handles and field attachments are reserved before publication.
+
+`Setup::RunMeshPhases` expands a fixed sequence of `MeshPhase` types.
+The mesh list and dependency depth are runtime inputs. For each phase the
+driver runs the named local preparation over the members, calls the
+phase provider's `Submit(batch)` once, waits for that round, then runs the
+optional local completion over the members. The provider knows the protocol
+and can combine compatible requests or post independent ones. It owns any
+requests and buffer leases through completion. A control rank with an empty
+member list still enters the provider. The driver can use a blocking
+agreement across the complete batch at a dependency boundary. A per-mesh
+preflight inside the local loop would violate this ordering.
 
 The default follow list moves nodes and boundary records with cells.
 An explicit list replaces that default. TreeOverset includes both and
@@ -516,9 +530,9 @@ A physical periodic boundary follows its own side. This preserves
 persistent IDs and ordered topology across an ownership change. Explicit
 destruction and recreation allocates new identities.
 
-Some providers still make blocking calls within a mesh group, including
-missing inverse construction, permutation and route setup, and final
-closure. A combined payload wait does not remove those dependencies.
+Missing inverse construction, final closure, explicit topology recreation
+and attached field adapters still contain blocking subgroup work. The
+typed schedule above covers the owned transition between those operations.
 
 ## Closure and sentinels
 

@@ -6,6 +6,8 @@
 #include "Geom/TreeOverset/ActiveAssembly.hpp"
 #include "Geom/TreeOverset/ActiveMeshRead.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
+#include "Geom/Setup/MeshPhases.hpp"
+#include "Geom/Setup/PartitionCounts.hpp"
 #include "Geom/TreeOverset/OversetTransition.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
@@ -20,6 +22,87 @@
 #include "TreeOversetFixture.hpp"
 
 static DNDS::MPIInfo world;
+
+namespace
+{
+    struct PhaseProbe
+    {
+        using Counts = G::Setup::PartitionCounts<2>;
+        int slot;
+        std::vector<int> &trace;
+        Counts counts;
+        void Prepare()
+        {
+            trace.push_back(10 + slot);
+            counts.Prepare(world.size);
+            for (int i = 0; i <= world.rank; ++i)
+                counts.Add(0, world.rank, slot);
+            counts.Add(1, world.rank, world.rank);
+            counts.Seal();
+        }
+        void Consume()
+        {
+            trace.push_back(40 + slot);
+            const auto total = world.size * (world.size + 1) / 2;
+            CHECK(counts.totals[2 * slot] == total);
+            CHECK(counts.inclusive[2 * slot] == (world.rank + 1) * (world.rank + 2) / 2);
+            CHECK(counts.LocalOnly(1));
+            for (int peer = 0; peer < world.size; ++peer)
+                CHECK(counts.incoming[2 * peer] == (world.rank == slot ? peer + 1 : 0));
+        }
+        void Reject()
+        {
+            if (!world.rank && slot == 1)
+                throw std::runtime_error("last member rejected");
+        }
+    };
+
+    struct ProbeBatch
+    {
+        const DNDS::MPIInfo &control;
+        std::vector<PhaseProbe *> members;
+        std::vector<int> &trace;
+    };
+
+    struct ProbeExchange
+    {
+        PhaseProbe::Counts::Round round;
+        std::vector<int> &trace;
+        static ProbeExchange Submit(ProbeBatch &batch)
+        {
+            ProbeExchange operation{{batch.control, batch.members.size()}, batch.trace};
+            for (auto *mesh : batch.members)
+            {
+                batch.trace.push_back(20 + mesh->slot);
+                operation.round.Post(batch.control.comm, mesh->counts);
+            }
+            return operation;
+        }
+        void Wait()
+        {
+            trace.push_back(30);
+            round.Wait();
+        }
+    };
+}
+
+TEST_CASE("Typed mesh phases submit every group before waiting and reject before any post")
+{
+    if (world.size < 2)
+        return;
+    std::vector<int> trace;
+    trace.reserve(14);
+    PhaseProbe a{0, trace, {}}, b{1, trace, {}};
+    ProbeBatch batch{world, {&a, &b}, trace};
+    using Count = G::Setup::MeshPhase<&PhaseProbe::Prepare, ProbeExchange, &PhaseProbe::Consume>;
+    G::Setup::RunMeshPhases<Count, Count>(batch);
+    const std::vector<int> expected{10, 11, 20, 21, 30, 40, 41, 10, 11, 20, 21, 30, 40, 41};
+    CHECK(trace == expected);
+    trace.clear();
+    using Rejected = G::Setup::MeshPhase<&PhaseProbe::Reject, ProbeExchange>;
+    CHECK_THROWS(G::Setup::RunMeshPhases<Rejected>(batch));
+    CHECK(trace.empty());
+}
 
 TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed and absent owners")
 {

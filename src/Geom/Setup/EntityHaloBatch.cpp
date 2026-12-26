@@ -1,5 +1,5 @@
 #include "EntityHaloBatch.hpp"
-#include <numeric>
+#include "Geom/Setup/ControlRanks.hpp"
 
 namespace DNDS::Geom::Setup
 {
@@ -70,15 +70,8 @@ namespace DNDS::Geom::Setup
                 auto &slot = inputs[i];
                 if (!slot.space) continue;
                 slot.columns = columns;
-                std::vector<int> from(count), actual(count);
-                std::iota(from.begin(),from.end(),0);
-                MPI_Group a = MPI_GROUP_NULL, b = MPI_GROUP_NULL;
-                const int first = MPI_Comm_group(slot.domain, &a), second = MPI_Comm_group(mpi.comm, &b);
-                const int status = first == MPI_SUCCESS && second == MPI_SUCCESS ?
-                    MPI_Group_translate_ranks(a, count, from.data(), b, actual.data()) : MPI_ERR_GROUP;
-                if (a != MPI_GROUP_NULL) MPI_Group_free(&a);
-                if (b != MPI_GROUP_NULL) MPI_Group_free(&b);
-                DNDS_check_throw_info(status == MPI_SUCCESS && actual == expected, "entity halo domain rank translation differs");
+                const auto actual = ControlRanks(slot.domain, count, mpi.comm);
+                DNDS_check_throw_info(actual == expected, "entity halo domain rank translation differs");
                 const auto numbering = slot.space->ReadNumbering();
                 auto request = [&](index global)
                 {

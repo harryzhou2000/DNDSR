@@ -1,6 +1,6 @@
 #include "NativeMigration.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
-#include <numeric>
+#include "Geom/Setup/ControlRanks.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -41,18 +41,7 @@ namespace DNDS::Geom::TreeOverset
             const auto domain = source->getMPI();
             local[2*i]=domain.rank+1;
             local[2*i+1]=domain.size;
-            std::vector<int> ranks(size_t(domain.size));
-            std::iota(ranks.begin(), ranks.end(), 0);
-            translated.resize(size_t(domain.size));
-            MPI_Group a = MPI_GROUP_NULL, b = MPI_GROUP_NULL;
-            const int first = MPI_Comm_group(domain.comm, &a), second = MPI_Comm_group(mpi.comm, &b);
-            const int status = first == MPI_SUCCESS && second == MPI_SUCCESS ?
-                MPI_Group_translate_ranks(a, domain.size, ranks.data(), b, translated.data()) : MPI_ERR_GROUP;
-            if (a != MPI_GROUP_NULL) MPI_Group_free(&a);
-            if (b != MPI_GROUP_NULL) MPI_Group_free(&b);
-            DNDS_check_throw_info(status == MPI_SUCCESS &&
-                std::none_of(translated.begin(), translated.end(), [](int rank) { return rank == MPI_UNDEFINED; }),
-                "FG communicator must be a coupling subgroup");
+            translated = Setup::ControlRanks(domain.comm, domain.size, mpi.comm);
                 } });
             Setup::AgreeControl(coupling, description);
             if (!width)
