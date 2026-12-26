@@ -435,6 +435,57 @@ TEST_CASE("SFC redistribution preserves live foreground transfers on the shared 
     }
 }
 
+TEST_CASE("Overset recuts keep each retained face with an incident cell")
+{
+    if (world.size < 2)
+        return;
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    auto fixture = Fixture(world, coupling);
+    const auto original = fixture.mesh->Entities(G::EntityKind::Face);
+    REQUIRE(original.NumGlobal() == 56);
+    std::vector<DNDS::index> ids(56);
+    if (world.rank == 0)
+    {
+        REQUIRE(original.NumOwned() == 56);
+        for (DNDS::index i = 0; i < 56; ++i)
+            ids[i] = fixture.mesh->OriginalEntityId(G::EntityKind::Face, i);
+    }
+    MPI_Bcast(ids.data(), 56, DNDS::DNDS_MPI_INDEX, 0, world.comm);
+    std::sort(ids.begin(), ids.end());
+    for (bool split : {false, true})
+    {
+        std::vector<int> targets(size_t(fixture.mesh->NumCell()), 1);
+        if (split)
+            for (size_t i = 0; i < targets.size(); ++i)
+                targets[i] = int((i / 2) % size_t(world.size));
+        auto migrated = O::PrepareNativeMigration(coupling, 0, fixture.mesh, fixture.fields, targets);
+        auto &mesh = *migrated.mesh;
+        auto read = mesh.AcquireRead(G::MeshReadRequirements::CellFlux());
+        const auto view = read.HostView();
+        std::vector<int> seen(ids.size());
+        for (DNDS::index f = 0; f < mesh.NumFace(); ++f)
+        {
+            bool local = false;
+            for (auto c : view.FaceCells(f))
+                local |= c >= 0 && c < mesh.NumCell();
+            CHECK(local);
+            auto id = mesh.OriginalEntityId(G::EntityKind::Face, f);
+            auto pos = std::lower_bound(ids.begin(), ids.end(), id);
+            if (pos != ids.end() && *pos == id)
+                ++seen[size_t(pos - ids.begin())];
+        }
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{seen.data(), seen.size()}, world.comm);
+        CHECK(seen == std::vector<int>(56, 1));
+        if (!split)
+        {
+            CHECK(mesh.Entities(G::EntityKind::Cell).NumLocal() == (world.rank == 1 ? 32 : 0));
+            CHECK(mesh.Entities(G::EntityKind::Face).NumLocal() == (world.rank == 1 ? 56 : 0));
+        }
+        CheckFields({migrated.mesh, migrated.fields});
+        CheckFields(fixture);
+    }
+}
+
 TEST_CASE("Native migration checks every schema and reserves all destinations before publication")
 {
     using Transition = G::PreparedMeshTransition;

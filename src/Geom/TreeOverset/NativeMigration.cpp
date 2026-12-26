@@ -1,4 +1,5 @@
 #include "NativeMigration.hpp"
+#include "Geom/Transition/NativeMeshTransition.hpp"
 #include <numeric>
 
 namespace DNDS::Geom::TreeOverset
@@ -129,6 +130,16 @@ namespace DNDS::Geom::TreeOverset
             result.fields = fields.Fork(*source);
             lane.registrations = result.fields.Register();
             lane.input.explicitMaps.push_back({EntityKind::Cell, std::move(targetDomain)});
+            // An explicit list replaces the node/boundary defaults. Keep the
+            // physical periodic side for Bnd. Face and Edge follow an incident
+            // cell so a vacated rank cannot keep the entire old cell closure.
+            const auto state=source->CurrentNativeState();
+            lane.input.follows={{EntityKind::Node,EntityKind::Cell,Adj::Node2Cell},
+                                {EntityKind::Bnd,EntityKind::Cell,NativeBoundaryPlacementRelation(*state)}};
+            if(state->HasEntities(EntityKind::Face))
+                lane.input.follows.push_back({EntityKind::Face,EntityKind::Cell,Adj::Face2Cell});
+            if(state->HasEntities(EntityKind::Edge))
+                lane.input.follows.push_back({EntityKind::Edge,EntityKind::Cell,Adj::Edge2Cell});
             lane.handle.emplace(source);
             } });
         std::vector<std::optional<PreparedMeshTransition::Request>> requests;
