@@ -161,7 +161,18 @@ namespace DNDS::Cauchy
         return [observe = std::move(observe)]
         { return observe().norms; };
     }
-    std::function<std::vector<real>()> NonlinearOperators::SubmitPressureSum(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, std::shared_ptr<NonlinearNormSum> global) const
+    std::pair<R::Buffer, R::Buffer> NonlinearOperators::DeviceAlpha() const
+    {
+#ifdef DNDS_USE_CUDA
+        DNDS_check_throw_info(!_data->globalAlpha && _data->context.device.space == R::MemorySpace::CUDA, "local CUDA alpha summary required");
+        auto summary = _data->summary.Storage();
+        return {summary.Subspan(offsetof(CUDA::NonlinearSummary, limited), sizeof(index)),
+                summary.Subspan(offsetof(CUDA::NonlinearSummary, minimum), sizeof(real))};
+#else
+        throw std::logic_error("CUDA nonlinear operators are not compiled");
+#endif
+    }
+    std::function<std::vector<real>()> NonlinearOperators::SubmitLocalPressure(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, std::shared_ptr<LocalNorm> local) const
     {
         _data->Check(engine, stream, state);
         DNDS_check_throw_info(state.Schema().AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure,
@@ -190,11 +201,17 @@ namespace DNDS::Cauchy
 #else
         Unavailable device;
 #endif
-        auto observe = _data->SubmitReduction(engine, stream, 1, std::move(reads), {}, std::move(host), std::move(device), global ? global->Partial() : nullptr);
+        auto observe = _data->SubmitReduction(engine, stream, 1, std::move(reads), {}, std::move(host), std::move(device), std::move(local));
+        return [observe = std::move(observe)]
+        { return observe().norms; };
+    }
+    std::function<std::vector<real>()> NonlinearOperators::SubmitPressureSum(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, std::shared_ptr<NonlinearNormSum> global) const
+    {
+        auto observe = SubmitLocalPressure(engine, stream, state, global ? global->Partial() : nullptr);
         if (global)
             global->Submit(engine, stream);
         return [observe = std::move(observe), global]
-        { if (global) global->Publish(); return observe().norms; };
+        { if (global) global->Publish(); return observe(); };
     }
     real NonlinearOperators::PressureMean(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {

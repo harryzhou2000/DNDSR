@@ -19,6 +19,17 @@ namespace DNDS::Cauchy
         real time;
     };
 
+    /// A prescribed correction reuses the method rate. Only a changed
+    /// packet or field invalidates the matching auxiliary publication.
+    struct CorrectionInput
+    {
+        SpatialInput input;
+        AuxiliaryValues &values;
+        bool stale;
+        std::shared_ptr<const QueuedEvaluationDependency> dependency;
+        std::function<void()> publish;
+    };
+
     /// Accepted means for a CFL query. Each state alias pins the accepted
     /// rows. A gradient-dependent slot supplies its own raw gradient route.
     struct SpectralInput
@@ -26,11 +37,13 @@ namespace DNDS::Cauchy
         const FiniteVolume &plan;
         EquationDofs state;
         AuxiliaryValues &values;
-        const std::vector<Runtime::TransferBinding> &means;
+        const std::vector<Runtime::TransferBinding> *means;
         MeanGradients *gradients;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
         AuxiliaryInputs inputs;
         real time;
+        FiniteVolume::ReconstructionState *reconstruction = nullptr;
+        const QueuedEvaluationDependency *dependency = nullptr;
     };
     struct MeanResidual
     {
@@ -121,6 +134,16 @@ namespace DNDS::Cauchy
         bool DITR() const { return _ditr; }
         /// Publish the accepted spectral sums without touching VR state.
         void PrepareSpectral(std::vector<SpectralInput> &);
+        /// Collect all stale correction means before consuming any of
+        /// their ghosts. Standalone entry points pass a single request.
+        static void PrepareCorrections(const Runtime::CommunicationContext &, Runtime::EagerEngine &,
+                                       const Runtime::ExecutionStream &, const Runtime::ExecutionStream &, const std::vector<CorrectionInput> &);
+
+    private:
+        static void RunSpectral(const Runtime::CommunicationContext &, Runtime::EagerEngine &,
+                                const Runtime::ExecutionStream &, const Runtime::ExecutionStream &, std::vector<SpectralInput> &);
+
+    public:
         /// Low-order positivity probes do not need modal sweeps.
         void EvaluateMeans(const std::vector<MeanResidual> &);
         /// Exactly one frozen-neighbor step on each modal slot in the subset.

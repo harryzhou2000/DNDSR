@@ -166,6 +166,7 @@ set(CPPS
     Implicit/LinearProblem_ILU.cpp
     Implicit/LinearSolver.cpp
     Implicit/RankLinearSystem.cpp
+    Implicit/CorrectionBatch.cpp
     Implicit/RankLinearGeometry.cpp
     Implicit/InterfaceLinearization.cpp
     Implicit/LocalAMGPreconditioner.cpp

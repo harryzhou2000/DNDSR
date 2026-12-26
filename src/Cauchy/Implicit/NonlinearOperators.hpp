@@ -71,6 +71,13 @@ namespace DNDS::Cauchy
         std::function<std::vector<real>()> SubmitPressureSum(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, std::shared_ptr<NonlinearNormSum>) const;
 
     public:
+        /// Return only the rank's pressure integral and volume. Publication
+        /// and the gauge decision belong to the group controller.
+        std::function<std::vector<real>()> SubmitLocalPressure(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                                               const EquationDofs &, std::shared_ptr<LocalNorm>) const;
+        /// Borrow the two CUDA summary scalars until the next nonlinear
+        /// reduction on this stream. No device-to-host-to-device staging.
+        std::pair<Runtime::Buffer, Runtime::Buffer> DeviceAlpha() const;
         /// Observe the active-volume-weighted domain mean of ACM pressure.
         /// A globally empty active domain is rejected before mutation.
         real PressureMean(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;

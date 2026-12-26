@@ -52,7 +52,7 @@ namespace DNDS::Cauchy
             AuxiliaryInputs inputs;
             if (execution.interfaces->active)
                 inputs.boundary.Emplace(*execution.interfaces->active);
-            return {fv, std::move(state), *execution.timeAuxiliary, execution.timeMeanHalo,
+            return {fv, std::move(state), *execution.timeAuxiliary, &execution.timeMeanHalo,
                     execution.timeMeanGradients ? &*execution.timeMeanGradients : nullptr,
                     execution.ChemicalWorkers(), inputs, d._state.time};
         }

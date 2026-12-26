@@ -467,6 +467,29 @@ per donor cell. The approximate Jacobian uses cell means and frozen face
 signals. The nonlinear flux still receives the reconstructed trace. Held
 rows supply their physical means and impose zero increments.
 
+The [correction controller](../../src/Cauchy/Implicit/CorrectionBatch.cpp)
+orders four operations around the common linear solve.
+
+1. Resolve which DITR cached rates need fresh auxiliary quantities. A
+   receiver that invalidates its packet requires all members of its domain
+   to serve the mean and, where needed, gradient exchange. A rank with
+   no cells can still be a member. A nonmember has no such exchange.
+2. Collect the local pseudo-time forecasts. Sum limited-cell counts and
+   take alpha minima in separate arrays indexed by the simulation domain
+   number. Missing and held slots contribute zero counts and unit minima.
+   Apply each domain's own decision before gathering the linear RHS.
+3. After the common solve, scatter increments into private candidates.
+   Apply wall constraints, combine increment statistics and project a
+   free, disconnected pressure datum when present. Connected pressure
+   components retain their separate group projection.
+4. Validate all candidates before publishing any mean. A control-only rank
+   participates in admission and has no domain callback or CUDA workspace.
+   The same protocol handles both stage slots and ordinary implicit updates.
+
+The independent `perDomain` providers have separate solver workspaces and
+stopping criteria. The combined correction schedule described here applies
+to `rankLocal`.
+
 The block width includes the turbulence variables and independent species.
 ACM differentiates its numerical flux across the complete state. Compressible
 RANS and mixture blocks use the equation's pressure derivatives and include

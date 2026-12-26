@@ -1,11 +1,33 @@
 #pragma once
 
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
+#include "Cauchy/Implicit/PositivityReduction.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 
 namespace DNDS::Cauchy
 {
     struct RankLinearGeometry;
+    struct CorrectionInput;
+    class LocalNorm;
+    class NonlinearOperators;
+
+    /// Local kernels for one full-system correction. The controller owns the
+    /// agreement between forecast and assembly, and between trial and commit.
+    /// No trial may change accepted means before every candidate passes.
+    struct LocalCorrection
+    {
+        NonlinearOperators &operators;
+        std::array<real, 4> controls;
+        bool forecastLimited, incrementLimited;
+        std::function<AlphaStatistics()> forecast;
+        std::function<void(AlphaStatistics)> acceptForecast;
+        std::function<AlphaStatistics(const EquationDofs &)> trial;
+        std::shared_ptr<LocalNorm> pressure;
+        std::function<void()> validate;
+        std::function<void(AlphaStatistics)> commit;
+        std::shared_ptr<CorrectionInput> auxiliary = {};
+    };
+
     /// One immutable linearization, valid through the group correction.
     /// Held domains still provide the physical means for remote donor rows.
     struct DomainLinearRows
@@ -19,6 +41,7 @@ namespace DNDS::Cauchy
         std::function<void(const EquationDofs &, const Linear::LinearIterationReport &)> apply;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {};
         Runtime::ExecutionStream stream{};
+        std::shared_ptr<LocalCorrection> correction = {};
     };
 
     /// Static row permutation, interface incidence and persistent increment halo.

@@ -50,98 +50,8 @@ namespace DNDS::Cauchy
                                             real time,
                                             OptionalRef<const QueuedEvaluationDependency> dependency) const
     {
-        {
-            auto reconstructionSession = reconstruction.session.Acquire();
-            auto workspaceSession = work.session.Acquire();
-            reconstruction.binding.Check(state);
-            const auto local = [&](auto &&action)
-            {
-                Metrics().Communication()->LocalStage(std::forward<decltype(action)>(action));
-            };
-            std::optional<AuxiliaryPreparation> preparation;
-            std::optional<BoundaryInputs> boundary;
-            const bool gradientAuxiliary = _data->fluxPolicy.UsesDESDissipation() ||
-                                           (_data->equation.HasRANS() && _data->equation.RANS().ComponentNumber() == 2);
-            local([&]
-                  {
-            ValidateWorkspace(state, work);
-            DNDS_check_throw_info(engine.Owns(stream) && engine.Owns(communication) &&
-                                      stream.Context().device == Device() && communication.Context().device == Device(),
-                                  "equation correction stream or placement differs");
-            AuxiliaryInputs inputs;
-            inputs.deferBoundary = bool(dependency);
-            if (dependency)
-            {
-                DNDS_check_throw_info(dependency->incoming, "correction interface refresh has no stable receiver buffers");
-                boundary = *dependency->incoming;
-                ValidateBoundaryLayout(*boundary);
-            }
-            if (work.incoming && !dependency)
-            {
-                boundary = *work.incoming;
-                inputs.boundary.Emplace(*boundary);
-            }
-            if (!gradientAuxiliary)
-                preparation.emplace(BeginAuxValues(state, auxiliary, time, work.workers, inputs)); });
-            if (gradientAuxiliary)
-                EnsureMeanGradientWorkspace(state, work);
-            OperatorSchedule schedule(engine, stream, communication,
-                                      _data->settings.execution.overlap);
-            std::vector<Algebra::DofHalo<>::Operation> transfers;
-            transfers.reserve(reconstruction.meanHalo.size());
-            ++reconstruction.meanEpoch;
-            for (auto &halo : reconstruction.meanHalo)
-                transfers.push_back(halo.BeginAfter(reconstruction.meanEpoch, engine, communication, stream.Record(),
-                                                    _data->settings.CheckHaloFreshness()));
-            if (preparation && _data->settings.execution.overlap)
-            {
-                if (dependency)
-                    preparation->ApplyInterfaceIndependent(engine, stream);
-                else
-                    preparation->Apply(engine, stream, CFV::ReconstructionRegion::Core);
-            }
-            if (dependency)
-            {
-                schedule.PublishAfter(dependency->completion, [plan = *this, publish = dependency->publish, boundary, time]
-                                      {
-                publish();
-                plan.ValidateBoundaryPublication(*boundary, time); });
-                if (preparation)
-                {
-                    preparation->BindBoundary(*boundary);
-                    if (_data->settings.execution.overlap)
-                        preparation->Apply(engine, stream, CFV::ReconstructionRegion::Core);
-                }
-            }
-            for (auto &transfer : transfers)
-                schedule.AwaitPublished(std::move(transfer));
-            transfers.clear();
-            const auto rest = schedule.DependentRegion();
-            local([&]
-                  {
-            if (gradientAuxiliary)
-            {
-                AuxiliaryInputs inputs;
-                if (boundary) inputs.boundary.Emplace(*boundary);
-                inputs.deferBoundary = bool(dependency);
-                preparation.emplace(QueueMeanGradientAuxValues(state, auxiliary, *work.meanGradients,
-                    engine, stream, communication, time, work.workers, inputs, false));
-            }
-            else preparation->Apply(engine, stream, rest);
-            schedule.Join();
-            if (gradientAuxiliary)
-            {
-                FinishMeanGradientAuxValues(state, auxiliary, *work.meanGradients, *preparation);
-                work.centerGradientInput.emplace(state, boundary, time);
-            }
-            else preparation->Finish(auxiliary);
-                if (_data->settings.CheckHaloFreshness())
-                    for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
-                        reconstruction.meanHalo[iField].RequireCurrent(state.PhysicalField(iField), reconstruction.meanEpoch);
-
-            work.PublishQueuedPhases(); });
-        }
-        EnsureCenterSourceGradient(state, reconstruction, work, engine, stream, communication, time);
+        SpatialBatch::PrepareCorrections(*Metrics().Communication(), engine, stream, communication,
+                                         {{{*this, state, reconstruction, work, time}, auxiliary, true, dependency ? std::make_shared<QueuedEvaluationDependency>(*dependency) : nullptr, {}}});
     }
     void FiniteVolume::EnsureCenterSourceGradient(EquationDofs &state, ReconstructionState &reconstruction, Workspace &work,
                                                   R::EagerEngine &engine, const R::ExecutionStream &compute,
@@ -153,10 +63,9 @@ namespace DNDS::Cauchy
             return;
         auto reconstructionSession = reconstruction.session.Acquire();
         auto workspaceSession = work.session.Acquire();
-        const auto context = Metrics().Communication();
+
         OptionalRef<const R::Array<real>> incoming;
-        context->LocalStage([&]
-                            {
+        {
             ValidateWorkspace(state, work);
             reconstruction.binding.Check(state);
             DNDS_check_throw_info(!HasInterfaces() || work.incoming, "centered gradient needs a current interface packet");
@@ -167,7 +76,8 @@ namespace DNDS::Cauchy
             }
             if (_data->settings.CheckHaloFreshness())
                 for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
-                    reconstruction.meanHalo[field].RequireCurrent(state.PhysicalField(field), reconstruction.meanEpoch); });
+                    reconstruction.meanHalo[field].RequireCurrent(state.PhysicalField(field), reconstruction.meanEpoch);
+        }
         if (_data->geometry.Immersed() && !_data->shiftedWallSites)
         {
             compute.Record().WaitHost();
@@ -180,11 +90,11 @@ namespace DNDS::Cauchy
         OperatorSchedule schedule(engine, compute, communication, false);
         SubmitMeanGradientBoundary(engine, compute, state, gradients, time, work.workers, incoming);
         SubmitMeanGradientRows(engine, compute, state, gradients, CFV::ReconstructionRegion::All);
-        context->LocalStage([&]
-                            {
+        {
             schedule.Join();
             CheckMeanGradientBoundary(gradients);
-            work.centerGradientInput.emplace(state, work.incoming, time); });
+            work.centerGradientInput.emplace(state, work.incoming, time);
+        }
     }
     void FiniteVolume::Evaluate(EquationDofs &state, EquationDofs &residual, ReconstructionState &reconstruction, Workspace &work,
                                 Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream, real time, OptionalRef<R::Array<real>> sourceDerivative) const
@@ -1348,33 +1258,125 @@ namespace DNDS::Cauchy
 
     void SpatialBatch::PrepareSpectral(std::vector<SpectralInput> &inputs)
     {
+        RunSpectral(*_transfers, _rank.Engine(), _rank.Compute(), _rank.Communication(), inputs);
+    }
+
+    void SpatialBatch::PrepareCorrections(const R::CommunicationContext &control, R::EagerEngine &engine,
+                                          const R::ExecutionStream &compute, const R::ExecutionStream &communication,
+                                          const std::vector<CorrectionInput> &rows)
+    {
+        std::vector<SpectralInput> requests;
+        std::vector<R::SessionAccess::Lease> sessions;
+        control.LocalStage([&]
+                           {
+            for(const auto &r:rows)
+            {
+                if(!r.stale) continue;
+                auto &[plan,state,rec,work,time]=r.input;
+                sessions.push_back(rec.session.Acquire());
+                sessions.push_back(work.session.Acquire());
+                rec.binding.Check(state);
+                plan.ValidateWorkspace(state,work);
+                DNDS_check_throw_info(engine.Owns(compute) && engine.Owns(communication) &&
+                            compute.Context().device==plan.Device() && communication.Context().device==plan.Device(),
+                            "equation correction stream or placement differs");
+                const auto &equation=plan.Equation();
+                const bool gradient=plan._data->fluxPolicy.UsesDESDissipation() ||
+                       (equation.HasRANS() && equation.RANS().ComponentNumber()==2);
+                if(gradient) plan.EnsureMeanGradientWorkspace(state,work);
+                AuxiliaryInputs inputs;
+                inputs.deferBoundary=bool(r.dependency);
+                if(r.dependency)
+                {
+                    DNDS_check_throw_info(r.dependency->incoming,"correction refresh has no incoming packet");
+                    plan.ValidateBoundaryLayout(*r.dependency->incoming);
+                    if(gradient) inputs.boundary.Emplace(*r.dependency->incoming);
+                }
+                else if(work.incoming)
+                    inputs.boundary.Emplace(*work.incoming);
+                requests.push_back({plan,state.NumericAlias(),r.values,nullptr,
+                    gradient ? &*work.meanGradients : nullptr,work.workers,inputs,time,&rec,r.dependency.get()});
+            } });
+        RunSpectral(control, engine, compute, communication, requests);
+        sessions.clear();
+        control.LocalStage([&]
+                           {
+            size_t indexOfRequest=0;
+            for(const auto &r:rows)
+            {
+                auto &[plan,state,rec,work,time]=r.input;
+                if(r.stale)
+                {
+                    if(requests.at(indexOfRequest++).gradients)
+                        work.centerGradientInput.emplace(state,work.incoming,time);
+                    if(plan.Settings().CheckHaloFreshness())
+                        for(index field=0;field<state.PhysicalFieldNumber();++field)
+                            rec.meanHalo[field].RequireCurrent(state.PhysicalField(field),rec.meanEpoch);
+                    work.PublishQueuedPhases();
+                }
+                plan.EnsureCenterSourceGradient(state,rec,work,engine,compute,communication,time);
+                if(r.stale && r.publish) r.publish();
+            } });
+    }
+
+    void SpatialBatch::RunSpectral(const R::CommunicationContext &control, R::EagerEngine &engine,
+                                   const R::ExecutionStream &compute, const R::ExecutionStream &communication,
+                                   std::vector<SpectralInput> &inputs)
+    {
         using Region = CFV::ReconstructionRegion;
         using Preparation = FiniteVolume::AuxiliaryPreparation;
-        auto &engine = _rank.Engine();
-        const auto &compute = _rank.Compute();
-        const auto &communication = _rank.Communication();
         std::vector<std::optional<Preparation>> preparations(inputs.size());
         OperatorSchedule schedule(engine, compute, communication, true);
         SpatialHalos halos;
         for (auto &r : inputs)
-            halos.Add(r.gradients ? r.gradients->_data->meanHalo : r.means);
-        halos.Post(*_transfers, engine, compute, communication);
+        {
+            if (auto *rec = r.reconstruction)
+            {
+                ++rec->meanEpoch;
+                for (auto &halo : rec->meanHalo)
+                    halos.Add(halo.Prepare(rec->meanEpoch, engine, compute));
+            }
+            else
+                halos.Add(r.gradients ? r.gradients->_data->meanHalo : *r.means);
+        }
+        halos.Post(control, engine, compute, communication);
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            auto &r = inputs[i];
+            if (r.gradients)
+                continue;
+            preparations[i].emplace(r.plan.BeginAuxValues(r.state, r.values, r.time, r.workers, r.inputs));
+            if (r.plan.Settings().execution.overlap)
+            {
+                if (r.dependency)
+                    preparations[i]->ApplyInterfaceIndependent(engine, compute);
+                else
+                    preparations[i]->Apply(engine, compute, Region::Core);
+            }
+        }
         for (size_t i = 0; i < inputs.size(); ++i)
         {
             auto &r = inputs[i];
             const bool overlap = r.plan.Settings().execution.overlap;
+            if (const auto *dependency = r.dependency)
+            {
+                schedule.PublishAfter(dependency->completion, [plan = r.plan, publish = dependency->publish, boundary = dependency->incoming, time = r.time]
+                                      {
+                    publish();
+                    plan.ValidateBoundaryPublication(*boundary,time); });
+                if (preparations[i])
+                {
+                    preparations[i]->BindBoundary(*dependency->incoming);
+                    if (overlap)
+                        preparations[i]->Apply(engine, compute, Region::Core);
+                }
+            }
             if (r.gradients)
             {
-                auto centers = r.plan.CheckGradientInputs(r.state, *r.gradients, r.time, r.inputs, true);
+                auto centers = r.plan.CheckGradientInputs(r.state, *r.gradients, r.time, r.inputs, !r.reconstruction);
                 r.plan.SubmitMeanGradientBoundary(engine, compute, r.state, *r.gradients, r.time, r.workers, centers);
                 if (overlap)
                     r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, Region::Core);
-            }
-            else
-            {
-                preparations[i].emplace(r.plan.BeginAuxValues(r.state, r.values, r.time, r.workers, r.inputs));
-                if (overlap)
-                    preparations[i]->Apply(engine, compute, Region::Core);
             }
         }
         halos.Consume(schedule, compute);
@@ -1388,7 +1390,7 @@ namespace DNDS::Cauchy
             preparations[i].emplace(r.plan.PrepareGradientProperties(r.state, r.values, *r.gradients, r.time, r.workers, r.inputs));
             halos.Add(r.gradients->_data->gradientHalo);
         }
-        halos.Post(*_transfers, engine, compute, communication);
+        halos.Post(control, engine, compute, communication);
         for (size_t i = 0; i < inputs.size(); ++i)
         {
             auto &r = inputs[i];

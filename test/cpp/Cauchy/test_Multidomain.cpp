@@ -955,6 +955,57 @@ TEST_CASE("CFL and positivity use one placement schedule and preserve domain rep
     }
 }
 
+TEST_CASE("Coupled implicit positivity and validation use one schedule across domain widths")
+{
+    if (mpi.size < 2)
+        return;
+    for (bool split : {false, true})
+        for (const std::string method : {"bdf1", "ditr"})
+        {
+            std::optional<std::pair<int, int>> expected;
+            for (int width : {2, 4})
+            {
+                CAPTURE(method);
+                CAPTURE(split);
+                CAPTURE(width);
+                auto domains = Domains(split);
+                if (split && mpi.size >= 4)
+                {
+                    domains[0]["ranks"] = {0};
+                    domains[1]["ranks"] = {2, 1};
+                }
+                const auto pair = domains;
+                for (int i = 2; i < width; ++i)
+                {
+                    auto entry = pair[i % 2];
+                    entry["name"] = "replica" + std::to_string(i);
+                    domains.push_back(entry);
+                }
+                C::Json input{
+                    {"domains", domains}, {"time", {{"method", method}}}, {"linearCoupling", "rankLocal"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", true}}}, {"implicit", {{"collectiveChecks", false}, {"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"iterations", 2}}}, {"positivity", {{"rhsFPPMode", "rhs"}, {"rhsFPPReduction", "minimumAll"}}}}}}}};
+                const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+                REQUIRE(config.RankLocalLinear());
+                C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                                  { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+                REQUIRE(run.Advance(.0001).accepted);
+                blockingNormVotes = postedNormVotes = 0;
+                countingNorms = true;
+                const auto step = run.Advance(.0001);
+                countingNorms = false;
+                REQUIRE(step.accepted);
+                const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+                REQUIRE(calls.first + calls.second > 0);
+                if (!expected)
+                    expected = calls;
+                CHECK(calls.first == expected->first);
+                CHECK(calls.second == expected->second);
+                for (I i = 2; i < width; ++i)
+                    if (run.Local(i))
+                        CHECK(Values(run.GetDomain(i)) == Values(run.GetDomain(i % 2)));
+            }
+        }
+}
+
 TEST_CASE("SSPRK collective count follows the physical stage count across domain widths")
 {
     if (mpi.size < 2)

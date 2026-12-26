@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
+#include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 
@@ -141,7 +142,7 @@ namespace DNDS::Cauchy
               defect(EquationDofOperations::NewVector(state)), candidate(EquationDofOperations::NewVector(state)),
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
-              operators(fv, admissibility, stream.Context(), controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity),
+              operators(fv, admissibility, stream.Context(), !controls.rankLocalLinear && controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity),
               problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
               positivity(controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity), reconstructionTolerance(settings.requireConvergedReconstruction && controls.numerics.reconstruction == "variational" ? controls.numerics.reconstructionTolerance : 0)
@@ -184,7 +185,7 @@ namespace DNDS::Cauchy
         template <class F>
         void Stage(F &&run) const
         {
-            RunLocalStage(mpi, settings.collectiveChecks,
+            RunLocalStage(mpi, problem && settings.collectiveChecks,
                           std::forward<F>(run), "equation nonlinear local phase failed");
         }
         std::map<std::pair<int, index>, std::shared_ptr<LocalNorm>> partials;
@@ -270,18 +271,112 @@ namespace DNDS::Cauchy
             auto engine = stream.LockEngine();
             operators.ValidateMeans(engine, stream, state);
         }
-        AlphaStatistics PreparePseudoTime(const EquationDofs &state, real cfl)
+        NonlinearCorrectionResult BuildCandidate(const EquationDofs &state, const EquationDofs &increment, real scale,
+                                                 const std::vector<index> &updateComponents, real time, bool queuedPublication)
+        {
+            auto engine = stream.LockEngine();
+            auto &data = *this;
+            NonlinearCorrectionResult result;
+            uint8_t wallColumns = 0;
+            {
+                data.binding.Check(state);
+                state.RequireCompatible(increment);
+                EquationDofOperations::RequireDistinct(state, increment);
+                DNDS_check_throw_info(std::isfinite(scale) && scale > 0 && scale <= 1, "invalid equation correction scale");
+                const Algebra::ComponentSelection selection(state.ComponentNumber(), updateComponents);
+                if (data.ransFirst >= 0)
+                    wallColumns = uint8_t(selection.Includes(data.ransFirst)) |
+                                  (uint8_t(selection.Includes(data.ransFirst + 1)) << 1);
+                std::vector<uint8_t> active;
+                if (!selection.All())
+                {
+                    active.resize(size_t(state.ComponentNumber()));
+                    for (index j = 0; j < state.ComponentNumber(); ++j)
+                        active[j] = selection.Includes(j);
+                }
+                result = data.operators.ApplyCorrection(engine, data.stream, state, increment, data.candidate,
+                                                        {active.data(), index(active.size())}, {scale, data.settings.positivity.incrementRelax, data.settings.positivity.compressionPower, data.positivity, data.settings.ransRelaxation}, data.positivity || !queuedPublication ? OptionalRef<IterationChecks>{} : data.QueuedChecks());
+            }
+            if (data.resolvedCellOmega && (wallColumns & 2))
+                data.discrete.ApplyResolvedCellOmega(engine, data.stream, data.candidate);
+            data.discrete.ApplyRANSWallFunction(engine, data.stream, data.candidate, time, wallColumns);
+            return result;
+        }
+
+        std::shared_ptr<LocalCorrection> BindCorrection(EquationDofs &state, NonlinearIterationReport &report,
+                                                        const std::shared_ptr<NonlinearProfile> &profile, real time, real mass, real rhsScale)
+        {
+            DNDS_check_throw_info(!problem && !checks, "group correction requires a simulation-owned linear system");
+            auto pressure = pressureGauge ? Partial(4, 2) : nullptr;
+            auto read = std::make_shared<std::function<std::vector<real>()>>();
+            return std::make_shared<LocalCorrection>(LocalCorrection{
+                operators, {mass, rhsScale, time, report.pseudoCFL}, positivity && settings.positivity.rhsFPPMode != "none", positivity, [this, &state, &report, profile]
+                {
+                    const NonlinearDetail::PhaseTimer timer(profile,NonlinearProfile::PseudoTimePP);
+                    return Forecast(state,report.pseudoCFL); },
+                [this, &report, profile](AlphaStatistics statistics)
+                {
+                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::PseudoTimePP);
+                    AcceptForecast(statistics);
+                    report.rhsLimited += statistics.limited;
+                    report.minimumRHSAlpha = std::min(report.minimumRHSAlpha, statistics.minimum);
+                },
+                [this, &state, time, profile, pressure, read](const EquationDofs &increment)
+                {
+                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
+                    const auto result = BuildCandidate(state, increment, settings.relaxation, {}, time, false);
+                    DNDS_check_throw_info(result.frozen, "equation scalar repair would change a frozen component");
+                    if (pressure)
+                    {
+                        auto engine = stream.LockEngine();
+                        *read = operators.SubmitLocalPressure(engine, stream, candidate, pressure);
+                    }
+                    return result.alpha;
+                },
+                pressure,
+                [this, pressure, read, profile]
+                {
+                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
+                    if (pressure)
+                    {
+                        const auto sums = (*read)();
+                        DNDS_check_throw_info(sums.size() == 2 && sums[1] > 0 && std::isfinite(sums[0] / sums[1]), "invalid pressure integral");
+                        auto engine = stream.LockEngine();
+                        NonlinearOperatorDetail::SubmitPressureOffset(engine, stream, candidate, *pressureGauge - sums[0] / sums[1], discrete.Metrics());
+                    }
+                    ValidateMeans(candidate);
+                },
+                [this, &state, &report, profile](AlphaStatistics statistics)
+                {
+                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
+                    report.incrementLimited += statistics.limited;
+                    report.minimumIncrementAlpha = std::min(report.minimumIncrementAlpha, statistics.minimum);
+                    auto engine = stream.LockEngine();
+                    EquationDofOperations::Copy(engine, stream, state, candidate);
+                    if (!executionOwner)
+                        stream.Record().WaitHost();
+                }});
+        }
+
+        AlphaStatistics Forecast(const EquationDofs &state, real cfl)
         {
             auto engine = stream.LockEngine();
             AlphaStatistics statistics;
-            Stage([&]
-                  { statistics = operators.PreparePseudoTime(engine, stream, state, defect,
-                                                             auxiliary.cellSpectralSum->Owned(), inversePseudoTime,
-                                                             cellRHSAlpha ? OptionalRef<R::Array<real>>(*cellRHSAlpha) : OptionalRef<R::Array<real>>{},
-                                                             {cfl, settings.positivity.rhsFPPScale, settings.positivity.rhsFPPRelax,
-                                                              settings.positivity.compressionPower, positivity && settings.positivity.rhsFPPMode != "none",
-                                                              settings.positivity.rhsFPPMode == "rhs"},
-                                                             positivity ? OptionalRef<IterationChecks>{} : QueuedChecks()); });
+            statistics = operators.PreparePseudoTime(engine, stream, state, defect,
+                                                     auxiliary.cellSpectralSum->Owned(), inversePseudoTime,
+                                                     cellRHSAlpha ? OptionalRef<R::Array<real>>(*cellRHSAlpha) : OptionalRef<R::Array<real>>{},
+                                                     {cfl, settings.positivity.rhsFPPScale, settings.positivity.rhsFPPRelax,
+                                                      settings.positivity.compressionPower, positivity && settings.positivity.rhsFPPMode != "none",
+                                                      settings.positivity.rhsFPPMode == "rhs"},
+                                                     positivity ? OptionalRef<IterationChecks>{} : QueuedChecks());
+            if (checks && state.Device() == R::Device::Host())
+                stream.Record().WaitHost();
+            return statistics;
+        }
+
+        void AcceptForecast(AlphaStatistics statistics)
+        {
+            auto engine = stream.LockEngine();
             if (positivity && settings.positivity.rhsFPPMode != "none")
             {
                 DNDS_check_throw_info(statistics.limited >= 0 && std::isfinite(statistics.minimum) &&
@@ -289,17 +384,27 @@ namespace DNDS::Cauchy
                                           (statistics.limited ? statistics.minimum < 1 : statistics.minimum == 1),
                                       "invalid global RHS positivity statistics");
                 if (cellRHSAlpha && statistics.minimum < 1)
-                    Stage([&]
-                          {
-                        operators.SubmitAgreedRHSAlpha(engine, stream, *cellRHSAlpha, inversePseudoTime, defect,
-                            statistics.minimum, rhsFPPReduction, settings.positivity.rhsFPPMode == "rhs");
-                        // The following CPU Jacobian preparation is still a
-                        // synchronous operator. Publish this agreed-alpha
-                        // prefix for every backend before entering it.
-                        engine.Synchronize(); });
+                {
+                    operators.SubmitAgreedRHSAlpha(engine, stream, *cellRHSAlpha, inversePseudoTime, defect,
+                                                   statistics.minimum, rhsFPPReduction, settings.positivity.rhsFPPMode == "rhs");
+                    // The following CPU Jacobian preparation is still a
+                    // synchronous operator. Publish this agreed-alpha
+                    // prefix for every backend before entering it.
+                    stream.Record().WaitHost();
+                }
             }
-            if (checks && state.Device() == R::Device::Host())
-                stream.Record().WaitHost();
+        }
+
+        AlphaStatistics PreparePseudoTime(const EquationDofs &state, real cfl)
+        {
+            AlphaStatistics statistics;
+            Stage([&]
+                  { statistics = Forecast(state, cfl); });
+            if (cellRHSAlpha && statistics.minimum < 1)
+                Stage([&]
+                      { AcceptForecast(statistics); });
+            else
+                AcceptForecast(statistics);
             return statistics;
         }
         std::vector<real> LinearScales(const EquationDofs &state)
@@ -694,6 +799,7 @@ namespace DNDS::Cauchy
             auto &data = *active->owner;
             if (data.checks)
                 data.checks->Begin(report.iterations + 1, active->stage);
+            if (data.problem)
             {
                 const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::PseudoTimePP);
                 const auto statistics = data.PreparePseudoTime(active->state, report.pseudoCFL);
@@ -717,6 +823,8 @@ namespace DNDS::Cauchy
             report.lastLinear = linear;
             report.linearIterations += linear.iterations;
             DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
+            if (!data.problem)
+                return; // The controller committed the full-system trial.
             const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::Correction);
             const auto result = NonlinearSolver(active->owner).ApplyCorrectionImpl(active->state, increment, data.settings.relaxation, active->selection.Indices(), active->time, bool(data.executionOwner));
             if (data.positivity)
@@ -744,6 +852,7 @@ namespace DNDS::Cauchy
             DomainLinearRows rows{data.discrete, active->state, data.defect, data.auxiliary, data.settings, active->rhsScale, {}, {}, data.workers, data.stream};
             if (correcting)
             {
+                rows.correction = data.BindCorrection(active->state, report, active->profile, active->time, active->mass, active->rhsScale);
                 rows.assemble = [prepare, &report](auto &matrix, JacobianAssemblyMap mapping)
                 { prepare(report, matrix, mapping); };
                 rows.apply = [apply, &report](const auto &increment, const auto &linear)
@@ -855,20 +964,21 @@ namespace DNDS::Cauchy
                     !control.resume &&
                     (control.initialPseudoCFL == 0 || (std::isfinite(control.initialPseudoCFL) && control.initialPseudoCFL >= data.settings.pseudoCFL && control.initialPseudoCFL <= data.settings.maxPseudoCFL)),
                     "invalid equation implicit stage coefficients");
-                if (data.settings.collectiveChecks)
+                if (data.problem && data.settings.collectiveChecks)
                 {
                 serialized = Json{{"mass", mass}, {"rhsScale", rhsScale}, {"time", time}, {"limit", control.correctionLimit},
                     {"CFL", control.initialPseudoCFL}, {"selection", selection.Indices()},
                     {"singleCorrection", true}, {"cachedRate", bool(cachedRate)}}.dump();
                 DNDS_check_throw_info(serialized.size() <= size_t(INT_MAX), "equation solve controls exceed MPI string range");
                 } });
-            if (data.settings.collectiveChecks)
+            if (data.problem && data.settings.collectiveChecks)
                 NonlinearDetail::AgreeControls(data.mpi, serialized);
         }
         const auto activeComponents = R::MetadataBuffer<uint8_t>::Generate(nv, [&](index j)
                                                                            { return uint8_t(selection.Includes(j)); });
         report.residual.resize(size_t(nv));
         BindControllerState(control);
+        std::shared_ptr<CorrectionInput> auxiliary;
         const auto evaluate = [&]
         {
             if (!cachedRate)
@@ -887,7 +997,14 @@ namespace DNDS::Cauchy
                                         ? data.executionOwner->AcquireEvaluationDependency()
                                         : std::optional<QueuedEvaluationDependency>{};
             const bool pending = dependency && dependency->publicationPending;
-            if (pending || !data.AuxiliaryCurrent(state, time))
+            const bool stale = pending || !data.AuxiliaryCurrent(state, time);
+            if (!data.problem)
+            {
+                auxiliary = std::make_shared<CorrectionInput>(CorrectionInput{
+                    {data.discrete, state, *data.reconstruction, *data.workspace, time}, data.auxiliary, stale, pending ? std::make_shared<QueuedEvaluationDependency>(*dependency) : nullptr, [owner = _data, &state, time]
+                    { owner->PublishAuxiliary(state, time); }});
+            }
+            else if (stale)
             {
                 if (data.executionOwner)
                     data.discrete.PrepareCorrectionAux(
@@ -934,6 +1051,7 @@ namespace DNDS::Cauchy
                                   LinearProblemContext &matrix, JacobianAssemblyMap mapping)
         {
             auto &data = *owner;
+            if (data.problem)
             {
                 const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::PseudoTimePP);
                 const auto statistics = data.PreparePseudoTime(state, report.pseudoCFL);
@@ -958,6 +1076,7 @@ namespace DNDS::Cauchy
             report.lastLinear = linear;
             report.linearIterations += linear.iterations;
             DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
+            if (data.problem)
             {
                 const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
                 const auto result = NonlinearSolver(owner).ApplyCorrectionImpl(state, increment, data.settings.relaxation,
@@ -997,7 +1116,13 @@ namespace DNDS::Cauchy
             stateSnapshot.reconstructionRelativeUpdate = report.reconstructionRelativeUpdate;
             stateSnapshot.reconstructionUpdateMeasured = report.reconstructionUpdateMeasured;
         };
-        return {data.discrete, state, data.defect, data.auxiliary, data.settings, rhsScale, assemble, apply, data.workers, data.stream};
+        DomainLinearRows rows{data.discrete, state, data.defect, data.auxiliary, data.settings, rhsScale, assemble, apply, data.workers, data.stream};
+        if (!data.problem)
+        {
+            rows.correction = data.BindCorrection(state, report, profile, time, mass, rhsScale);
+            rows.correction->auxiliary = std::move(auxiliary);
+        }
+        return rows;
     }
     std::pair<int, real> NonlinearSolver::ReconstructionStats() const
     {
@@ -1048,33 +1173,9 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         auto &data = *_data;
         auto engine = data.stream.LockEngine();
-        index limited = 0;
-        real minimum = 1;
-        bool frozen = true;
-        uint8_t wallColumns = 0;
+        NonlinearCorrectionResult trial;
         data.Stage([&]
-                   {
-            data.binding.Check(state);
-            state.RequireCompatible(increment);
-            EquationDofOperations::RequireDistinct(state, increment);
-            DNDS_check_throw_info(std::isfinite(scale) && scale > 0 && scale <= 1, "invalid equation correction scale");
-            const Algebra::ComponentSelection selection(state.ComponentNumber(), updateComponents);
-            if (data.ransFirst >= 0)
-                wallColumns = uint8_t(selection.Includes(data.ransFirst)) |
-                              (uint8_t(selection.Includes(data.ransFirst + 1)) << 1);
-            std::vector<uint8_t> active;
-            if (!selection.All())
-            {
-                active.resize(size_t(state.ComponentNumber()));
-                for (index j = 0; j < state.ComponentNumber(); ++j) active[j] = selection.Includes(j);
-            }
-            const auto result = data.operators.ApplyCorrection(engine, data.stream, state, increment, data.candidate,
-                {active.data(), index(active.size())}, {scale, data.settings.positivity.incrementRelax,
-                    data.settings.positivity.compressionPower, data.positivity, data.settings.ransRelaxation}, data.positivity || !queuedPublication ? OptionalRef<IterationChecks>{} : data.QueuedChecks());
-            limited = result.alpha.limited; minimum = result.alpha.minimum; frozen = result.frozen; });
-        if (data.resolvedCellOmega && (wallColumns & 2))
-            data.discrete.ApplyResolvedCellOmega(engine, data.stream, data.candidate);
-        data.discrete.ApplyRANSWallFunction(engine, data.stream, data.candidate, time, wallColumns);
+                   { trial = data.BuildCandidate(state, increment, scale, updateComponents, time, queuedPublication); });
         // A free gauge is projected to the domain's fixed mean when this
         // correction is allowed to change pressure.
         if (data.pressureGauge && (updateComponents.empty() ||
@@ -1091,7 +1192,7 @@ namespace DNDS::Cauchy
         // Scalar repair may not unfreeze a masked component, even when density changed.
         const auto validateCandidate = [&]
         {
-            DNDS_check_throw_info(frozen, "equation scalar repair would change a frozen component");
+            DNDS_check_throw_info(trial.frozen, "equation scalar repair would change a frozen component");
             data.ValidateMeans(data.candidate);
         };
         data.discrete.Reductions().LocalStage(validateCandidate, "equation correction candidate rejected on another rank");
@@ -1099,7 +1200,7 @@ namespace DNDS::Cauchy
                    {
             EquationDofOperations::Copy(engine, data.stream, state, data.candidate);
             if (!queuedPublication) engine.Synchronize(); });
-        return {limited, minimum};
+        return {trial.alpha.limited, trial.alpha.minimum};
     }
     void NonlinearSolver::EvaluateEquation(EquationDofs &state, EquationDofs &value, real mass, real rhsScale, real time,
                                            OptionalRef<EquationDofs> rate, OptionalRef<R::Array<real>> derivative)

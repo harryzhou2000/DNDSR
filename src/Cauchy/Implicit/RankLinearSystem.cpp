@@ -1,5 +1,6 @@
 #include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
+#include "Cauchy/Implicit/CorrectionBatch.hpp"
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Implicit/RankLinearGeometry.hpp"
 #include "Cauchy/Core/NumericalParticipants.hpp"
@@ -156,6 +157,7 @@ namespace DNDS::Cauchy
         DomainPlacement placement;
         std::shared_ptr<R::CommunicationContext> executionControl, transfers;
         std::shared_ptr<RankExecution> rank;
+        CorrectionBatch corrections;
         std::vector<index> local;
         std::vector<DomainMap> maps;
         std::vector<InterfaceDonorRow> donors;
@@ -175,7 +177,7 @@ namespace DNDS::Cauchy
         std::optional<LinearSolver> solver;
 
         Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input, real time, std::shared_ptr<RankExecution> owner)
-            : placement(domains), executionControl(placement.ControlContext()->WithPreflight(config.CheckLocalBatches())), rank(owner ? std::move(owner) : RankExecution::Create(config, domains)), local(domains.LocalDomains()), maps(domains.DomainNumber()),
+            : placement(domains), executionControl(placement.ControlContext()->WithPreflight(config.CheckLocalBatches())), rank(owner ? std::move(owner) : RankExecution::Create(config, domains)), corrections(config, domains, rank), local(domains.LocalDomains()), maps(domains.DomainNumber()),
               donors(std::move(input)), controls(config.Domains().front().settings.implicit),
               acm(config.Domains().front().settings.equation.system == "incompressibleACM"),
               extendedGas(!acm && (config.Domains().front().settings.equation.rans.model != "none" ||
@@ -203,6 +205,7 @@ namespace DNDS::Cauchy
             const bool amgx = controls.linear.method == "amgx";
             const auto device = domains.empty() ? R::Device::Host() : domains.front().state.Device();
             participants.emplace(transfers, domains.empty() ? std::nullopt : std::optional<R::Device>{device}, nccl);
+            corrections.Bind(*participants);
             Strengths strengths;
             std::vector<real> weights;
             context->LocalStage([&]
@@ -381,8 +384,8 @@ namespace DNDS::Cauchy
             donors = {};
         }
 
-        // Each callback can enter its own domain collectives. Complete all
-        // local memberships before propagating a domain-coordinated failure.
+        // One admission for a complete local pass. Row callbacks must not
+        // start communication, even on members with no numerical rows.
         template <class F>
         void VisitDomains(const std::vector<DomainLinearRows> &domains, F &&visit)
         {
@@ -600,6 +603,9 @@ namespace DNDS::Cauchy
         context->Preflight(domains.size() == data.local.size(), "rank correction membership changed");
         if (!data.prepared)
             data.Prepare(domains);
+        // The limiter can scale the defect. Gather its final version on
+        // both CPU and CUDA before using it as the coupled linear RHS.
+        data.corrections.Forecast(domains);
 #ifdef DNDS_USE_CUDA
         context->LocalStage([&]
                             {
@@ -658,6 +664,13 @@ namespace DNDS::Cauchy
             }
 #endif
             data.Scatter(domains); });
+        std::vector<const EquationDofs *> increments;
+        for (auto d : data.local)
+        {
+            const auto &increment = data.maps[d].increment;
+            increments.push_back(increment ? &*increment : nullptr);
+        }
+        data.corrections.Apply(domains, increments);
         data.VisitDomains(domains, [&](const DomainLinearRows &input, const DomainMap &map)
                           {
             if (input.apply)
