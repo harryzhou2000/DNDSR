@@ -19,6 +19,28 @@ namespace DNDS::Cauchy
         real time;
     };
 
+    /// Accepted means for a CFL query. Each state alias pins the accepted
+    /// rows. A gradient-dependent slot supplies its own raw gradient route.
+    struct SpectralInput
+    {
+        const FiniteVolume &plan;
+        EquationDofs state;
+        AuxiliaryValues &values;
+        const std::vector<Runtime::TransferBinding> &means;
+        MeanGradients *gradients;
+        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
+        AuxiliaryInputs inputs;
+        real time;
+    };
+    struct MeanResidual
+    {
+        const FiniteVolume &plan;
+        EquationDofs &state;
+        EquationDofs &residual;
+        FiniteVolume::MeanWorkspace &workspace;
+        real time;
+    };
+
     struct ExplicitResidual
     {
         SpatialInput input;
@@ -64,6 +86,7 @@ namespace DNDS::Cauchy
         std::unique_ptr<PackedSums> _sweepSums, _residualSums, _rateSums;
         void Combine(PackedSums *, const std::vector<LocalNormSlots> &, size_t width, bool required);
         bool _ditr;
+        bool _hasAlgebraicRates = false;
 
         struct Request
         {
@@ -80,7 +103,7 @@ namespace DNDS::Cauchy
         static void Run(const Runtime::CommunicationContext &control, Runtime::EagerEngine &engine,
                         const Runtime::ExecutionStream &compute, const Runtime::ExecutionStream &communication,
                         const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly,
-                        SpatialBatch *batch = nullptr, bool asynchronous = false);
+                        SpatialBatch *batch = nullptr, bool asynchronous = false, const std::vector<index> *seedSlots = nullptr);
 
     public:
         /// Sampling refreshes the means and finalized coefficients without
@@ -90,9 +113,18 @@ namespace DNDS::Cauchy
         /// Resolve table layout once, in simulation order including nonmembers.
         SpatialBatch(std::shared_ptr<Runtime::CommunicationContext>, RankExecution &, const DomainPlacement &,
                      const SimulationConfig &, std::vector<index> components);
+        /// Single-slot queries need the lanes and admission policy only.
+        SpatialBatch(RankExecution &, const FiniteVolume &);
         /// One-domain driver for the public standalone stepping API.
         SpatialBatch(RankExecution &, const FiniteVolume &, index components, const TimeSettings &);
+        bool HasAlgebraicRates() const { return _hasAlgebraicRates; }
         bool DITR() const { return _ditr; }
+        /// Publish the accepted spectral sums without touching VR state.
+        void PrepareSpectral(std::vector<SpectralInput> &);
+        /// Low-order positivity probes do not need modal sweeps.
+        void EvaluateMeans(const std::vector<MeanResidual> &);
+        /// Exactly one frozen-neighbor step on each modal slot in the subset.
+        void Seed(const std::vector<std::pair<index, SpatialInput>> &);
         /// Synchronous SSPRK publication across all participating domains.
         void EvaluateExplicit(const std::vector<ExplicitResidual> &);
         void EvaluateResiduals(const std::vector<SpatialResidual> &);

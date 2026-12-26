@@ -993,7 +993,7 @@ namespace DNDS::Cauchy
 
     void SpatialBatch::Run(const R::CommunicationContext &control, R::EagerEngine &engine,
                            const R::ExecutionStream &compute, const R::ExecutionStream &communication,
-                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, SpatialBatch *batch, bool asynchronous)
+                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, SpatialBatch *batch, bool asynchronous, const std::vector<index> *seedSlots)
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         using Frame = FiniteVolume::SpatialFrame;
@@ -1213,6 +1213,8 @@ namespace DNDS::Cauchy
 
         // A converged domain stays available to later phases but stops
         // issuing sweeps. Nonmembers still enter checked batch agreements.
+        const auto slot = [&](size_t i)
+        { return size_t(seedSlots ? seedSlots->at(i) : batch->_domains.at(i)); };
         for (int iteration = 0; iteration < sweepCount; ++iteration)
         {
             for (auto &f : frames)
@@ -1234,12 +1236,12 @@ namespace DNDS::Cauchy
                     f->FinishSweep(iteration);
                     observe |= f->measure;
                 }
-            if (batch && batch->_sweepSums && batch->_measureSweeps[iteration])
+            if (batch && batch->_sweepSums && (seedSlots || batch->_measureSweeps[iteration]))
             {
                 std::vector<PackedSums::Contribution> parts;
                 for (size_t i = 0; i < frames.size(); ++i)
                     if (frames[i]->Sweeping(iteration) && frames[i]->measure)
-                        parts.push_back({size_t(batch->_domains.at(i)), frames[i]->work.reconstructionNorm->result});
+                        parts.push_back({slot(i), frames[i]->work.reconstructionNorm->result});
                 batch->_sweepSums->Combine(batch->_rank, parts);
             }
             else if (observe)
@@ -1251,7 +1253,7 @@ namespace DNDS::Cauchy
             }
             for (size_t i = 0; i < frames.size(); ++i)
                 if (frames[i]->Sweeping(iteration))
-                    frames[i]->CommitSweep(iteration, batch && frames[i]->measure ? batch->_sweepSums->Read(batch->_domains.at(i)) : SpanView<const real>{});
+                    frames[i]->CommitSweep(iteration, batch && frames[i]->measure ? batch->_sweepSums->Read(slot(i)) : SpanView<const real>{});
         }
 
         for (auto &f : frames)
@@ -1318,6 +1320,96 @@ namespace DNDS::Cauchy
                 for (auto &f : frames)
                     if (!f->publication)
                         f->Publish(); });
+    }
+
+    void SpatialBatch::Seed(const std::vector<std::pair<index, SpatialInput>> &inputs)
+    {
+        std::vector<Request> requests;
+        std::vector<index> slots;
+        for (const auto &[id, input] : inputs)
+        {
+            DNDS_check_throw_info(std::binary_search(_domains.begin(), _domains.end(), id) &&
+                                      (slots.empty() || slots.back() < id),
+                                  "invalid local seed slot");
+            slots.push_back(id);
+            requests.push_back({input});
+            requests.back().seedSweep = true;
+        }
+        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 1, _orders, false, this, false, &slots);
+    }
+
+    void SpatialBatch::EvaluateMeans(const std::vector<MeanResidual> &inputs)
+    {
+        std::vector<Request> requests;
+        for (const auto &r : inputs)
+            requests.push_back({{r.plan, r.state, *r.workspace.reconstruction, *r.workspace.work, r.time}, std::ref(r.residual)});
+        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, 0, false, this);
+    }
+
+    void SpatialBatch::PrepareSpectral(std::vector<SpectralInput> &inputs)
+    {
+        using Region = CFV::ReconstructionRegion;
+        using Preparation = FiniteVolume::AuxiliaryPreparation;
+        auto &engine = _rank.Engine();
+        const auto &compute = _rank.Compute();
+        const auto &communication = _rank.Communication();
+        std::vector<std::optional<Preparation>> preparations(inputs.size());
+        OperatorSchedule schedule(engine, compute, communication, true);
+        SpatialHalos halos;
+        for (auto &r : inputs)
+            halos.Add(r.gradients ? r.gradients->_data->meanHalo : r.means);
+        halos.Post(*_transfers, engine, compute, communication);
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            auto &r = inputs[i];
+            const bool overlap = r.plan.Settings().execution.overlap;
+            if (r.gradients)
+            {
+                auto centers = r.plan.CheckGradientInputs(r.state, *r.gradients, r.time, r.inputs, true);
+                r.plan.SubmitMeanGradientBoundary(engine, compute, r.state, *r.gradients, r.time, r.workers, centers);
+                if (overlap)
+                    r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, Region::Core);
+            }
+            else
+            {
+                preparations[i].emplace(r.plan.BeginAuxValues(r.state, r.values, r.time, r.workers, r.inputs));
+                if (overlap)
+                    preparations[i]->Apply(engine, compute, Region::Core);
+            }
+        }
+        halos.Consume(schedule, compute);
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            auto &r = inputs[i];
+            if (!r.gradients)
+                continue;
+            const auto rest = r.plan.Settings().execution.overlap ? Region::HaloDependent : Region::All;
+            r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, rest);
+            preparations[i].emplace(r.plan.PrepareGradientProperties(r.state, r.values, *r.gradients, r.time, r.workers, r.inputs));
+            halos.Add(r.gradients->_data->gradientHalo);
+        }
+        halos.Post(*_transfers, engine, compute, communication);
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            auto &r = inputs[i];
+            if (!r.gradients)
+                continue;
+            r.gradients->_data->RecordQueued(r.state, r.time, true);
+            if (r.plan.Settings().execution.overlap)
+                preparations[i]->Apply(engine, compute, Region::Core);
+        }
+        halos.Consume(schedule, compute);
+        for (size_t i = 0; i < inputs.size(); ++i)
+            preparations[i]->Apply(engine, compute, inputs[i].plan.Settings().execution.overlap ? Region::HaloDependent : Region::All);
+        schedule.Join();
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            auto &r = inputs[i];
+            if (r.gradients)
+                r.plan.FinishMeanGradientAuxValues(r.state, r.values, *r.gradients, *preparations[i]);
+            else
+                preparations[i]->Finish(r.values);
+        }
     }
 
     void SpatialBatch::PrepareDonors(const std::vector<SpatialInput> &inputs, bool reconstruct)

@@ -43,7 +43,7 @@ namespace DNDS::Cauchy
                          const NumericalReductions &, MPI_Comm, int root, const TimeSettings &);
         StepResult Begin(real dt);
         StepResult Explicit();
-        StepResult Complete();
+        StepResult Complete(bool implicit);
 
         /// Both hooks belong to the outer simulation. They receive the
         /// entire ready group. No domain can invoke a network operation
@@ -80,7 +80,7 @@ namespace DNDS::Cauchy
                 }
                 else if (auto result = Explicit(); !result)
                     return result;
-                if (auto result = Complete(); !result)
+                if (auto result = Complete(description.implicit); !result)
                     return result;
             }
             return {};

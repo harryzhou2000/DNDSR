@@ -30,6 +30,7 @@ namespace DNDS::Cauchy
         friend class DomainStateSnapshot;
         friend class Simulation;
         friend class StageCoordinator;
+        friend class PhysicalStepCoordinator;
         std::shared_ptr<TemporalStatistics> _statistics;
         void RecordStatistics(real previousTime);
         void InitializeStatistics();

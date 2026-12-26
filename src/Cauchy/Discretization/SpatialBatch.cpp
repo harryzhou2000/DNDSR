@@ -49,11 +49,14 @@ namespace DNDS::Cauchy
             if (n.limiter == "WBAP")
                 _orders = std::max(_orders, int(n.cfv.maxOrder));
             _measureSweeps.resize(_sweeps);
+            if (n.reconstructionTolerance > 0 && config.TreeOverset())
+                measure = true;
             if (n.reconstructionTolerance > 0)
                 for (int k = 1; k <= n.reconstructionIterations; ++k)
                     if (k == n.reconstructionIterations || k % n.reconstructionResidualCheckInterval == 0)
                         measure = _measureSweeps[k - 1] = true;
         }
+        _hasAlgebraicRates = checkRates;
         if (!implicit && !measure)
             return;
         const bool nccl = config.Domains().front().settings.execution.nonlinearReduction == "nccl";
@@ -68,9 +71,16 @@ namespace DNDS::Cauchy
             _residualSums = std::make_unique<PackedSums>(participants, rank.Device(), std::move(residuals));
     }
 
-    SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan, index components, const TimeSettings &time)
-        : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(!time.steady && time.method == "ditr")
+    SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan)
+        : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(false)
     {
+    }
+
+    SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan, index components, const TimeSettings &time)
+        : SpatialBatch(rank, plan)
+    {
+        _ditr = !time.steady && time.method == "ditr";
+        _hasAlgebraicRates = plan.Settings().equation.system == "incompressibleACM";
         const auto &n = plan.Settings().numerics;
         _limiterLayers = LimiterLayers(n);
         _sweeps = n.reconstruction == "variational" ? n.reconstructionIterations : 0;

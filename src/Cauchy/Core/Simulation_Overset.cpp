@@ -86,17 +86,29 @@ namespace DNDS::Cauchy
         std::vector<std::vector<index>> FieldWidths(const Domains &domains, const DomainPlacement &placement)
         {
             std::vector<std::vector<index>> result(domains.size());
-            for (index i = 0; i < index(domains.size()); ++i)
+            // Exactly one writer per domain, including disjoint placements.
+            // Preserve each domain's block layout and validate every member
+            // against that domain's root after both control arrays arrive.
+            std::vector<index> counts(domains.size());
+            for (auto i : placement.LocalDomains())
+                if (placement.DomainRank(i) == 0)
+                    counts[i] = domains[i]->Dofs().PhysicalFieldNumber();
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{counts.data(), counts.size()}, placement.Control());
+            std::vector<index> widths(std::accumulate(counts.begin(), counts.end(), index(0)));
+            index offset = 0;
+            for (size_t i = 0; i < counts.size(); ++i)
             {
-                auto &widths = result[i];
-                const auto root = placement.Group(i).ranks.front();
-                index count = placement.Rank() == root ? domains[i]->Dofs().PhysicalFieldNumber() : 0;
-                MPI_Bcast(&count, 1, MPI_INT64_T, root, placement.Control());
-                widths.resize(count);
-                if (placement.Rank() == root)
-                    for (index f = 0; f < count; ++f)
-                        widths[f] = index(domains[i]->Dofs().PhysicalField(f).Width());
-                MPI_Bcast(widths.data(), int(count), MPI_INT64_T, root, placement.Control());
+                if (placement.DomainRank(i) == 0)
+                    for (index f = 0; f < counts[i]; ++f)
+                        widths[offset + f] = domains[i]->Dofs().PhysicalField(f).Width();
+                offset += counts[i];
+            }
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{widths.data(), widths.size()}, placement.Control());
+            offset = 0;
+            for (size_t i = 0; i < counts.size(); ++i)
+            {
+                result[i].assign(widths.begin() + offset, widths.begin() + offset + counts[i]);
+                offset += counts[i];
             }
             placement.ControlContext()->LocalStage([&]
                                                    {

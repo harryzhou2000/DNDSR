@@ -502,19 +502,29 @@ namespace DNDS::Geom::TreeOverset
                 else
                 {
                     std::vector<Cartesian::SizeContribution> owned;
+                    std::string descriptor;
                     context->LocalStage([&]
-                                        { owned = size->owned; });
-                    for (size_t body = 0; body < size->foreground.size(); ++body)
-                    {
-                        const auto &policy = size->foreground[body];
-                        Setup::AgreeControl(context, policy.cellField);
-                        Setup::AgreeControl(context, std::array<uint64_t, 3>{Cartesian::SizeDetail::Bits(policy.multiplier),
-                                                                             Cartesian::SizeDetail::Bits(policy.extraPadding), Cartesian::SizeDetail::Bits(settings.margins.displacement[body])});
-                        context->LocalStage([&]
-                                            {
+                                        {
+                        owned = size->owned;
+                        for (size_t body = 0; body < size->foreground.size(); ++body)
+                        {
+                            const auto &policy = size->foreground[body];
+                            descriptor += std::to_string(policy.cellField.size()) + "/" + policy.cellField;
+                            for (auto bits : {Cartesian::SizeDetail::Bits(policy.multiplier),
+                                              Cartesian::SizeDetail::Bits(policy.extraPadding),
+                                              Cartesian::SizeDetail::Bits(settings.margins.displacement[body])})
+                                descriptor += "/" + std::to_string(bits);
+                            descriptor += ";";
+                        } });
+                    Setup::AgreeControl(context, descriptor);
+                    context->LocalStage([&]
+                                        {
+                        for (size_t body = 0; body < size->foreground.size(); ++body)
+                        {
+                            const auto &policy = size->foreground[body];
                             DNDS_check_throw_info(std::isfinite(policy.multiplier) && policy.multiplier > 0 &&
                                                   std::isfinite(policy.extraPadding) && policy.extraPadding >= 0, "invalid FG sizing policy");
-                            if (!snapshots[body]) return;
+                            if (!snapshots[body]) continue;
                             const auto &snapshot = *snapshots[body];
                             const auto &fg = foreground[body];
                             const auto field = policy.cellField.empty() ? nullptr : fg.fields.Get<real>(*fg.mesh, policy.cellField);
@@ -536,8 +546,8 @@ namespace DNDS::Geom::TreeOverset
                                 sourceCap.persistentCell=snapshot.cells[row].persistentId;
                                 sourceCap.source=int(body);
                                 owned.push_back(std::move(sourceCap));
-                            } });
-                    }
+                            }
+                        } });
                     tree = Cartesian::PrepareDistributedSizeUpdate<dim>(tree, root, owned, size->backgroundCap,
                                                                         size->version, sizing, &counters.size, {},
                                                                         size->requests ? &*size->requests : nullptr, source, periodic,

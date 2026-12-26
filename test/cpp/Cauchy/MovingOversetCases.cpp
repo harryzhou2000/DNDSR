@@ -178,6 +178,44 @@ TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on th
     }
 }
 
+TEST_CASE("Retained moving overset excludes nonmembers through a complete reassembly")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    if (mpi.size < 4)
+        return;
+    for (bool sharedBackground : {false, true})
+    {
+        CAPTURE(sharedBackground);
+        auto input = MovingInput(mpi.size, true, "ditr");
+        // Rank 3 is control-only. Rank 2 is always BG-only. Each FG owns
+        // one communicator and exists on exactly one simulation rank.
+        input["domains"][0]["ranks"] = sharedBackground ? std::vector<int>{2, 1, 0} : std::vector<int>{2};
+        input["domains"][1]["ranks"] = {0};
+        input["domains"][2]["ranks"] = {1};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation run(config, mpi.comm, T::Geometry);
+        const auto epoch = run.GetOversetDiagnostics().epoch;
+        for (int step = 0; step != 2; ++step)
+        {
+            REQUIRE(run.Advance(.005, .005 * (step + 1)).accepted);
+            CHECK(run.Local(0) == (mpi.rank == 2 || (sharedBackground && mpi.rank < 2)));
+            CHECK(run.Local(1) == (mpi.rank == 0));
+            CHECK(run.Local(2) == (mpi.rank == 1));
+            for (int d = 0; d < 3; ++d)
+                if (run.Local(d))
+                {
+                    CHECK(run.GetDomain(d).Time() == run.Time());
+                    CHECK(DNDS::MPIInfo(run.GetDomain(d).Communicator()).size == (sharedBackground && d == 0 ? 3 : 1));
+                }
+                else
+                    CHECK(run.Placement().DomainRank(d) < 0);
+        }
+        CHECK(run.GetOversetDiagnostics().epoch == epoch + 1);
+        CHECK(run.Step() == 2);
+    }
+}
+
 TEST_CASE("Moving BDF1 rebinds donors, rejects interval overruns and reassembles at accepted time")
 {
     DNDS::MPIInfo mpi;

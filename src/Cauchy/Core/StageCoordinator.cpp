@@ -118,6 +118,8 @@ namespace DNDS::Cauchy
 
     StepResult StageCoordinator::CheckRates(const std::vector<EquationDofs *> &rates, bool initial)
     {
+        if (!Spatial().HasAlgebraicRates())
+            return {};
         struct Check
         {
             Domain &domain;
@@ -209,7 +211,7 @@ namespace DNDS::Cauchy
         return Agree(std::move(outcome), "explicit group update");
     }
 
-    StepResult StageCoordinator::Complete()
+    StepResult StageCoordinator::Complete(bool implicit)
     {
         if (!_ssprk)
         {
@@ -219,10 +221,7 @@ namespace DNDS::Cauchy
                 auto &s=d._state;
                 DNDS_check_throw_info(s.coordinatedPrepared && s.stageGroup, "missing active time group");
                 rates[i]=s.timeStepper->GroupRate(*s.stageGroup,s.trial); });
-            int evaluate = At(0) && !At(0)->_state.stageGroup->implicit;
-            if (!_single)
-                MPI_Bcast(&evaluate, 1, MPI_INT, _root, _comm);
-            if (evaluate)
+            if (!implicit)
                 EvaluateRates(rates, false);
             if (auto status = CheckRates(rates, false); !status)
                 return status;
@@ -252,5 +251,8 @@ namespace DNDS::Cauchy
     }
     StepResult Domain::BeginStep(real dt) { return StageCoordinator(*this).Begin(dt); }
     StepResult Domain::ApplyExplicitGroup() { return StageCoordinator(*this).Explicit(); }
-    StepResult Domain::CompleteGroup() { return StageCoordinator(*this).Complete(); }
+    StepResult Domain::CompleteGroup()
+    {
+        return StageCoordinator(*this).Complete(_state.stageGroup && _state.stageGroup->implicit);
+    }
 }

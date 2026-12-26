@@ -161,6 +161,10 @@ namespace DNDS::Cauchy
         /// Starts the next assembly if due. Return the maximum physical
         /// step to the next reassembly, or infinity on fixed grids.
         real PreparePhysicalInterval();
+        /// Start the next accepted interval if due. Apply the live CFL and
+        /// low-order positivity limits across the entire placement before
+        /// any output-time snapping. Reports follow global domain order.
+        real SelectPhysicalStep(const TimeSettings &, std::vector<PhysicalStepLimit> &reports);
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         const ImmersedUpdate &LastImmersedUpdate() const { return _immersedUpdate; }

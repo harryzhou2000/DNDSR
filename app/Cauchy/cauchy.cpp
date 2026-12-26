@@ -192,16 +192,7 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
                 control, config.Output().control, config.Output().prefix,
                 outputs.RunManifestPath(), mpi.rank, outputs.Logger());
             controlServer.Start();
-            const auto domainCount = DNDS::index(config.Domains().size());
-            std::vector<DNDS::Cauchy::PhysicalStepLimit> limits(
-                static_cast<size_t>(domainCount));
-            const auto visitDomains = [&](const auto &action)
-            {
-                for (DNDS::index iDomain = 0; iDomain < domainCount; ++iDomain)
-                    if (simulation.Local(iDomain))
-                        action(iDomain, simulation.GetDomain(iDomain));
-            };
-
+            std::vector<DNDS::Cauchy::PhysicalStepLimit> limits;
             using DNDS::Cauchy::RunStop;
             auto stop = RunStop::None;
             bool reached = false;
@@ -227,24 +218,7 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
                         : step >= time.steps)
                     break;
 
-                DNDS::real dt = std::min(time.dt, simulation.PreparePhysicalInterval());
-                if (time.cfl > 0)
-                    visitDomains([&](DNDS::index, auto &domain)
-                                 { dt = std::min(dt, domain.StableStep(time.cfl)); });
-                dt = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(
-                    dt, mpi.comm);
-                if (time.positivity.enabled)
-                {
-                    visitDomains([&](DNDS::index iDomain, auto &domain)
-                                 { limits[size_t(iDomain)] = domain.LimitPhysicalStep(dt); });
-                    for (DNDS::index iDomain = 0; iDomain < domainCount;
-                         ++iDomain)
-                        if (simulation.Local(iDomain))
-                            dt = std::min(dt, limits[size_t(iDomain)].dt);
-                    dt = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(
-                        dt, mpi.comm);
-                }
-
+                DNDS::real dt = simulation.SelectPhysicalStep(time, limits);
                 std::optional<DNDS::real> exactTarget;
                 if (!time.steady)
                 {

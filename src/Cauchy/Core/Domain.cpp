@@ -146,61 +146,6 @@ namespace DNDS::Cauchy
         return workers ? RefreshDerivedFields(_state.accepted, _problem.equation, fields, workers->Acquire(), onlyIfStale)
                        : RefreshDerivedFields(_state.accepted, _problem.equation, fields, onlyIfStale);
     }
-    real Domain::StableStep(real cfl) const
-    {
-        AuxiliaryInputs inputs;
-        if (_execution.interfaces->active)
-            inputs.boundary.Emplace(*_execution.interfaces->active);
-        if (!_execution.timeAuxiliary)
-        {
-            AuxiliaryRequest request;
-            request.meanThermodynamics = request.cellSpectralSum = true;
-            std::optional<AuxiliaryValues> prepared;
-            _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          { prepared.emplace(_problem.finiteVolume.BuildAuxiliaryValues(request)); });
-            std::vector<R::TransferBinding> halos;
-            for (index iField = 0; iField < _state.accepted.PhysicalFieldNumber(); ++iField)
-            {
-                auto input = _state.accepted.PhysicalField(iField);
-                halos.push_back(_problem.finiteVolume.BindHalo(input));
-            }
-            _execution.timeMeanHalo = std::move(halos);
-            _execution.timeAuxiliary = std::move(prepared);
-        }
-        if (_problem.equation.HasRANS() && _problem.equation.RANS().ComponentNumber() == 2)
-        {
-            auto state = _state.accepted.NumericAlias();
-            if (!_execution.timeMeanGradients)
-                _execution.timeMeanGradients.emplace(_problem.finiteVolume.BuildMeanGradients(state));
-            _problem.finiteVolume.PrepareAuxValues(state, *_execution.timeAuxiliary, *_execution.timeMeanGradients,
-                                                   _execution.Engine(), _execution.ComputeStream(), _execution.CommunicationStream(), _state.time,
-                                                   _execution.ChemicalWorkers(), inputs);
-        }
-        else
-        {
-            OperatorSchedule schedule(_execution.Engine(), _execution.ComputeStream(), _execution.CommunicationStream(),
-                                      _problem.finiteVolume.Settings().execution.overlap);
-            auto transfers = schedule.BeginAfterCompute(_execution.timeMeanHalo);
-            auto preparation = _problem.finiteVolume.BeginAuxValues(_state.accepted, *_execution.timeAuxiliary,
-                                                                    _state.time, _execution.ChemicalWorkers(), inputs);
-            if (schedule.RunsCoreSeparately())
-                preparation.Apply(_execution.Engine(), _execution.ComputeStream(), CFV::ReconstructionRegion::Core);
-            schedule.Await(transfers);
-            preparation.Apply(_execution.Engine(), _execution.ComputeStream(), schedule.DependentRegion());
-            schedule.Join();
-            preparation.Finish(*_execution.timeAuxiliary);
-        }
-        real local = 0;
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      {
-            _problem.finiteVolume.ValidateAuxValues(_state.accepted, *_execution.timeAuxiliary, _state.time);
-            DNDS_check_throw_info(_execution.timeAuxiliary->cellSpectralSum, "CFL selection requires cell spectral sums");
-            if (!_execution.timeStages)
-                _execution.timeStages.emplace(_problem.finiteVolume.Metrics(), _execution.ComputeStream().Context());
-            local = _execution.timeStages->MinimumStableStep(_execution.Engine(), _execution.ComputeStream(),
-                _execution.timeAuxiliary->cellSpectralSum->Owned(), cfl); });
-        return _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(local);
-    }
     int Domain::StepAdmission(real dt) const
     {
         if (_state.internalResume)

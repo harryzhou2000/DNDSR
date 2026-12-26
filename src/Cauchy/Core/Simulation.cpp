@@ -255,19 +255,23 @@ namespace DNDS::Cauchy
             // including neighbors across a rank boundary. Use the regular
             // frozen-neighbor sweep before the ordinary reconstruction solve.
             if (update && update->localRowSeed && !diagnostics.retainedWarmStart)
-                for (auto &d : domains)
-                    if (d && d->Discretization().PolynomialReconstruction())
-                    {
-                        auto &execution = d->_execution;
-                        auto eval = FiniteVolumeEvaluation::Reconstruction(_time);
-                        eval.seedSweep = true;
-                        const auto &fv = d->Discretization();
-                        fv.Execute(d->_state.trial, *d->_state.reconstruction, *execution.workspace, execution.Context(), eval);
-                        execution.Synchronize();
-                        diagnostics.seededRows += fv.PreparedGeometry().Activity()->NumActiveOwned();
-                        diagnostics.seedRelativeUpdate = std::max(diagnostics.seedRelativeUpdate,
-                                                                  fv.LastReconstructionUpdate(*execution.workspace));
-                    }
+            {
+                std::vector<std::pair<index, SpatialInput>> seeds;
+                for (auto i : _placement.LocalDomains())
+                {
+                    auto &d = *domains[i];
+                    if (d.Discretization().PolynomialReconstruction())
+                        seeds.emplace_back(i, SpatialInput{d.Discretization(), d._state.trial, *d._state.reconstruction,
+                                                           *d._execution.workspace, _time});
+                }
+                _spatialBatch->Seed(seeds);
+                for (const auto &entry : seeds)
+                {
+                    const auto &input = entry.second;
+                    diagnostics.seededRows += input.plan.PreparedGeometry().Activity()->NumActiveOwned();
+                    diagnostics.seedRelativeUpdate = std::max(diagnostics.seedRelativeUpdate, input.plan.LastReconstructionUpdate(input.work));
+                }
+            }
             if (update && update->refreshReconstruction)
             {
                 initialize(true);

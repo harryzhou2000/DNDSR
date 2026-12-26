@@ -879,6 +879,82 @@ TEST_CASE("Execution lanes are shared within each simulation rank and isolated b
     REQUIRE(first.Advance(.001).accepted);
 }
 
+TEST_CASE("CFL and positivity use one placement schedule and preserve domain reports")
+{
+    if (mpi.size < 2)
+        return;
+    for (int pattern = 0; pattern < (mpi.size >= 4 ? 3 : 2); ++pattern)
+    {
+        std::optional<std::pair<int, int>> expected;
+        for (int width : {2, 4, 6})
+        {
+            CAPTURE(pattern);
+            CAPTURE(width);
+            auto domains = Domains(pattern != 0);
+            if (pattern == 2)
+            {
+                domains[0]["ranks"] = {0};
+                domains[1]["ranks"] = {1};
+            }
+            const auto pair = domains;
+            for (int i = 2; i < width; ++i)
+            {
+                auto entry = pair[i % 2];
+                entry["name"] = "probe" + std::to_string(i);
+                domains.push_back(entry);
+            }
+            if (pattern == 2)
+                domains.push_back({{"name", "shared"}, {"ranks", {1, 0}}});
+            const I count = I(domains.size());
+            C::Json input{{"domains", domains}, {"time", {{"method", "ssprk3"}, {"dt", .5}, {"cfl", .2}, {"positivity", {{"enabled", true}}}}}, {"defaults", {{"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}, {"initialPrimitive", {1, .1, .2, .03, 1}}}}};
+            const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation run(config, mpi.comm, [](I id, const auto &, const auto &group)
+                              { return CauchyTest::PeriodicQuads(group, 4 + (id % 2) * 2, 10); });
+            if (pattern == 2)
+            {
+                CHECK(run.Local(0) == (mpi.rank == 0));
+                CHECK(run.Local(1) == (mpi.rank == 1));
+                CHECK(run.Local(count - 1) == (mpi.rank < 2));
+                if (mpi.rank >= 2)
+                    CHECK(run.Placement().LocalDomains().empty());
+            }
+            std::vector<C::PhysicalStepLimit> limits;
+            const auto &time = config.Time();
+            const auto first = run.SelectPhysicalStep(time, limits);
+            auto dt = time.dt;
+            for (I id = 0; id < count; ++id)
+                if (run.Local(id))
+                    dt = std::min(dt, run.GetDomain(id).StableStep(time.cfl));
+            MPI_Allreduce(MPI_IN_PLACE, &dt, 1, MPI_DOUBLE, MPI_MIN, mpi.comm);
+            auto reference = dt;
+            REQUIRE(limits.size() == size_t(count));
+            for (I id = 0; id < count; ++id)
+                if (run.Local(id))
+                {
+                    const auto individual = run.GetDomain(id).LimitPhysicalStep(dt);
+                    CHECK(limits[id].minimumAlpha == individual.minimumAlpha);
+                    CHECK(limits[id].limitedCells == individual.limitedCells);
+                    CHECK(limits[id].growthLimited == individual.growthLimited);
+                    CHECK(limits[id].dt == individual.dt);
+                    reference = std::min(reference, individual.dt);
+                }
+            MPI_Allreduce(MPI_IN_PLACE, &reference, 1, MPI_DOUBLE, MPI_MIN, mpi.comm);
+            CHECK(first == reference);
+            // The first use can build bindings. Count only the prepared path.
+            blockingNormVotes = postedNormVotes = 0;
+            countingNorms = true;
+            const auto next = run.SelectPhysicalStep(time, limits);
+            countingNorms = false;
+            CHECK(next == reference);
+            const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+            if (!expected)
+                expected = calls;
+            CHECK(calls.first == expected->first);
+            CHECK(calls.second == expected->second);
+        }
+    }
+}
+
 TEST_CASE("SSPRK collective count follows the physical stage count across domain widths")
 {
     if (mpi.size < 2)
