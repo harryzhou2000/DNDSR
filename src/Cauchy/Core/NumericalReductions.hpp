@@ -33,6 +33,12 @@ namespace DNDS::Cauchy
         template <class T>
         std::shared_ptr<const Runtime::GlobalReductionBinding> Bind(
             const Runtime::Array<T> &source, Runtime::Array<T> &destination, Runtime::Reduction op) const;
+        /// CUDA-aware MPI only. Both positivity statistics are ready together.
+        /// Keep integer counts exact and reduce the minimum in its native type.
+        static std::shared_ptr<const Runtime::GlobalReductionBinding> BindDeviceStatistics(
+            const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const Runtime::Array<index> &counts, Runtime::Array<index> &limited,
+            const Runtime::Array<real> &minima, Runtime::Array<real> &alpha);
         /// Bind a compact scalar range in an operator's resident POD summary.
         /// The binding retains the underlying storage. All ranks use the same layout.
         template <class T>

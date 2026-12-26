@@ -6,12 +6,15 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
+#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "Cauchy/Core/NumericalParticipants.hpp"
 #ifdef DNDS_USE_CUDA
 #    include "Cauchy/Interface/CUDA/InterfacePacketKernels.hpp"
 #endif
+#include <algorithm>
 #include <limits>
 #include <atomic>
 #include <map>
@@ -99,18 +102,6 @@ namespace DNDS::Cauchy
             return schema;
         }
 
-        void BroadcastString(std::string &value, int root, MPI_Comm communicator)
-        {
-            index size = index(value.size());
-            MPI::Bcast(&size, 1, MPI_INT64_T, root, communicator);
-            DNDS_check_throw_info(
-                size >= 0 && size <= std::numeric_limits<int>::max(),
-                "interface schema descriptor is too large");
-            value.resize(size_t(size));
-            if (size)
-                MPI::Bcast(value.data(), int(size), MPI_CHAR, root,
-                           communicator);
-        }
     }
     struct InterfaceCoupling::Data
     {
@@ -158,7 +149,6 @@ namespace DNDS::Cauchy
             index donor, receiver, protocol = 0;
             InterfaceSettings settings;
             std::optional<Geom::DistributedDonorPointRoute> volume;
-            std::shared_ptr<R::CommunicationContext> context;
             std::optional<Geom::BoundaryPatch> patch;
             // A single distributed match/sample batch, with explicit output
             // destinations in the quadrature and face-centered packet tables.
@@ -190,7 +180,7 @@ namespace DNDS::Cauchy
             /// component count, then one logical-component map per field.
             std::vector<index> donorDescriptor;
             /// Exact logical schema and donor-ordinal to receiver-ordinal map.
-            /// The latter is broadcast from a real receiver rank, so all
+            /// The latter uses the admitted receiver schema, so all
             /// coupling ranks share one setup-time compatibility decision.
             std::string donorSchema;
             R::MetadataBuffer<index> receiverComponents;
@@ -240,19 +230,6 @@ namespace DNDS::Cauchy
         std::optional<NumericalParticipants> participants;
         using PendingTransfers = std::vector<R::TransferOperation>;
 
-        void Bind(Connection::DonorField &field, const std::optional<R::RowTransferPlan> &route, std::string channel)
-        {
-            if (!route)
-                return;
-            const auto &source = field.workspace->donorValues;
-            R::PayloadPlan payload(*route, source.Layout(), field.values.Layout(), R::ElementSchema::Arithmetic<real>());
-            R::TransferOptions options;
-            options.channel = std::move(channel);
-            options.provider = participants->Provider();
-            const auto transport = participants->UsesCUDA() ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
-            field.result.emplace(payload.Bind(source, field.values, transport, std::move(options)));
-            ++bindings;
-        }
         void Await(PendingTransfers &pending)
         {
             if (participants->UsesCUDA() && !participants->Provider())
@@ -357,6 +334,7 @@ namespace DNDS::Cauchy
         index remoteValueBytes = 0;
         bool useAccepted = false;
         bool refreshEveryNonlinearIteration = false;
+        bool protocolReady = false;
         std::array<bool, 2> rebuildValueRoute{};
         std::array<std::optional<real>, 2> routeTime;
         std::vector<Connection> connections;
@@ -484,6 +462,14 @@ namespace DNDS::Cauchy
             if (domain)
                 numericalDevice = domain->Device();
         data.participants.emplace(data.control, numericalDevice, config.Domains().front().settings.execution.communication == "nccl");
+        // Patch selection uses owned entity views only. Count all directed
+        // sides together, including zero rows on nonmembers.
+        std::vector<index> counts;
+        if (!config.Interfaces().empty())
+        {
+            data.control->LocalStage([&]
+                                     {
+        counts.reserve(config.Interfaces().size()*2);
         for (const auto &settings : config.Interfaces())
         {
             Data::Connection connection;
@@ -497,13 +483,6 @@ namespace DNDS::Cauchy
             };
             connection.donor = domainIndex(settings.donor);
             connection.receiver = domainIndex(settings.receiver);
-            // Connections share the coupling communicator owner. Persistent
-            // result bindings reserve distinct agreed channels below; transient
-            // geometric matching retains its own short-lived search namespace.
-            connection.context = data.control;
-            // Patch construction is domain-collective. A local exception must
-            // propagate to the fatal boundary, not to a coupling reduction
-            // while another donor rank is still constructing the patch.
             {
                 if (auto &fv = data.discrete[connection.donor])
                     connection.patch = fv->BuildBoundaryPatch(settings.donorZone);
@@ -541,11 +520,14 @@ namespace DNDS::Cauchy
                     connection.vectorStarts = vectorStarts(*fv);
                 }
             }
-            index counts[2]{connection.patch ? connection.patch->Size() : 0, connection.receiverRows.RowCount()};
-            MPI::AllreduceInPlace<MPI::Reduction::Sum>(
-                MPI::ContiguousView<index>{counts, std::size(counts)}, coupling);
-            DNDS_check_throw_info(counts[0] > 0 && counts[1] > 0, "interface donor patch or receiver boundary quadrature is globally empty; check zone IDs");
+            counts.push_back(connection.patch ? connection.patch->Size() : 0);
+            counts.push_back(connection.receiverRows.RowCount());
             data.connections.push_back(std::move(connection));
+        } });
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{counts.data(), counts.size()}, coupling);
+            DNDS_check_throw_info(std::all_of(counts.begin(), counts.end(), [](index n)
+                                              { return n > 0; }),
+                                  "interface donor patch or receiver boundary quadrature is globally empty; check zone IDs");
         }
         if (!volume.empty())
             SetVolumeRoutes(config, std::move(volume), volumeTime, 0, false);
@@ -572,8 +554,7 @@ namespace DNDS::Cauchy
             {
                 Data::Connection connection;
                 connection.protocol = index(first + prepared.size());
-                connection.context = data.control;
-                connection.donor = input.donor;
+                    connection.donor = input.donor;
                 connection.receiver = input.receiver;
                 connection.volume.emplace(std::move(input.route));
                 DNDS_check_throw_info(index(input.samples.size()) == connection.volume->Size(), "volume sample count differs");
@@ -657,7 +638,9 @@ namespace DNDS::Cauchy
         std::vector<InterfaceDonorRow> result;
         for (const auto &connection : _data->connections)
         {
-            const auto &rows = !slot && _data->useAccepted && connection.acceptedRows
+            DNDS_check_throw_info(slot || !_data->useAccepted || connection.acceptedRows,
+                                  "accepted donor addresses unavailable until the next accepted interface refresh");
+            const auto &rows = !slot && _data->useAccepted
                                    ? connection.acceptedRows
                                    : connection.stageRoutes.at(slot).donorRows;
             DNDS_check_throw_info(rows, "interface donor addresses have not been prepared");
@@ -784,159 +767,102 @@ namespace DNDS::Cauchy
         auto &data = *_data;
         const auto &epoch = state.epoch;
         const auto time = state.time;
-        for (auto &connection : data.connections)
+        // Topology changes with a pose, but schemas and field grouping are
+        // invariant for this coupling. Resolve each domain once, including
+        // receiver schemas on ranks which never hold the receiving domain.
+        if (!data.protocolReady)
         {
-            auto &donor = data.discrete[connection.donor];
-            auto &receiver = data.discrete[connection.receiver];
-            auto &route = connection.stageRoutes[epoch.coupledStage];
-            const auto donorPose = data.motion[connection.donor].At(time).pose;
-            const auto receiverPose = data.motion[connection.receiver].At(time).pose;
-            const auto &publication = state.donors[size_t(connection.donor)];
-            std::vector<index> localDescriptor;
-            if (publication)
-                localDescriptor = Describe(*publication);
-            std::vector<index> descriptor;
-            int descriptorRoot = publication ? data.mpi.rank : data.mpi.size;
-            MPI::Allreduce(MPI_IN_PLACE, &descriptorRoot, 1, MPI_INT, MPI_MIN,
-                           data.mpi.comm);
-            DNDS_check_throw_info(descriptorRoot >= 0 && descriptorRoot < data.mpi.size,
-                                  "interface connection has no donor publication");
-            // Resolve semantic component compatibility once, independently of
-            // physical field grouping. Same-width equations are not sufficient:
-            // species names, units, conservation groups and vector-frame roles
-            // must match. The exact equation/material configuration was already
-            // required equal in the constructor; this runtime map proves that
-            // the published schema still matches the receiver.
-            std::string localSchema;
-            if (publication)
-                localSchema = DescribeSchema(publication->Schema());
-            if (connection.receiverComponents.empty())
-            {
-                std::string donorSchema = data.mpi.rank == descriptorRoot
-                                              ? localSchema
-                                              : std::string{};
-                BroadcastString(donorSchema, descriptorRoot, data.mpi.comm);
-                data.control->LocalStage([&]
-                                         {
-                    if(publication)
-                        DNDS_check_throw_info(localSchema==donorSchema,
-                                              "interface donor ranks publish different equation schemas"); });
-                EquationSchema schema;
-                data.control->LocalStage([&]
-                                         { schema = ParseSchema(donorSchema); });
-                int receiverRoot = receiver ? data.mpi.rank : data.mpi.size;
-                MPI::Allreduce(MPI_IN_PLACE, &receiverRoot, 1, MPI_INT, MPI_MIN,
-                               data.mpi.comm);
-                DNDS_check_throw_info(
-                    receiverRoot >= 0 && receiverRoot < data.mpi.size,
-                    "interface connection has no receiver equation schema");
-                std::vector<index> mapping;
-                data.control->LocalStage([&]
-                                         {
-                    if(receiver)
-                        mapping=schema.MapComponentsTo(receiver->Equation().Schema()); });
-                index mappingSize = data.mpi.rank == receiverRoot
-                                        ? index(mapping.size())
-                                        : 0;
-                MPI::Bcast(&mappingSize, 1, MPI_INT64_T, receiverRoot,
-                           data.mpi.comm);
-                DNDS_check_throw_info(
-                    mappingSize > 0 &&
-                        mappingSize <= std::numeric_limits<int>::max(),
-                    "invalid interface equation component mapping size");
-                if (data.mpi.rank != receiverRoot)
-                    mapping.resize(size_t(mappingSize));
-                MPI::Bcast(mapping.data(), int(mappingSize), MPI_INT64_T,
-                           receiverRoot, data.mpi.comm);
-                data.control->LocalStage([&]
-                                         {
-                    if(receiver)
-                        DNDS_check_throw_info(
-                            mapping==schema.MapComponentsTo(receiver->Equation().Schema()),
-                            "interface receiver ranks resolve different equation mappings"); });
-                connection.donorSchema = std::move(donorSchema);
-                connection.receiverComponents = R::MetadataBuffer<index>(mapping);
-            }
-            else
-                data.control->LocalStage([&]
-                                         {
-                    if(publication)
-                        DNDS_check_throw_info(
-                            localSchema==connection.donorSchema,
-                            "interface donor equation schema changed after setup"); });
-            int descriptorSize = data.mpi.rank == descriptorRoot
-                                     ? int(localDescriptor.size())
-                                     : 0;
-            MPI::Bcast(&descriptorSize, 1, MPI_INT, descriptorRoot, data.mpi.comm);
-            DNDS_check_throw_info(descriptorSize >= 2,
-                                  "invalid interface donor field descriptor");
-            descriptor.assign(static_cast<size_t>(descriptorSize), index{});
-            if (data.mpi.rank == descriptorRoot)
-                descriptor = localDescriptor;
-            MPI::Bcast(descriptor.data(), descriptorSize, MPI_INT64_T,
-                       descriptorRoot, data.mpi.comm);
-            data.control->LocalStage([&]
-                                     {
-                if (publication)
-                    DNDS_check_throw_info(
-                        localDescriptor == descriptor,
-                        "interface donor ranks use different physical field grouping");
-                const index fields = descriptor[1];
-                DNDS_check_throw_info(
-                    fields > 0 && descriptor.size() >= size_t(2 + fields),
-                    "invalid interface donor field count");
-                index described = 0;
-                for (index iField = 0; iField < fields; ++iField)
+            std::vector<MPI::GroupDescription> local;
+            MPI::LocalStage(data.mpi, [&]
+                            {
+                local.resize(data.discrete.size());
+                for(size_t k=0;k<local.size();++k)
+                    if(const auto &fv=data.discrete[k])
+                    {
+                        const auto &values=*state.donors[k];
+                        const MPIInfo member(fv->Metrics().Communicator());
+                        local[k]={member.size,member.rank==0,
+                            SchemaJson::array({DescribeSchema(values.Schema()),DescribeSchema(fv->Equation().Schema()),Describe(values)}).dump()};
+                    } }, "a rank failed to describe its interface fields");
+            const auto canonical = MPI::PublishGroupDescriptions(data.mpi, local, MPI::GroupAudience::Control);
+            MPI::LocalStage(data.mpi, [&]
+                            {
+                std::vector<SchemaJson> layouts;
+                layouts.reserve(canonical.size());
+                for(size_t k=0;k<canonical.size();++k)
                 {
-                    const index width = descriptor[size_t(2 + iField)];
-                    DNDS_check_throw_info(width > 0 &&
-                                              described <= descriptor[0] - width,
-                                          "invalid interface donor field width");
-                    described += width;
+                    DNDS_check_throw_info(!canonical[k].empty() && (!local[k].members || canonical[k]==local[k].bytes),
+                                          "interface domain equation schema or field grouping differs between ranks");
+                    layouts.push_back(SchemaJson::parse(canonical[k]));
                 }
-                DNDS_check_throw_info(
-                    described == descriptor[0] &&
-                        descriptor.size() == size_t(2 + fields + described),
-                    "interface donor descriptor does not cover its equation");
-                if (receiver)
-                    DNDS_check_throw_info(
-                        data.staging[connection.receiver]
-                                ->QuadratureValues()
-                                .ComponentNumber() == descriptor[0] &&
-                            index(connection.receiverComponents.size()) ==
-                                descriptor[0],
-                        "interface donor and receiver equation schemas differ");
-                if (!connection.donorDescriptor.empty())
-                    DNDS_check_throw_info(
-                        connection.donorDescriptor == descriptor,
-                        "interface donor physical grouping changed after setup"); });
-            if (connection.donorDescriptor.empty())
-                connection.donorDescriptor = descriptor;
-            if (!route.poses ||
-                !SamePose(route.poses->first, donorPose) ||
-                !SamePose(route.poses->second, receiverPose))
+                for(auto &connection:data.connections)
+                {
+                    const auto &donor=layouts.at(connection.donor);
+                    const auto &receiver=layouts.at(connection.receiver);
+                    const auto schema=donor.at(0).get<std::string>();
+                    const auto mapping=ParseSchema(schema).MapComponentsTo(ParseSchema(receiver.at(1).get<std::string>()));
+                    auto descriptor=donor.at(2).get<std::vector<index>>();
+                    DNDS_check_throw_info(!mapping.empty() && mapping.size()<=size_t(std::numeric_limits<int>::max()) &&
+                        descriptor.size()>=2 && descriptor[0]==index(mapping.size()),
+                        "invalid interface donor descriptor or receiver mapping");
+                    const index fields=descriptor[1];
+                    DNDS_check_throw_info(fields>0 && fields<=descriptor[0] && descriptor.size()==size_t(2+fields+descriptor[0]),
+                                          "invalid interface donor field count");
+                    index described=0;
+                    for(index field=0;field<fields;++field)
+                    {
+                        const index width=descriptor[size_t(2+field)];
+                        DNDS_check_throw_info(width>0 && width<=descriptor[0]-described,"invalid interface donor field width");
+                        described+=width;
+                    }
+                    DNDS_check_throw_info(described==descriptor[0],"interface donor fields do not cover the equation");
+                    if(data.discrete[connection.receiver])
+                        DNDS_check_throw_info(data.staging[connection.receiver]->QuadratureValues().ComponentNumber()==descriptor[0],
+                                              "interface receiver width differs from donor");
+                    connection.donorSchema=schema;
+                    connection.receiverComponents=R::MetadataBuffer<index>(mapping);
+                    connection.donorDescriptor=std::move(descriptor);
+                } }, "incompatible interface schemas on another rank");
+            data.protocolReady = true;
+        }
+        // A stage slot keeps its old bindings until every replacement route,
+        // field and transport tag is admitted. Unchanged slots stay warm.
+        using Surface = Geom::DistributedInterfacePointMap;
+        using Route = Data::Connection::StageRoute;
+        struct Pending
+        {
+            Data::Connection *connection;
+            Route *destination;
+            Route next{};
+            R::Array<index> donors;
+        };
+        std::vector<Pending> changes;
+        std::vector<Surface::Input> queries;
+        data.control->LocalStage([&]
+                                 {
+            for(auto &connection:data.connections)
             {
-                R::Array<real> points;
-                R::Array<index> ids;
-                std::optional<Geom::BoundaryPatch> patch;
-                std::optional<CFV::FiniteVolumePlan> metrics;
-                std::optional<CFV::VariationalReconstructionPlan> reconstruction;
-                data.control->LocalStage([&]
-                                         {
-                    if (!connection.volume)
-                    {
-                        points=R::Array<real>(R::RowLayout::Dense(connection.receiverRows.RowCount(),3));
-                        ids=R::Array<index>(R::RowLayout::Dense(connection.receiverRows.RowCount(),1));
-                    }
-                    if(donor)
-                    {
-                        if (!connection.volume) patch=connection.patch->WithPose(donorPose);
-                        metrics=donor->Metrics();
-                        const auto polynomial=donor->PolynomialReconstruction();
-                        if(polynomial) reconstruction=*polynomial;
-                    }
-                    if(receiver && !connection.volume)
-                    {
+                auto &old=connection.stageRoutes[epoch.coupledStage];
+                const auto donorPose=data.motion[connection.donor].At(time).pose;
+                const auto receiverPose=data.motion[connection.receiver].At(time).pose;
+                if(old.poses && SamePose(old.poses->first,donorPose) && SamePose(old.poses->second,receiverPose))
+                    continue;
+
+                auto &change=changes.emplace_back(Pending{&connection,&old,{},{}});
+                change.next.poses=std::make_pair(donorPose,receiverPose);
+                if(connection.volume) continue;
+
+                auto &query=queries.emplace_back();
+                query.mode=connection.settings.routing=="coarseBoxes" ? Geom::InterfaceRoutingMode::CoarseBoxes : Geom::InterfaceRoutingMode::AllGatherBoundary;
+                query.settings.maxGap=connection.settings.maxGap;
+                query.settings.coarseBoxesPerRank=connection.settings.coarseBoxesPerRank;
+                if (data.discrete[connection.donor]) query.donor=connection.patch->WithPose(donorPose);
+                auto &points=query.points;
+                auto &ids=query.queryIds;
+                points=R::Array<real>(R::RowLayout::Dense(connection.receiverRows.RowCount(),3));
+                ids=R::Array<index>(R::RowLayout::Dense(connection.receiverRows.RowCount(),1));
+                if(const auto &receiver=data.discrete[connection.receiver])
+                {
                         const auto frame=receiver->Motion().At(time);
                         auto p=points.Write(); auto key=ids.Write();
                         const auto reference = connection.receiverReferencePoints.Read();
@@ -952,19 +878,34 @@ namespace DNDS::Cauchy
                                 request.rotation[size_t(3*d+e)] = frame.pose.rotation(d,e);
                         }
                         CPU::BuildInterfaceQueries(request);
-                    } });
-                std::optional<Geom::DistributedInterfacePointMap> surface;
-                if (!connection.volume)
-                {
-                    Geom::InterfaceSearchSettings search;
-                    search.maxGap = connection.settings.maxGap;
-                    search.coarseBoxesPerRank = connection.settings.coarseBoxesPerRank;
-                    surface.emplace(Geom::DistributedInterfacePointMap::Match(connection.context, std::move(patch), points, ids,
-                                                                              connection.settings.routing == "coarseBoxes" ? Geom::InterfaceRoutingMode::CoarseBoxes : Geom::InterfaceRoutingMode::AllGatherBoundary, search));
+
                 }
-                auto map = connection.volume ? *connection.volume : Geom::DistributedDonorPointRoute::FromSurface(*surface);
-                data.control->LocalStage([&]
-                                         {
+            } });
+        if (changes.empty())
+            return;
+        std::vector<Surface> surfaces;
+        std::vector<Geom::DistributedDonorPointRoute> projections;
+        if (!queries.empty())
+        {
+            surfaces = Surface::MatchBatch(data.control, std::move(queries));
+            projections = Geom::DistributedDonorPointRoute::FromSurfaces(data.control, surfaces);
+        }
+
+        index changedDonors = 0;
+        real maximumGap = data.maximumGap;
+        decltype(data.previousVolumeDonors) currentVolumeDonors;
+        std::vector<R::RowTransferPlan> returns;
+        data.control->LocalStage([&]
+                                 {
+            size_t projected=0;
+            for(auto &change:changes)
+            {
+                auto &connection=*change.connection;
+                auto &route=change.next;
+                const auto &receiver=data.discrete[connection.receiver];
+                const auto *surface=connection.volume ? nullptr : &surfaces.at(projected);
+                auto map=connection.volume ? *connection.volume : std::move(projections.at(projected++));
+                {
                     R::Array<index> donors(R::RowLayout::Dense(map.Size(), 1));
                     auto write = donors.Write();
                     const auto donorRows = write.View<R::FixedRows<1>>();
@@ -988,7 +929,7 @@ namespace DNDS::Cauchy
                         {
                             const auto match = surface->Get(iPoint).geometry;
                             donorRows(iPoint,0)=match.donorOriginalId;
-                            data.maximumGap=std::max(data.maximumGap,match.distance);
+                            maximumGap=std::max(maximumGap,match.distance);
                         }
                         if (connection.volume)
                         {
@@ -996,25 +937,26 @@ namespace DNDS::Cauchy
                             const auto key = std::make_pair(connection.donor, owner.donorCellId);
                             const auto it = data.previousVolumeDonors.find(address);
                             if (it != data.previousVolumeDonors.end() && it->second != key)
-                                ++data.changedDonors;
-                            data.previousVolumeDonors.insert_or_assign(address, key);
+                                ++changedDonors;
+                            currentVolumeDonors.insert_or_assign(address, key);
                         }
                         else if (previous.RowCount() && previous(iPoint,0) != donorRows(iPoint,0))
-                            ++data.changedDonors;
+                            ++changedDonors;
                     }
-                    connection.lastDonors=std::move(donors);
-                    ++data.mapBuilds;
-                    ++route.mapGeneration; });
-                route.fields.clear();
-                route.shield.reset();
-                route.receiverRows = connection.receiverRows;
-                route.sampling.reset();
-                route.sampling.emplace(std::move(metrics),
-                                       std::move(reconstruction),
-                                       std::move(map), data.valueLane->compute.Context());
-                route.donorCells = route.sampling->DonorCells();
-                data.control->LocalStage([&]
-                                         {
+                    change.donors=std::move(donors);
+                }
+                std::optional<CFV::FiniteVolumePlan> metrics;
+                std::optional<CFV::VariationalReconstructionPlan> reconstruction;
+                if(const auto &donor=data.discrete[connection.donor])
+                {
+                    metrics=donor->Metrics();
+                    const auto polynomial=donor->PolynomialReconstruction();
+                    if(polynomial) reconstruction=*polynomial;
+                }
+                route.receiverRows=connection.receiverRows;
+                route.sampling.emplace(CFV::DistributedInterfaceSamplingPlan::Local(
+                    std::move(metrics),std::move(reconstruction),std::move(map),data.valueLane->compute.Context()));
+                route.donorCells=route.sampling->DonorCells();
                     const index fields = connection.donorDescriptor[1];
                     index offset = 2 + fields;
                     route.fields.resize(size_t(fields));
@@ -1059,30 +1001,65 @@ namespace DNDS::Cauchy
                     {
                         if (data.usesShield[connection.receiver])
                             route.receiverRows=route.receiverRows.To(execution.device,execution);
-                    } });
-                const auto payloadRoute = data.participants->Compact(route.sampling->ReturnRoute());
-                for (index iField = 0;
-                     iField < index(route.fields.size()); ++iField)
+                    }
+                if(data.usesShield[connection.receiver])
                 {
-                    auto &field = route.fields[size_t(iField)];
-                    data.Bind(field, payloadRoute,
-                              "cauchy-interface-" +
-                                  std::to_string(connection.protocol) + "-slot-" +
-                                  std::to_string(epoch.coupledStage) + "-field-" +
-                                  std::to_string(iField));
+                    DNDS_check_throw_info(data.usesShield[connection.donor],"DES interface needs a donor with DES shielding enabled");
+                    auto &shield=route.shield.emplace();
+                    shield.workspace=route.sampling->BuildWorkspace(1);
+                    shield.values=R::Array<real>(R::RowLayout::Dense(route.receiverRows.RowCount(),1),route.sampling->Device());
                 }
-                if (data.usesShield[connection.receiver])
+                returns.push_back(route.sampling->ReturnRoute());
+            } });
+
+        // Numerical participants can be a strict subset of the coupling.
+        // Excluded ranks still enter the control admission with empty slots.
+        auto payloads = data.participants->CompactBatch(std::move(returns));
+        R::FixedBindingBatch::Requests requests;
+        data.control->LocalStage([&]
+                                 {
+            requests.resize(changes.size());
+            if(!data.participants->Participates()) return;
+            const auto transport=data.participants->UsesCUDA() ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
+            for(size_t k=0;k<changes.size();++k)
+            {
+                const auto &route=changes[k].next;
+                const auto &connection=*changes[k].connection;
+                const auto channel=std::to_string(connection.protocol)+"-slot-"+std::to_string(epoch.coupledStage);
+                const auto append=[&](const Data::Connection::DonorField &field, std::string name)
                 {
-                    DNDS_check_throw_info(data.usesShield[connection.donor], "DES interface needs a donor with DES shielding enabled");
-                    auto &shield = route.shield.emplace();
-                    shield.workspace = route.sampling->BuildWorkspace(1);
-                    shield.values = R::Array<real>(R::RowLayout::Dense(route.receiverRows.RowCount(), 1), route.sampling->Device());
-                    data.Bind(shield, payloadRoute,
-                              "cauchy-des-shield-" + std::to_string(connection.protocol) + "-slot-" + std::to_string(epoch.coupledStage));
-                }
-                route.poses = std::make_pair(donorPose, receiverPose);
+                    R::TransferOptions options;
+                    options.channel=std::move(name);
+                    options.provider=data.participants->Provider();
+                    requests[k].emplace_back(payloads.at(k),field.workspace->donorValues,field.values,transport,std::move(options));
+                };
+                for(size_t field=0;field<route.fields.size();++field)
+                    append(route.fields[field],"cauchy-interface-"+channel+"-field-"+std::to_string(field));
+                if(route.shield) append(*route.shield,"cauchy-des-shield-"+channel);
+            } });
+        auto bindings = R::FixedBindingBatch::Prepare(data.mpi, requests);
+        for (size_t k = 0; k < changes.size(); ++k)
+        {
+            auto &change = changes[k];
+            auto &route = change.next;
+            if (data.participants->Participates())
+            {
+                for (size_t j = 0; j < route.fields.size(); ++j)
+                    route.fields[j].result.emplace(std::move(bindings[k][j]));
+                if (route.shield)
+                    route.shield->result.emplace(std::move(bindings[k].back()));
+                data.bindings += bindings[k].size();
             }
+            route.mapGeneration = ++data.mapBuilds;
+            change.connection->lastDonors = std::move(change.donors);
+            *change.destination = std::move(route);
         }
+        data.maximumGap = maximumGap;
+        data.changedDonors += changedDonors;
+        // Only a subset of poses need change. Retain all other histories.
+        data.previousVolumeDonors.merge(currentVolumeDonors);
+        for (const auto &[key, value] : currentVolumeDonors)
+            data.previousVolumeDonors.find(key)->second = value;
     }
 
     void InterfaceCoupling::SampleDonors(const RefreshOperation::State &state, bool valuesOnly)
@@ -1179,6 +1156,17 @@ namespace DNDS::Cauchy
                         data.discrete[iDomain]->BeginBoundaryUpdate(*data.staging[iDomain], data.valueLane->compute);
                 }
             }
+            // Include warm-stage checks in the existing packet admission.
+            // The value-only path checks these in SampleDonors.
+            if (!valuesOnly && data.protocolReady)
+                for (const auto &connection : data.connections)
+                    if (const auto &values = state->donors[connection.donor])
+                    {
+                        DNDS_check_throw_info(Describe(*values) == connection.donorDescriptor,
+                                              "interface donor physical grouping changed after setup");
+                        DNDS_check_throw_info(DescribeSchema(values->Schema()) == connection.donorSchema,
+                                              "interface donor equation schema changed after setup");
+                    }
         };
         // Topology setup has its own collective protocol. No connection can
         // post payloads until all schema, route and workspace setup finishes.

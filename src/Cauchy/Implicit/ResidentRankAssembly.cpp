@@ -95,28 +95,25 @@ namespace DNDS::Cauchy
             input.stream.WaitFor(ready);
     }
 
-    void ResidentRankAssembly::Add(const std::vector<DomainLinearRows> &domains, Field &means, R::TransferBinding &halo, LinearProblemContext &problem)
+    void ResidentRankAssembly::Accumulate(const std::vector<DomainLinearRows> &domains, Field &means, LinearProblemContext &problem, bool dependent)
     {
         auto blocks = problem.OffDiagonal().Values();
-        _communication.WaitFor(_compute.Record());
-        auto transfer = halo.SubmitReady(_engine, _communication);
-        for (bool dependent : {false, true})
+        for (size_t k = 0; k < domains.size(); ++k)
         {
-            if (dependent)
-                transfer.EnqueueWait(_compute);
-            for (size_t k = 0; k < domains.size(); ++k)
-            {
-                const auto &input = domains[k];
-                const auto &map = _domains[k];
-                const auto &batch = dependent ? map.remote : map.local;
-                if (!input.apply || batch.empty())
-                    continue;
-                _compute.WaitFor(input.stream.Record());
-                R::SubmitArrays(_engine, _compute, [rows = batch.View(Context().device), samples = map.samples.View(Context().device), physics = map.physics, scale = input.residualScale, partition = problem.OffDiagonal().Partition(), rowMajor = problem.RowMajorBlocks()](auto where, auto u, auto remote, auto radius, auto diagonal, auto values, auto offsets, auto error)
-                                { CUDA::Combined::Accumulate(where, rows, samples, physics, scale, u, remote, radius, diagonal,
-                                                             {values, offsets, u.Width(), rowMajor, partition.View(where.device)}, error); }, R::ReadAs<Table>(means.Owned()), R::ReadAs<Table>(dependent ? means.Ghost() : _empty), R::ReadAs<Table>(*input.auxiliary.faceSpectralRadius), R::ReadWriteAs<Table>(problem.Diagonal()), R::ReadWriteAs<Table>(blocks), R::ReadAs<One>(problem.OffDiagonal().OffsetArray()), R::ReadWriteAs<One>(_error));
-            }
+            const auto &input = domains[k];
+            const auto &map = _domains[k];
+            const auto &batch = dependent ? map.remote : map.local;
+            if (!input.apply || batch.empty())
+                continue;
+            _compute.WaitFor(input.stream.Record());
+            R::SubmitArrays(_engine, _compute, [rows = batch.View(Context().device), samples = map.samples.View(Context().device), physics = map.physics, scale = input.residualScale, partition = problem.OffDiagonal().Partition(), rowMajor = problem.RowMajorBlocks()](auto where, auto u, auto remote, auto radius, auto diagonal, auto values, auto offsets, auto error)
+                            { CUDA::Combined::Accumulate(where, rows, samples, physics, scale, u, remote, radius, diagonal,
+                                                         {values, offsets, u.Width(), rowMajor, partition.View(where.device)}, error); }, R::ReadAs<Table>(means.Owned()), R::ReadAs<Table>(dependent ? means.Ghost() : _empty), R::ReadAs<Table>(*input.auxiliary.faceSpectralRadius), R::ReadWriteAs<Table>(problem.Diagonal()), R::ReadWriteAs<Table>(blocks), R::ReadAs<One>(problem.OffDiagonal().OffsetArray()), R::ReadWriteAs<One>(_error));
         }
+    }
+
+    void ResidentRankAssembly::Check()
+    {
         // LinearSolver acquires exclusive matrix input leases before the
         // factorization. Retire the writers and observe only their flag.
         _compute.Record().WaitHost();

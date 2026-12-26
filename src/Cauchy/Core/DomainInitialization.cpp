@@ -51,9 +51,8 @@ namespace DNDS::Cauchy
         }
 
         DNDS_LOCAL_OPERATOR static PendingSetup Resolve(const std::string &name, const DomainSettings &settings,
-                                                        const PreparedDomainGeometry &geometry)
+                                                        int threadSupport)
         {
-            geometry.Validate();
             ResolvedExecutionPlan::Resolve({{name, {0}}, settings});
             auto resources = PhysicsResources::Resolve(settings.equation, OMP::DistributedThreads());
             const auto &schema = resources.equation.Schema();
@@ -64,7 +63,7 @@ namespace DNDS::Cauchy
             schema.ResolveComponents(settings.implicit.ResolveResidualComponents(resources.equation.IsACM()));
             for (const auto &term : settings.implicit.convergenceConditions)
                 schema.ResolveComponents(term.components);
-            settings.execution.ValidateMPIThreadSupport(MPI::GetMPIThreadLevel());
+            settings.execution.ValidateMPIThreadSupport(threadSupport);
             auto inputs = ResolvePhysicalStateInputs(settings, resources.equation, resources.workers);
             return {std::move(resources), std::move(inputs)};
         }
@@ -81,7 +80,9 @@ namespace DNDS::Cauchy
         {
             std::optional<PendingSetup> result;
             MPI::LocalStage(MPIInfo(geometry.Communicator()), [&]
-                            { result.emplace(Resolve(name, settings, geometry)); });
+                            {
+                geometry.Validate();
+                result.emplace(Resolve(name, settings, MPI::GetMPIThreadLevel())); });
             if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
                                                                         result->inputs.settings.implicit.collectiveChecks}}))
                 EnsureDomainWallDistance(geometry.UnstructuredOwner(), result->inputs.settings, progress);
@@ -146,6 +147,7 @@ namespace DNDS::Cauchy
             prepared.resize(n);
             activity.resize(n);
             local.reserve(members.size());
+            const int threadSupport = MPI::GetMPIThreadLevel();
             for (const auto &definition:config.Domains())
             {
                 membership.push_back(index(definition.placement.ranks.size()));
@@ -156,7 +158,8 @@ namespace DNDS::Cauchy
                 const auto started=MPI_Wtime();
                 const auto &domain=config.Domains()[id];
                 if(!progress.empty()) DNDS_check_throw_info(progress[id],"missing domain setup observer");
-                prepared[id].emplace(Domain::PendingSetup::Resolve(domain.placement.name,domain.settings,sources[id].value()));
+                sources[id].value().Validate();
+                prepared[id].emplace(Domain::PendingSetup::Resolve(domain.placement.name, domain.settings, threadSupport));
                 activity[id]={&sources[id].value(),prepared[id]->resources.equation.HasRANS(),
                               prepared[id]->inputs.settings.implicit.collectiveChecks};
                 if(timings) timings->at(id).domainSetup=MPI_Wtime()-started;

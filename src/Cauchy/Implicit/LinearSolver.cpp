@@ -289,12 +289,8 @@ namespace DNDS::Cauchy
                                                                             settings.subspace + 1, prototype.Device());
                 if (reductions)
                 {
-                    auto values = reductions->Results();
                     const int prefixes = settings.method == "gmres" ? settings.subspace + 1 : int(settings.stopping != "fixedCount");
-                    for (int count = 1; count <= prefixes; ++count)
-                        productSums.push_back(collectives.BindInPlace<real>(values.Storage(), 0, count, R::Reduction::Sum));
-                    if (execution.collectiveChecks)
-                        finiteMinimum = collectives.BindInPlace<real>(values.Storage(), 0, 1, R::Reduction::Min);
+                    productSums.resize(prefixes);
                 }
                 if (settings.method == "gmres")
                     gmres = std::make_unique<GMRES>(prototype, settings.subspace, algebra);
@@ -318,6 +314,18 @@ namespace DNDS::Cauchy
                     problem->PrepareDiagonalInverse(compute.Context(), settings.cudaDiagonalInverse == "guardedLU"
                                                                            ? CUDADiagonalInverse::GuardedLU
                                                                            : CUDADiagonalInverse::BatchedSVD);
+            }
+            // Resident route binding includes collective setup. All ranks
+            // must first finish local matrix and workspace allocation.
+            void BindProducts()
+            {
+                if (!reductions)
+                    return;
+                auto values = reductions->Results();
+                for (size_t i = 0; i < productSums.size(); ++i)
+                    productSums[i] = collectives.BindInPlace<real>(values.Storage(), 0, index(i + 1), R::Reduction::Sum);
+                if (execution.collectiveChecks)
+                    finiteMinimum = collectives.BindInPlace<real>(values.Storage(), 0, 1, R::Reduction::Min);
             }
             template <class F>
             void Stage(F &&run) const
@@ -439,15 +447,20 @@ namespace DNDS::Cauchy
                             reductions->SubmitProduct(engine, compute, Ops::Owned(x), Ops::Owned(*probes[i]), i);
                         }
                         engine.Synchronize();
-                        productSums.at(probes.size() - 1)->Submit(engine, compute).WaitHost();
-                        local = reductions->ReadResults(index(probes.size()), compute.Context());
                     }
                     else
                     {
                         engine.Synchronize();
                         local = Ops::LocalProducts(x, probes, inverseComponentScales);
                     } });
-                if (!reductions)
+                if (reductions)
+                {
+                    auto engine = compute.LockEngine();
+                    productSums.at(probes.size() - 1)->Submit(engine, compute).WaitHost();
+                    Stage([&]
+                          { local = reductions->ReadResults(index(probes.size()), compute.Context()); });
+                }
+                else
                     collectives.template Reduce<R::Reduction::Sum>(SpanView<real>{local.data(), index(local.size())});
                 return local;
             }
@@ -462,9 +475,8 @@ namespace DNDS::Cauchy
                     {
                         reductions->SubmitFinite(engine, compute, Ops::Owned(x));
                         engine.Synchronize();
-                        if (finiteMinimum)
-                            finiteMinimum->Submit(engine, compute).WaitHost();
-                        valid = reductions->ReadResults(1, compute.Context())[0] == 1;
+                        if (!finiteMinimum)
+                            valid = reductions->ReadResults(1, compute.Context())[0] == 1;
                     }
                     else
                     {
@@ -472,7 +484,13 @@ namespace DNDS::Cauchy
                         valid = Ops::LocalFinite(x);
                     } });
                 if (finiteMinimum)
+                {
+                    auto engine = compute.LockEngine();
+                    finiteMinimum->Submit(engine, compute).WaitHost();
+                    Stage([&]
+                          { valid = reductions->ReadResults(1, compute.Context())[0] == 1; });
                     return valid;
+                }
                 if (execution.collectiveChecks)
                     valid = collectives.template Value<R::Reduction::Min>(valid);
                 else if (!valid)
@@ -698,6 +716,7 @@ namespace DNDS::Cauchy
             data = std::make_shared<Data>(problem, prototype, settings, execution);
             data->inputs.reserve(size_t(settings.subspace) + 4);
             if (UsesILU(settings)) problem->PrepareILUStructure(settings.iluFill, settings.iluCoreFirst, {}, settings.iluOrdering); });
+            data->BindProducts();
             const auto bind = [&](Field &field)
             {
                 typename Data::Input input{Ops::Alias(field), {}};
@@ -749,7 +768,8 @@ namespace DNDS::Cauchy
             : corrections(config, placement, rank), local(placement.LocalDomains()),
               control(placement.ControlContext()->WithPreflight(config.CheckLocalBatches())), cycles(config), levels(cycles.Depth() + 1)
         {
-            NumericalParticipants participants(control, local.empty() ? std::nullopt : std::optional(rank->Device()),
+            NumericalParticipants participants(placement.ControlContext()->WithPreflight(config.CheckTransferBatches()),
+                                               local.empty() ? std::nullopt : std::optional(rank->Device()),
                                                config.Domains().front().settings.execution.nonlinearReduction == "nccl");
             corrections.Bind(participants);
             for (index l = 0; l <= cycles.Depth(); ++l)
@@ -788,7 +808,7 @@ namespace DNDS::Cauchy
                     scales = std::make_unique<PackedSums>(participants, plan.rank->Device(), std::move(shape));
                 }
                 plan.control = participants.Context()->WithPreflight(config.CheckLocalBatches());
-                plan.transfers = participants.Context()->WithPreflight(config.CheckTransferBatches());
+                plan.transfers = participants.Context();
                 if (measure)
                     plan.products = std::make_unique<PackedSums>(participants, plan.rank->Device(), std::move(slots));
             }

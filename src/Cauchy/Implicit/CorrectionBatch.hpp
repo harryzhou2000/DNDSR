@@ -21,7 +21,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<Runtime::CommunicationContext> _transfers;
         Runtime::Array<index> _zero, _counts, _limited;
         Runtime::Array<real> _one, _minima, _alpha;
-        std::shared_ptr<const Runtime::GlobalReductionBinding> _sum, _min;
+        std::vector<std::shared_ptr<const Runtime::GlobalReductionBinding>> _statistics;
 
         void CheckControls(const std::vector<DomainLinearRows> &) const;
         void Combine(const std::vector<DomainLinearRows> &, bool forecast, std::vector<AlphaStatistics> &);

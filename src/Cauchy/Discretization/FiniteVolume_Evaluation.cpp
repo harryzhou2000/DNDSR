@@ -660,12 +660,16 @@ namespace DNDS::Cauchy
         bool Sweeping(int iteration) const { return variational && !converged && iteration < sweeps; }
         bool NeedsCoefficients(int iteration) const { return Sweeping(iteration) && !(iteration == 0 && firstSweep); }
 
+        bool MeasuresSweep(int iteration) const
+        {
+            return numerics.reconstructionTolerance > 0 &&
+                   ((iteration + 1) % numerics.reconstructionResidualCheckInterval == 0 || iteration + 1 == sweeps);
+        }
+
         void FinishSweep(int iteration)
         {
             Sweep(_data->reconstructionAMG ? CFV::ReconstructionRegion::All : rest);
-
-            measure = numerics.reconstructionTolerance > 0 &&
-                      ((iteration + 1) % numerics.reconstructionResidualCheckInterval == 0 || iteration + 1 == sweeps);
+            measure = MeasuresSweep(iteration);
             if (measure)
                 work.SubmitReconstructionNorm(engine, stream, reconstruction.WarmValues());
         }
@@ -868,8 +872,33 @@ namespace DNDS::Cauchy
             std::vector<const R::TransferBinding *> _fields;
             std::vector<std::pair<size_t, Halo::Prepared>> _tickets;
             std::vector<R::TransferOperation> _posted;
+            std::exception_ptr _failure;
 
         public:
+            // A local producer can reject input while a previous layer
+            // is still live. Keep its first failure, retire that layer and
+            // reject the next round before any of its payloads can post.
+            template <class F>
+            void Local(F &&run)
+            {
+                if (_failure)
+                    return;
+                try
+                {
+                    std::forward<F>(run)();
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("spatial batch preparation failed");
+                    _failure = std::current_exception();
+                }
+            }
+            std::exception_ptr Failure() const { return _failure; }
+            void Check() const
+            {
+                if (_failure)
+                    std::rethrow_exception(_failure);
+            }
             void Add(const std::vector<R::TransferBinding> &bindings)
             {
                 for (const auto &binding : bindings)
@@ -882,10 +911,12 @@ namespace DNDS::Cauchy
                 _tickets.emplace_back(_fields.size() - 1, std::move(ticket));
             }
             void Post(const R::CommunicationContext &control, R::EagerEngine &engine,
-                      const R::ExecutionStream &compute, const R::ExecutionStream &communication,
-                      std::exception_ptr failure = {})
+                      const R::ExecutionStream &compute, const R::ExecutionStream &communication)
             {
-                _posted = R::TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), _fields, failure);
+                R::StreamEvent producer;
+                Local([&]
+                      { producer = compute.Record(); });
+                _posted = R::TransferBatch::SubmitAfter(control, engine, communication, std::move(producer), _fields, _failure);
             }
             /// Put this edge after every independent row submission. On a
             /// portable CUDA bridge, progress all live sends before importing
@@ -935,9 +966,8 @@ namespace DNDS::Cauchy
         // callbacks before releasing any workspace ticket.
         OperatorSchedule schedule(engine, compute, communication, true);
         SpatialHalos halos;
-        std::exception_ptr failure;
-        try
-        {
+        halos.Local([&]
+                    {
             for (const auto &r : requests)
             {
                 const auto &in = r.input;
@@ -945,19 +975,14 @@ namespace DNDS::Cauchy
                     in.plan, in.state, in.reconstruction, in.work, in.time, engine, compute, communication,
                     r.residual, r.auxiliary, r.dependency, r.sourceDerivative, r.publication, r.seedSweep, r.purpose}));
                 f.Validate(samplingOnly);
-            }
-        }
-        catch (...)
-        {
-            failure = std::current_exception();
-        }
+            } });
         // Moving ACM prepares geometry once per new pose. Its repeated
         // donor pulls share the mean layer with native IBM and fitted FV.
         std::vector<R::TransferBinding> traces;
         if (!samplingOnly)
         {
             control.LocalStage([&]
-                               { if (failure) std::rethrow_exception(failure); });
+                               { halos.Check(); });
             for (auto &f : frames)
                 if (f->NeedsHostTrace())
                 {
@@ -967,55 +992,54 @@ namespace DNDS::Cauchy
                     traces.push_back(trace->Prepare(f->plan, f->state.CoupledField().Owned(), f->time,
                                                     f->_data->HaloTransferOptions("immersed-traces")));
                 }
-            halos.Add(traces);
         }
-        try
-        {
-            if (!failure)
-                for (auto &f : frames)
-                {
-                    if (!samplingOnly)
+        halos.Local([&]
                     {
-                        f->Prepare();
-                        if (f->work.immersedColumns)
-                            halos.Add(f->work.immersedColumns->Binding());
-                    }
-                    auto &rec = f->reconstruction;
-                    ++rec.meanEpoch;
-                    for (auto &halo : rec.meanHalo)
-                        halos.Add(halo.Prepare(rec.meanEpoch, engine, compute));
-                    if (samplingOnly)
-                        halos.Add(rec.FinalizedHalo());
-                    else if (f->firstSweep)
-                        halos.Add(rec.coefficientHalo);
-                }
-        }
-        catch (...)
-        {
-            failure = std::current_exception();
-        }
-        halos.Post(admission, engine, compute, communication, failure);
-        if (!samplingOnly)
+            halos.Add(traces);
             for (auto &f : frames)
-                if (!f->NeedsHostTrace())
-                    f->SubmitCore(schedule);
-        halos.Consume(schedule, compute);
-        if (!traces.empty())
-        {
-            // The CPU fit reads its payload synchronously. This local fence
-            // is after every independent post and core submission.
-            compute.Record().WaitHost();
-            for (auto &f : frames)
-                if (f->NeedsHostTrace())
+            {
+                if (!samplingOnly)
                 {
-                    f->ApplyTrace();
-                    f->SubmitCore(schedule);
+                    f->Prepare();
+                    if (f->work.immersedColumns)
+                        halos.Add(f->work.immersedColumns->Binding());
                 }
-        }
+                auto &rec = f->reconstruction;
+                ++rec.meanEpoch;
+                for (auto &halo : rec.meanHalo)
+                    halos.Add(halo.Prepare(rec.meanEpoch, engine, compute));
+                if (samplingOnly)
+                    halos.Add(rec.FinalizedHalo());
+                else if (f->firstSweep)
+                    halos.Add(rec.coefficientHalo);
+            } });
+        halos.Post(admission, engine, compute, communication);
+        halos.Local([&]
+                    {
+            if (!samplingOnly)
+                for (auto &f : frames)
+                    if (!f->NeedsHostTrace())
+                        f->SubmitCore(schedule); });
+        halos.Consume(schedule, compute);
+        halos.Local([&]
+                    {
+            if (!traces.empty())
+            {
+                // The CPU fit reads its payload synchronously. This local fence
+                // is after every independent post and core submission.
+                compute.Record().WaitHost();
+                for (auto &f : frames)
+                    if (f->NeedsHostTrace())
+                    {
+                        f->ApplyTrace();
+                        f->SubmitCore(schedule);
+                    }
+            } });
         if (samplingOnly)
         {
             control.LocalStage([&]
                                {
+                halos.Check();
                 compute.Record().WaitHost();
                 for (auto &f : frames)
                     f->CheckPublication(); });
@@ -1025,35 +1049,45 @@ namespace DNDS::Cauchy
         // The mean halo is already ready. SST and DES use the same raw
         // gradient twice, first locally and then on the received ghost rows.
         // Declare the issued ghost generation only after its write is reserved.
-        for (auto &f : frames)
-            if (f->gradientAuxiliary)
-            {
-                f->PrepareGradientProperties();
-                halos.Add(f->work.meanGradients->_data->gradientHalo);
-            }
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+                if (f->gradientAuxiliary)
+                {
+                    f->PrepareGradientProperties();
+                    halos.Add(f->work.meanGradients->_data->gradientHalo);
+                } });
         halos.Post(admission, engine, compute, communication);
-        for (auto &f : frames)
-            if (f->gradientAuxiliary)
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+                if (f->gradientAuxiliary)
+                {
+                    f->work.meanGradients->_data->RecordQueued(f->state, f->time, true);
+                    if (f->overlap)
+                        f->auxiliaryPreparation->Apply(engine, compute, CFV::ReconstructionRegion::Core);
+                } });
+        halos.Consume(schedule, compute);
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
             {
-                f->work.meanGradients->_data->RecordQueued(f->state, f->time, true);
-                if (f->overlap)
-                    f->auxiliaryPreparation->Apply(engine, compute, CFV::ReconstructionRegion::Core);
-            }
-        halos.Consume(schedule, compute);
-        for (auto &f : frames)
-        {
-            f->CompleteGradients();
-            if (f->work.primitiveGradientHalo)
-                halos.Add(*f->work.primitiveGradientHalo);
-            if (f->NeedsRawGradient())
-                halos.Add(f->work.directGradientInputHalo);
-        }
+                f->CompleteGradients();
+                if (f->work.primitiveGradientHalo)
+                    halos.Add(*f->work.primitiveGradientHalo);
+                if (f->NeedsRawGradient())
+                    halos.Add(f->work.directGradientInputHalo);
+            } });
         halos.Post(admission, engine, compute, communication);
-        for (auto &f : frames)
-            f->SubmitGradientCore();
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+                f->SubmitGradientCore(); });
         halos.Consume(schedule, compute);
-        for (auto &f : frames)
-            f->FinishGradient();
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+                f->FinishGradient(); });
 
         // Different gate widths, correction counts and stage-local weak
         // refresh choices may coexist. Only the shared controller interprets
@@ -1065,6 +1099,7 @@ namespace DNDS::Cauchy
             using Region = CFV::ReconstructionRegion;
             control.LocalStage([&]
                                {
+                halos.Check();
                 for (auto &f : frames)
                 {
                     f->PrepareLimitedVR();
@@ -1075,55 +1110,70 @@ namespace DNDS::Cauchy
                     }
                 } });
             halos.Post(admission, engine, compute, communication);
-            for (auto &f : frames)
-                if (const auto &pass = f->limiter)
-                {
-                    auto &limiter = *f->work.limitedVR;
-                    limiter.PrepareScalars(*pass);
-                    if (f->overlap)
-                        limiter.Sample(*pass, Region::Core);
-                }
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (const auto &pass = f->limiter)
+                    {
+                        auto &limiter = *f->work.limitedVR;
+                        limiter.PrepareScalars(*pass);
+                        if (f->overlap)
+                            limiter.Sample(*pass, Region::Core);
+                    } });
             halos.Consume(schedule, compute);
-            for (auto &f : frames)
-                if (const auto &pass = f->limiter)
-                {
-                    auto &limiter = *f->work.limitedVR;
-                    limiter.Sample(*pass, f->rest);
-                    limiter.Gather(*pass);
-                    if (pass->NeedsBranches())
-                        halos.Add(f->work.limiterRoutes->branches);
-                }
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (const auto &pass = f->limiter)
+                    {
+                        auto &limiter = *f->work.limitedVR;
+                        limiter.Sample(*pass, f->rest);
+                        limiter.Gather(*pass);
+                        if (pass->NeedsBranches())
+                            halos.Add(f->work.limiterRoutes->branches);
+                    } });
             halos.Post(admission, engine, compute, communication);
-            for (auto &f : frames)
-                if (const auto &pass = f->limiter; pass && (!pass->NeedsBranches() || f->overlap))
-                    f->work.limitedVR->Seed(*pass, pass->NeedsBranches() ? Region::Core : Region::All);
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (const auto &pass = f->limiter; pass && (!pass->NeedsBranches() || f->overlap))
+                        f->work.limitedVR->Seed(*pass, pass->NeedsBranches() ? Region::Core : Region::All); });
             halos.Consume(schedule, compute);
-            for (auto &f : frames)
-                if (const auto &pass = f->limiter)
-                {
-                    if (pass->NeedsBranches())
-                        f->work.limitedVR->Seed(*pass, f->rest);
-                    f->work.limitedVR->Merge(*pass);
-                }
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (const auto &pass = f->limiter)
+                    {
+                        if (pass->NeedsBranches())
+                            f->work.limitedVR->Seed(*pass, f->rest);
+                        f->work.limitedVR->Merge(*pass);
+                    } });
             for (int layer = 0; layer < layers; ++layer)
             {
-                for (auto &f : frames)
-                    if (f->limiter && layer < f->limiter->Layers())
-                    {
-                        auto &routes = *f->work.limiterRoutes;
-                        halos.Add(layer % 2 ? routes.temporary : routes.seeds);
-                    }
+                halos.Local([&]
+                            {
+                    for (auto &f : frames)
+                        if (f->limiter && layer < f->limiter->Layers())
+                        {
+                            auto &routes = *f->work.limiterRoutes;
+                            halos.Add(layer % 2 ? routes.temporary : routes.seeds);
+                        } });
                 halos.Post(admission, engine, compute, communication);
-                for (auto &f : frames)
-                    if (f->limiter && layer < f->limiter->Layers() && f->overlap)
-                        f->work.limitedVR->Propagate(*f->limiter, layer, Region::Core);
+                halos.Local([&]
+                            {
+                    for (auto &f : frames)
+                        if (f->limiter && layer < f->limiter->Layers() && f->overlap)
+                            f->work.limitedVR->Propagate(*f->limiter, layer, Region::Core); });
                 halos.Consume(schedule, compute);
-                for (auto &f : frames)
-                    if (f->limiter && layer < f->limiter->Layers())
-                        f->work.limitedVR->Propagate(*f->limiter, layer, f->rest);
+                halos.Local([&]
+                            {
+                    for (auto &f : frames)
+                        if (f->limiter && layer < f->limiter->Layers())
+                            f->work.limitedVR->Propagate(*f->limiter, layer, f->rest); });
             }
             control.LocalStage([&]
                                {
+                halos.Check();
                 if (std::any_of(frames.begin(), frames.end(), [](const auto &f){return bool(f->limiter);}))
                     schedule.Join();
                 for(const auto &f: frames)
@@ -1144,109 +1194,135 @@ namespace DNDS::Cauchy
         { return size_t(explicitSlots ? explicitSlots->at(i) : batch->_domains.at(i)); };
         for (int iteration = 0; iteration < sweepCount; ++iteration)
         {
-            for (auto &f : frames)
-                if (f->NeedsCoefficients(iteration))
-                {
-                    if (f->numerics.reconstructionBoundaryFromPolynomial)
-                        f->work.SubmitBoundary(engine, compute, f->state, true, f->time, {}, f->incoming, f->incomingCenters);
-                    halos.Add(f->reconstruction.coefficientHalo);
-                }
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (f->NeedsCoefficients(iteration))
+                    {
+                        if (f->numerics.reconstructionBoundaryFromPolynomial)
+                            f->work.SubmitBoundary(engine, compute, f->state, true, f->time, {}, f->incoming, f->incomingCenters);
+                        halos.Add(f->reconstruction.coefficientHalo);
+                    } });
             halos.Post(admission, engine, compute, communication);
-            for (auto &f : frames)
-                if (f->NeedsCoefficients(iteration) && f->overlap && !f->_data->reconstructionAMG)
-                    f->Sweep(CFV::ReconstructionRegion::Core);
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (f->NeedsCoefficients(iteration) && f->overlap && !f->_data->reconstructionAMG)
+                        f->Sweep(CFV::ReconstructionRegion::Core); });
             halos.Consume(schedule, compute);
-            bool observe = false;
-            for (auto &f : frames)
-                if (f->Sweeping(iteration))
-                {
-                    f->FinishSweep(iteration);
-                    observe |= f->measure;
-                }
-            if (batch && batch->_sweepSums && ((explicitSlots && !asynchronous) || batch->_measureSweeps[iteration]))
-            {
-                std::vector<PackedSums::Contribution> parts;
+            // The observation schedule must survive one producer failing.
+            // CUDA control-only ranks also join the same admission.
+            const bool observe = batch ? ((explicitSlots && !asynchronous) || batch->_measureSweeps.at(iteration))
+                                       : frames.front()->Sweeping(iteration) && frames.front()->MeasuresSweep(iteration);
+            std::vector<PackedSums::Contribution> parts;
+            halos.Local([&]
+                        {
                 for (size_t i = 0; i < frames.size(); ++i)
-                    if (frames[i]->Sweeping(iteration) && frames[i]->measure)
-                        parts.push_back({slot(i), frames[i]->work.reconstructionNorm->result});
-                batch->_sweepSums->Combine(batch->_rank, parts);
-            }
+                {
+                    auto &f = *frames[i];
+                    if (!f.Sweeping(iteration))
+                        continue;
+                    f.FinishSweep(iteration);
+                    DNDS_check_throw_info(!f.measure || observe, "unexpected sweep measure");
+                    if (batch && f.measure)
+                        parts.push_back({slot(i), f.work.reconstructionNorm->result});
+                } });
+            if (observe && batch)
+                PackedSums::CombineBatch(control, batch->_sweepSums.get(), batch->_rank, parts, halos.Failure());
             else if (observe)
             {
                 // Standalone FV has one local slot and a prepared one-domain binding.
-                DNDS_check_throw_info(!batch && frames.size() == 1, "unexpected sweep measure");
+                control.LocalStage([&]
+                                   { halos.Check(); });
                 frames.front()->work.reconstructionNorm->global->Submit(engine, compute);
                 schedule.Join();
             }
-            for (size_t i = 0; i < frames.size(); ++i)
-                if (frames[i]->Sweeping(iteration))
-                    frames[i]->CommitSweep(iteration, batch && frames[i]->measure ? batch->_sweepSums->Read(slot(i)) : SpanView<const real>{});
+            halos.Local([&]
+                        {
+                for (size_t i = 0; i < frames.size(); ++i)
+                    if (frames[i]->Sweeping(iteration))
+                        frames[i]->CommitSweep(iteration, batch && frames[i]->measure ? batch->_sweepSums->Read(slot(i)) : SpanView<const real>{}); });
         }
 
-        for (auto &f : frames)
-            f->PrepareLimiter();
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+                f->PrepareLimiter(); });
         for (int order = limiterOrder; order > 0; --order)
         {
             const auto usesOrder = [order](const Frame &f)
             { return f.modalLimiter && order <= f.numerics.cfv.maxOrder; };
-            for (auto &f : frames)
-                if (usesOrder(*f))
-                    halos.Add(f->reconstruction.FinalizedHalo());
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (usesOrder(*f))
+                        halos.Add(f->reconstruction.FinalizedHalo()); });
             halos.Post(admission, engine, compute, communication);
-            for (auto &f : frames)
-                if (usesOrder(*f) && f->overlap)
-                    f->LimitModal(order, CFV::ReconstructionRegion::Core);
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (usesOrder(*f) && f->overlap)
+                        f->LimitModal(order, CFV::ReconstructionRegion::Core); });
             halos.Consume(schedule, compute);
+            halos.Local([&]
+                        {
+                for (auto &f : frames)
+                    if (usesOrder(*f))
+                    {
+                        f->LimitModal(order, f->rest);
+                        f->CommitModal();
+                    } });
+        }
+
+        halos.Local([&]
+                    {
             for (auto &f : frames)
-                if (usesOrder(*f))
-                {
-                    f->LimitModal(order, f->rest);
-                    f->CommitModal();
-                }
-        }
-
-        for (auto &f : frames)
-        {
-            f->PrepareFlux();
-            f->SubmitOwnedFluxInputs();
-            if (f->residual)
-                if (const auto *binding = f->work.WallBinding())
-                    halos.Add(*binding);
-            if (!f->work.nativeDirectGradient)
-                halos.Add(f->reconstruction.FinalizedHalo());
-            else if (!f->gradientAuxiliary || f->numerics.P1Limiter() != "none" || f->_data->settings.PreparedP1Positivity())
-                halos.Add(f->work.directGradientHalo);
-            if (f->separateViscous)
-                halos.Add(f->reconstruction.coefficientHalo);
-            if (!f->gradientAuxiliary || !f->work.nativeDirectGradient)
-                halos.Add(f->work.directViscousGradientHalo);
-        }
+            {
+                f->PrepareFlux();
+                f->SubmitOwnedFluxInputs();
+                if (f->residual)
+                    if (const auto *binding = f->work.WallBinding())
+                        halos.Add(*binding);
+                if (!f->work.nativeDirectGradient)
+                    halos.Add(f->reconstruction.FinalizedHalo());
+                else if (!f->gradientAuxiliary || f->numerics.P1Limiter() != "none" || f->_data->settings.PreparedP1Positivity())
+                    halos.Add(f->work.directGradientHalo);
+                if (f->separateViscous)
+                    halos.Add(f->reconstruction.coefficientHalo);
+                if (!f->gradientAuxiliary || !f->work.nativeDirectGradient)
+                    halos.Add(f->work.directViscousGradientHalo);
+            } });
         halos.Post(admission, engine, compute, communication);
-        for (auto &f : frames)
-            f->SubmitFluxCore();
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+                f->SubmitFluxCore(); });
         halos.Consume(schedule, compute);
-        for (auto &f : frames)
-            f->CompleteFlux();
-        for (const auto &request : requests)
-            if (request.submitResidualConsumer)
-                request.submitResidualConsumer();
+        control.LocalStage([&]
+                           {
+            halos.Check();
+            for (auto &f : frames)
+                f->CompleteFlux();
+            for (const auto &request : requests)
+                if (request.submitResidualConsumer)
+                    request.submitResidualConsumer();
 
-        bool synchronous = false;
-        for (auto &f : frames)
-            if (f->publication)
-                f->publication->Set(schedule.RecordCompute(), [held = f]
-                                    { held->Publish(); });
-            else
-                synchronous = true;
-        if (synchronous || (requests.empty() && !asynchronous))
-            control.LocalStage([&]
-                               {
+            bool synchronous = false;
+            for (auto &f : frames)
+                if (f->publication)
+                    f->publication->Set(schedule.RecordCompute(), [held = f]
+                                        { held->Publish(); });
+                else
+                    synchronous = true;
+            if (synchronous || (requests.empty() && !asynchronous))
+            {
                 // A synchronous public evaluation retires the full batch,
                 // including queued launcher diagnostics, exactly once.
                 schedule.Join();
                 for (auto &f : frames)
                     if (!f->publication)
-                        f->Publish(); });
+                        f->Publish();
+            } });
     }
 
     void SpatialBatch::Seed(const std::vector<std::pair<index, SpatialInput>> &inputs)
@@ -1342,93 +1418,105 @@ namespace DNDS::Cauchy
     {
         using Region = CFV::ReconstructionRegion;
         using Preparation = FiniteVolume::AuxiliaryPreparation;
-        std::vector<std::optional<Preparation>> preparations(inputs.size());
+        std::vector<std::optional<Preparation>> preparations;
         OperatorSchedule schedule(engine, compute, communication, true);
         SpatialHalos halos;
-        for (auto &r : inputs)
-        {
-            if (auto *rec = r.reconstruction)
+        halos.Local([&]
+                    {
+            preparations.resize(inputs.size());
+            for (auto &r : inputs)
             {
-                ++rec->meanEpoch;
-                for (auto &halo : rec->meanHalo)
-                    halos.Add(halo.Prepare(rec->meanEpoch, engine, compute));
-            }
-            else
-                halos.Add(r.gradients ? r.gradients->_data->meanHalo : *r.means);
-        }
-        halos.Post(control, engine, compute, communication);
-        for (size_t i = 0; i < inputs.size(); ++i)
-        {
-            auto &r = inputs[i];
-            if (r.gradients)
-                continue;
-            preparations[i].emplace(r.plan.BeginAuxValues(r.state, r.values, r.time, r.workers, r.inputs));
-            if (r.plan.Settings().execution.overlap)
-            {
-                if (r.dependency)
-                    preparations[i]->ApplyInterfaceIndependent(engine, compute);
-                else
-                    preparations[i]->Apply(engine, compute, Region::Core);
-            }
-        }
-        for (size_t i = 0; i < inputs.size(); ++i)
-        {
-            auto &r = inputs[i];
-            const bool overlap = r.plan.Settings().execution.overlap;
-            if (const auto *dependency = r.dependency)
-            {
-                schedule.PublishAfter(dependency->completion, [plan = r.plan, publish = dependency->publish, boundary = dependency->incoming, time = r.time]
-                                      {
-                    publish();
-                    plan.ValidateBoundaryPublication(*boundary,time); });
-                if (preparations[i])
+                if (auto *rec = r.reconstruction)
                 {
-                    preparations[i]->BindBoundary(*dependency->incoming);
-                    if (overlap)
+                    ++rec->meanEpoch;
+                    for (auto &halo : rec->meanHalo)
+                        halos.Add(halo.Prepare(rec->meanEpoch, engine, compute));
+                }
+                else
+                    halos.Add(r.gradients ? r.gradients->_data->meanHalo : *r.means);
+            } });
+        halos.Post(control, engine, compute, communication);
+        halos.Local([&]
+                    {
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto &r = inputs[i];
+                if (r.gradients)
+                    continue;
+                preparations[i].emplace(r.plan.BeginAuxValues(r.state, r.values, r.time, r.workers, r.inputs));
+                if (r.plan.Settings().execution.overlap)
+                {
+                    if (r.dependency)
+                        preparations[i]->ApplyInterfaceIndependent(engine, compute);
+                    else
                         preparations[i]->Apply(engine, compute, Region::Core);
                 }
             }
-            if (r.gradients)
+            for (size_t i = 0; i < inputs.size(); ++i)
             {
-                auto centers = r.plan.CheckGradientInputs(r.state, *r.gradients, r.time, r.inputs, !r.reconstruction);
-                r.plan.SubmitMeanGradientBoundary(engine, compute, r.state, *r.gradients, r.time, r.workers, centers);
-                if (overlap)
-                    r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, Region::Core);
-            }
-        }
+                auto &r = inputs[i];
+                const bool overlap = r.plan.Settings().execution.overlap;
+                if (const auto *dependency = r.dependency)
+                {
+                    schedule.PublishAfter(dependency->completion, [plan = r.plan, publish = dependency->publish, boundary = dependency->incoming, time = r.time]
+                                          {
+                        publish();
+                        plan.ValidateBoundaryPublication(*boundary,time); });
+                    if (preparations[i])
+                    {
+                        preparations[i]->BindBoundary(*dependency->incoming);
+                        if (overlap)
+                            preparations[i]->Apply(engine, compute, Region::Core);
+                    }
+                }
+                if (r.gradients)
+                {
+                    auto centers = r.plan.CheckGradientInputs(r.state, *r.gradients, r.time, r.inputs, !r.reconstruction);
+                    r.plan.SubmitMeanGradientBoundary(engine, compute, r.state, *r.gradients, r.time, r.workers, centers);
+                    if (overlap)
+                        r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, Region::Core);
+                }
+            } });
         halos.Consume(schedule, compute);
-        for (size_t i = 0; i < inputs.size(); ++i)
-        {
-            auto &r = inputs[i];
-            if (!r.gradients)
-                continue;
-            const auto rest = r.plan.Settings().execution.overlap ? Region::HaloDependent : Region::All;
-            r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, rest);
-            preparations[i].emplace(r.plan.PrepareGradientProperties(r.state, r.values, *r.gradients, r.time, r.workers, r.inputs));
-            halos.Add(r.gradients->_data->gradientHalo);
-        }
+        halos.Local([&]
+                    {
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto &r = inputs[i];
+                if (!r.gradients)
+                    continue;
+                const auto rest = r.plan.Settings().execution.overlap ? Region::HaloDependent : Region::All;
+                r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, rest);
+                preparations[i].emplace(r.plan.PrepareGradientProperties(r.state, r.values, *r.gradients, r.time, r.workers, r.inputs));
+                halos.Add(r.gradients->_data->gradientHalo);
+            } });
         halos.Post(control, engine, compute, communication);
-        for (size_t i = 0; i < inputs.size(); ++i)
-        {
-            auto &r = inputs[i];
-            if (!r.gradients)
-                continue;
-            r.gradients->_data->RecordQueued(r.state, r.time, true);
-            if (r.plan.Settings().execution.overlap)
-                preparations[i]->Apply(engine, compute, Region::Core);
-        }
+        halos.Local([&]
+                    {
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto &r = inputs[i];
+                if (!r.gradients)
+                    continue;
+                r.gradients->_data->RecordQueued(r.state, r.time, true);
+                if (r.plan.Settings().execution.overlap)
+                    preparations[i]->Apply(engine, compute, Region::Core);
+            } });
         halos.Consume(schedule, compute);
-        for (size_t i = 0; i < inputs.size(); ++i)
-            preparations[i]->Apply(engine, compute, inputs[i].plan.Settings().execution.overlap ? Region::HaloDependent : Region::All);
-        schedule.Join();
-        for (size_t i = 0; i < inputs.size(); ++i)
-        {
-            auto &r = inputs[i];
-            if (r.gradients)
-                r.plan.FinishMeanGradientAuxValues(r.state, r.values, *r.gradients, *preparations[i]);
-            else
-                preparations[i]->Finish(r.values);
-        }
+        control.LocalStage([&]
+                           {
+            halos.Check();
+            for (size_t i = 0; i < inputs.size(); ++i)
+                preparations[i]->Apply(engine, compute, inputs[i].plan.Settings().execution.overlap ? Region::HaloDependent : Region::All);
+            schedule.Join();
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto &r = inputs[i];
+                if (r.gradients)
+                    r.plan.FinishMeanGradientAuxValues(r.state, r.values, *r.gradients, *preparations[i]);
+                else
+                    preparations[i]->Finish(r.values);
+            } });
     }
 
     std::vector<SpatialBatch::Request> SpatialBatch::DonorRequests(const std::vector<SpatialInput> &inputs) const

@@ -24,5 +24,8 @@ namespace DNDS::Cauchy
         const auto &Context() const { return _payload; }
         const auto &Provider() const { return _provider; }
         std::optional<Runtime::RowTransferPlan> Compact(const Runtime::RowTransferPlan &route) const;
+        /// Compress independent routes in one peer-count exchange. Control-only
+        /// ranks join admission with empty endpoints and receive no payload plans.
+        std::vector<Runtime::RowTransferPlan> CompactBatch(std::vector<Runtime::RowTransferPlan> routes) const;
     };
 }

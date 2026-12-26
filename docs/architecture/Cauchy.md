@@ -34,10 +34,29 @@ through `ReadDomainMeshes` and `ReadCartesianDomains`. An injected geometry
 factory or checkpoint restore supplies geometry directly. Initial construction
 and fitted motion both use `DomainInitialization::Build`. It resolves the
 equation schema, worker pool and physical state inputs for every local slot
-before a common admission check. Each member then builds its FV plans. The
-controller coordinates the pressure datum and initial state checks before
-publishing the candidate domains. Distributed FV binding, Cartesian refinement
-and parallel archive access still have group-specific setup calls.
+before a common admission check. `FiniteVolumePreparation` combines the
+boundary zones used by each mesh in one sparse inventory. Zone numbers
+retain their domain identity. Masking can remove a configured zone entirely,
+but each used zone must still have a condition. Each rank initializes its
+owned host fields locally before the controller admits device placement.
+
+`SpatialPreparation` takes one ordered slot per domain on the control
+group. It checks the equation schema, field grouping and operation controls
+before compiling [field bindings](ArrayRuntime.md#mpi-routing-and-payloads).
+An empty member declares every field even when it owns no cells. Only
+nonmembers omit the slot. The same code prepares detached donor workspaces
+on the old mesh and reconstruction storage for a restart. A trial and its
+workspace remain paired with their original field storage.
+
+The controller coordinates the pressure datum and initial mean checks.
+`NonlinearPreparation` admits the endpoint and, for DITR, the midpoint
+operators together. Both have independent mean and reconstruction bindings.
+They can reuse scratch because computation on the rank is ordered. A moving
+immersed boundary can require separate support at the midpoint. Cartesian
+pseudo-time smoothing posts all eligible halos for a pass before the next
+pass consumes them. A shorter sequence stops contributing once it finishes.
+CFV metric assembly, independent linear and multigrid providers, Cartesian
+refinement and parallel archive access still have group-specific setup calls.
 
 Before allocating solver state, `AdmitDomainActivity` checks for at least
 one active row in every overset domain and verifies fitted RANS wall data
@@ -153,15 +172,46 @@ flowchart LR
     CLI --> Control["RunControl and ControlServer"]
     Out -.->|observes| Sim
     Sim --> Coord["DomainPlacement and UpdatePolicy<br/>Optional interface coupling and pressure gauge"]
+    Sim --> Rank["RankExecution<br/>One engine with compute and communication lanes"]
     Sim --> Domain["Domain per local domain"]
     Domain --> Problem["DomainProblem<br/>Physical and numerical definitions"]
     Domain --> State["DomainState<br/>Durable solution and time history"]
     Domain --> Exec["DomainExecution<br/>Rebuildable execution resources"]
     Problem --> Def["EquationSystem and admissibility<br/>FiniteVolume with mesh, CFV plans and flux policy"]
     State --> Fields["EquationDofs and ReconstructionState<br/>EquationTimeStepper, stage history and clocks"]
-    Exec --> Work["FV workspace and interface buffers<br/>Execution context, engine and streams"]
+    Exec --> Work["FV workspace and interface buffers"]
+    Exec -->|retains through context| Rank
     Exec --> Solve["NonlinearSolver and mean linear solve<br/>Optional polynomial multigrid"]
 ```
+
+During live redistribution, the controller keeps the old domains and
+sessions until the detached candidates are ready. `FieldMigrationBatch`
+transfers all owned rows before it refreshes destination ghosts. The trial
+is valid before any DITR midpoint is seeded. `CollectTransfer` enumerates
+time history without publishing a new stage. `PublishTransfer` restores
+the stage after its payloads arrive. Frozen interface packets share a
+per-domain boundary permutation. Publications can reuse payloads only
+when every member agrees on the alias. Controller state and candidate
+bindings are checked before publishing geometry and switching sessions.
+This operation changes ownership. Split, merge and fresh-cell transfer
+belong to the separate accepted-interval mesh update.
+
+For a frozen packet the permutation includes the role, stage epoch, pose,
+sample geometry and route generation. A committed recut can invalidate old
+donor addresses even if the subsequent numerical trial is rejected. In
+that case the accepted packet remains valid for observation, but a request
+for the old address list fails until the next acceptance. A trial address
+list must never describe the accepted state.
+
+`InterfaceCoupling` admits the equation schema and physical grouping
+once per coupling and checks each new donor publication against them.
+Moving a surface can change the search result without changing the schema.
+For each stage, the controller collects changed surface queries, matches
+them in a batch, then prepares local CFV samplers for the surface and
+volume routes. It compacts return routes onto numerical participants and
+binds all fields and optional DES shielding together. Unchanged connections
+retain their stage bindings. A new trial at the same pose still samples
+fresh values. The midpoint and endpoint keep distinct bindings.
 
 `NonlinearSolveGroup` and its per-domain `NonlinearSession` records are
 scoped to a group solve in `Simulation::Advance`. The retained `UpdatePolicy`

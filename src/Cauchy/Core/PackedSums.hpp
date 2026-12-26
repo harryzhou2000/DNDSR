@@ -2,6 +2,7 @@
 
 #include "Cauchy/Core/NumericalParticipants.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
+#include <exception>
 
 namespace DNDS::Cauchy
 {
@@ -33,6 +34,8 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Runtime::GlobalReductionBinding> _binding;
         std::vector<real> _result;
         bool _ready = false;
+        void Pack(RankExecution &, const std::vector<Contribution> &);
+        void Submit(RankExecution &);
 
     public:
         /// Collective binding on payload ranks. Control-only CUDA ranks skip
@@ -43,6 +46,10 @@ namespace DNDS::Cauchy
         /// All independent producers must already be submitted. This is the
         /// common host decision boundary for the complete set of slots.
         void Combine(RankExecution &, const std::vector<Contribution> &);
+        /// Admit local producers and packing together. A CUDA control-only
+        /// rank supplies a null table and still participates in validation.
+        static void CombineBatch(const Runtime::CommunicationContext &, PackedSums *, RankExecution &,
+                                 const std::vector<Contribution> &, std::exception_ptr failure = {});
         /// Valid until the next Combine. Reject missing slots and partial
         /// participation independently of zero volume and numerical status.
         bool Present(size_t slot) const;

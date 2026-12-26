@@ -35,8 +35,17 @@ namespace
 {
     std::atomic<bool> countingNorms{false};
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
+    std::atomic<bool> countingRefresh{false};
+    std::atomic<int> refreshBroadcasts{0};
     std::atomic<bool> countingPlacement{false};
     std::atomic<int> parentSplits{0}, groupCreates{0};
+}
+
+extern "C" int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, MPI_Comm comm)
+{
+    if (countingRefresh)
+        ++refreshBroadcasts;
+    return PMPI_Bcast(buffer, count, type, root, comm);
 }
 
 extern "C" int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *result)
@@ -511,7 +520,17 @@ TEST_CASE("DITR checkpoint donors admit all children and retry a rejected disloc
         } });
     CHECK_THROWS(retry.ReadCheckpoint(path));
     DNDS::MPI::LocalStage(mpi, [&]
-                          { if (mpi.rank == 0) std::filesystem::rename(saved, child); });
+                          { if (mpi.rank == 0) std::filesystem::copy_file(child.parent_path()/"domain0.h5",child); });
+    // Path admission succeeds. Only disk members discover the wrong
+    // domain in the readable child, after leaving collective HDF5.
+    CHECK_THROWS(retry.ReadCheckpoint(path));
+    DNDS::MPI::LocalStage(mpi, [&]
+                          {
+        if(mpi.rank==0)
+        {
+            std::filesystem::remove(child);
+            std::filesystem::rename(saved,child);
+        } });
     {
         // This rejection occurs after the predictor and reconstructed trace.
         std::optional<R::Array<double>::ReadLease> pin;
@@ -1575,7 +1594,7 @@ TEST_CASE("Coordinated domains retain single-domain time equations and atomic pu
         std::optional<R::Array<double>::ReadLease> held;
         if (simulation.Placement().DomainRank(1) == 0)
             held.emplace(simulation.GetDomain(1).Dofs().CoupledField().Owned().Read());
-        CHECK_THROWS(simulation.Advance(.001));
+        CHECK_THROWS((void)simulation.Advance(.001));
         CHECK(simulation.Step() == 2);
         CHECK(simulation.Time() == .002);
         held.reset();
@@ -1655,7 +1674,7 @@ TEST_CASE("P3 flow5 crosses a posed disk interface with dense and sparse distrib
                 std::optional<R::Array<double>::ReadLease> held;
                 if (mpi.rank == 0)
                     held.emplace(sparse.GetDomain(1).Dofs().CoupledField().Owned().Read());
-                CHECK_THROWS(sparse.Advance(.001));
+                CHECK_THROWS((void)sparse.Advance(.001));
                 held.reset();
                 CHECK(sparse.Step() == 3);
                 CHECK(Values(sparse.GetDomain(0)) == old);
@@ -1853,11 +1872,15 @@ TEST_CASE("DITR freezes distinct rotating midpoint and endpoint interface packet
                             *values[iDomain], *reconstruction[iDomain], *workspace[iDomain], false);
                     }
                 C::StateEpoch epoch;
-                epoch.trial = 1;
+                epoch.trial = round == 0 ? 1 : 2;
                 epoch.coupledStage = slot;
                 epoch.couplingIteration = round;
                 const auto prior = coupling.Diagnostics();
-                auto refresh = round == 0 ? coupling.BeginRefresh(donors, time, epoch)
+                // Re-prime a new physical trial at exactly the same pose.
+                // The last round refreshes values inside that second trial.
+                refreshBroadcasts = 0;
+                countingRefresh = round != 0;
+                auto refresh = round <= 1 ? coupling.BeginRefresh(donors, time, epoch)
                                           : coupling.BeginValueRefresh(donors, time, epoch);
                 // A receiver can retain its exact round before completion;
                 // copying the handle must not lose the deferred publication.
@@ -1870,6 +1893,8 @@ TEST_CASE("DITR freezes distinct rotating midpoint and endpoint interface packet
                         CHECK_THROWS(pending[size_t(iDomain)]->Time());
                     }
                 refresh.Complete();
+                countingRefresh = false;
+                CHECK(refreshBroadcasts.load() == 0);
                 const auto now = coupling.Diagnostics();
                 CHECK(now.retirements == now.launches);
                 if (round == 0)
@@ -1985,6 +2010,78 @@ TEST_CASE("Split flow and SA fields cross a rotating interface as one equation p
             }
         }
 }
+TEST_CASE("A rejected frozen interface step hides invalidated donor addresses after redistribution")
+{
+    auto input = MovingACMInput();
+    // Both meshes span every rank, including in the two-rank test.
+    const auto groups = Domains(false);
+    for (size_t d = 0; d < 2; ++d)
+        input["domains"][d]["ranks"] = groups[d]["ranks"];
+    for (auto &edge : input["interfaces"])
+        edge["refreshCadence"] = "stageFrozen";
+    input["defaults"]["execution"]["redistributionSetup"] = "migrate";
+    auto &controls = input["defaults"]["implicit"];
+    controls["iterations"] = 2;
+    controls["minIterations"] = 2;
+    controls["absoluteTolerance"] = 1e-25;
+    controls["relativeTolerance"] = 1e-25;
+    controls["algebraicRateTolerance"] = 1.;
+    controls["rejectUnconvergedStages"] = true;
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation simulation(config, mpi.comm, [](I d, const auto &, const auto &comm)
+                             { return CauchyTest::VortexPatch(comm, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); });
+    const auto donorCount = [&]()
+    {
+        const auto local = I(simulation.LocalInterfaceDonors().size());
+        return DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(local, mpi.comm);
+    };
+    const I initial = donorCount();
+    REQUIRE(initial > 0);
+    std::array<std::vector<I>, 2> prior;
+    std::vector<DNDS::Geom::ReorderInput> requests(2);
+    for (I d = 0; d < 2; ++d)
+    {
+        const auto &domain = simulation.GetDomain(d);
+        const DNDS::MPIInfo group(domain.Communicator());
+        const auto &fv = domain.Discretization();
+        for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+            prior[d].push_back(fv.Mesh().OriginalEntityId(DNDS::Geom::EntityKind::Cell, i));
+        std::sort(prior[d].begin(), prior[d].end());
+        requests[d].explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
+                                            std::vector<DNDS::MPI_int>(prior[d].size(), (group.rank + 1) % group.size)});
+    }
+    simulation.QueueRedistribution(std::move(requests), 1);
+    const auto rejected = simulation.Advance(1e-4);
+    REQUIRE_FALSE(rejected.accepted);
+    CHECK_FALSE(rejected.interrupted);
+    CHECK(rejected.reason.find("correction cap") != std::string::npos);
+    CHECK(simulation.Step() == 0);
+    CHECK(simulation.Time() == 0);
+    REQUIRE(simulation.RedistributionRecords().size() == 2);
+    for (I d = 0; d < 2; ++d)
+    {
+        CHECK_FALSE(simulation.RedistributionRecords()[d].empty());
+        const auto &fv = simulation.GetDomain(d).Discretization();
+        if (mpi.size > 1)
+            for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+                CHECK_FALSE(std::binary_search(prior[d].begin(), prior[d].end(),
+                                               fv.Mesh().OriginalEntityId(DNDS::Geom::EntityKind::Cell, i)));
+    }
+    // Frozen accepted traces survived. The old donor addresses belong to the
+    // retired partition and the rejected step never reached endpoint refresh.
+    CHECK_THROWS_WITH_AS(simulation.LocalInterfaceDonors(), doctest::Contains("accepted donor addresses unavailable"), std::runtime_error);
+    for (I d = 0; d < 2; ++d)
+    {
+        auto relaxed = config.Domains()[d].settings.implicit;
+        relaxed.absoluteTolerance = 1e6;
+        simulation.ApplyLiveImplicitSettings(d, relaxed);
+    }
+    REQUIRE(simulation.Advance(5e-5).accepted);
+    CHECK(simulation.Step() == 1);
+    CHECK(simulation.Time() == doctest::Approx(5e-5));
+    CHECK(donorCount() == initial);
+}
+
 TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinear cadence")
 {
     const auto snapshot = [](const C::Simulation &simulation)

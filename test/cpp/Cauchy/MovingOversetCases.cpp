@@ -309,6 +309,71 @@ TEST_CASE("Moving assembly validates travel, history and external absolute kinem
     REQUIRE(simulation.Advance(.001).accepted);
 }
 
+TEST_CASE("Moving foreground admission rejects a late body collectively and preserves the accepted interval")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = MovingInput(mpi.size, mpi.size > 1);
+    if (mpi.size > 1)
+    {
+        // Keep the mismatching rank off both foregrounds. With three or
+        // more ranks it owns no mesh at all.
+        input["domains"][0]["ranks"] = {1};
+        input["domains"][1]["ranks"] = {0};
+        input["domains"][2]["ranks"] = {0};
+    }
+    input["domains"][2]["overrides"]["motion"] = {{"center", {1.65, 0., 0.}}};
+    auto trajectory = std::make_shared<C::PrescribedTrajectory>();
+    trajectory->revision = 17;
+    trajectory->sample = [](double)
+    {
+        C::RigidKinematics sample;
+        sample.center = {1.65, 0., 0.};
+        return sample;
+    };
+    trajectory->travelUpper = [](double, double, double)
+    { return 0.; };
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithTrajectory("right", trajectory);
+    const C::DomainPlacement placement(mpi.comm, config.RankGroups());
+    C::OversetSources sources(config.Domains().size());
+    for (const auto id : placement.LocalDomains())
+        sources[id].emplace(T::Geometry(id, config.Domains()[id], DNDS::MPIInfo(placement.Context(id)->Communicator())));
+    C::OversetDiagnostics diagnostics;
+    std::unique_ptr<C::TreeOversetRuntime> runtime;
+    C::PrepareStaticTreeOverset(config, placement, sources, diagnostics, runtime);
+    const double end = runtime->EndTime();
+    const auto before = runtime->Checkpoint(config, end);
+    const bool fault = mpi.rank == mpi.size - 1;
+    CHECK_THROWS(runtime->Routes(config, placement, fault ? 2 * end : end / 2));
+    auto changed = std::make_shared<C::PrescribedTrajectory>(*trajectory);
+    if (fault)
+        changed->sample = [sample = trajectory->sample, end, single = mpi.size == 1](double time)
+        {
+            auto value = sample(time);
+            if (time > 0 && time != end)
+            {
+                if (single)
+                    throw std::runtime_error("prescribed sample unavailable");
+                // Only presence changes. A numeric zero must remain distinct
+                // from an unspecified derivative in the last body record.
+                value.angularAcceleration = C::Vector3{};
+            }
+            return value;
+        };
+    const auto bad = config.WithTrajectory("right", changed);
+    CHECK_THROWS(runtime->Routes(bad, placement, end / 2));
+    CHECK_NOTHROW(runtime->Routes(config, placement, end / 2));
+    int consumers = 0;
+    const auto consume = [&](const auto &, const auto &, auto &&, auto &&)
+    { ++consumers; };
+    CHECK_THROWS(runtime->Update(bad, placement, {}, diagnostics, end, consume));
+    CHECK(consumers == 0);
+    CHECK(runtime->Checkpoint(config, end) == before);
+    CHECK_NOTHROW(runtime->Update(config, placement, {}, diagnostics, end, consume));
+    CHECK(consumers == 1);
+    CHECK(runtime->EndTime() == 2 * end);
+}
+
 namespace
 {
     std::array<double, 3> PressureOrFlowMoments(C::Simulation &simulation)

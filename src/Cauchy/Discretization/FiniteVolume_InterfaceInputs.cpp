@@ -16,7 +16,6 @@
 #endif
 #include "Geom/Interface/BoundaryInterface.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
-#include "DNDS/MPI/CollectiveStage.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -242,12 +241,13 @@ namespace DNDS::Cauchy
     Geom::BoundaryPatch FiniteVolume::BuildBoundaryPatch(int zone) const
     {
         std::vector<index> selected;
-        MPI::LocalStage(MPIInfo(Metrics().Communicator()), [&]
-                        {
-        auto read=_data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-        const auto view=read.HostView();
-        for(index iBnd=0;iBnd<view.NumBnd();++iBnd)
-            if(view.GetBndZone(iBnd)==zone) selected.push_back(iBnd); });
+        {
+            auto read = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+            const auto view = read.HostView();
+            for (index iBnd = 0; iBnd < view.NumBnd(); ++iBnd)
+                if (view.GetBndZone(iBnd) == zone)
+                    selected.push_back(iBnd);
+        }
         return Geom::BoundaryPatch::Create(_data->geometry.UnstructuredOwner(), selected);
     }
     std::vector<BoundaryPoint> FiniteVolume::BoundaryPoints() const

@@ -7,7 +7,7 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     ResidentPressureProjection::ResidentPressureProjection(R::Device device, const NumericalParticipants &participants,
                                                            const R::RowTransferPlan &route, const std::vector<index> &slots, index count, std::shared_ptr<RankExecution> rank)
-        : _rank(std::move(rank)), _engine(_rank->Engine()), _stream(_rank->Compute()),
+        : _rank(std::move(rank)), _engine(_rank->Engine()), _stream(_rank->Compute()), _transfers(participants.Context()),
           _slots(Upload(slots)), _local(R::RowLayout::Dense(route.SourceRows(), 2), device),
           _inbox(R::RowLayout::Dense(slots.size(), 2), device), _sums(R::RowLayout::Dense(count, 2), device),
           _delta(R::RowLayout::Dense(route.SourceRows(), 1), device), _error(R::RowLayout::Dense(1, 1), device)
@@ -37,12 +37,39 @@ namespace DNDS::Cauchy
         _stream.Record().WaitHost();
         return _local.To(R::Device::Host(), _stream.Context());
     }
+    void ResidentPressureProjection::Exchange()
+    {
+        for (bool reply : {false, true})
+        {
+            R::StreamEvent ready;
+            std::exception_ptr failure;
+            std::vector<const R::TransferBinding *> fields;
+            try
+            {
+                if (reply)
+                    R::SubmitArrays(_engine, _stream, CUDA::Pressure::Reduce, R::ReadAs<R::FixedRows<1>>(_slots),
+                                    R::ReadWriteAs<R::FixedRows<2>>(_inbox), R::WriteAs<R::FixedRows<2>>(_sums));
+                fields.push_back(reply ? &*_scatter : &*_gather);
+                ready = _stream.Record();
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("resident pressure preparation failed");
+                failure = std::current_exception();
+            }
+            auto round = R::TransferBatch::SubmitAfter(*_transfers, _engine, _stream, std::move(ready), fields, failure);
+            try
+            {
+                round.front().EnqueueWait(_stream);
+            }
+            catch (...)
+            {
+                MPI::AbortCaught(_transfers->Communicator(), "resident pressure exchange failed after posting");
+            }
+        }
+    }
     void ResidentPressureProjection::Compute(const R::Array<real> &target)
     {
-        _gather->SubmitReady(_engine, _stream).EnqueueWait(_stream);
-        R::SubmitArrays(_engine, _stream, CUDA::Pressure::Reduce, R::ReadAs<R::FixedRows<1>>(_slots),
-                        R::ReadWriteAs<R::FixedRows<2>>(_inbox), R::WriteAs<R::FixedRows<2>>(_sums));
-        _scatter->SubmitReady(_engine, _stream).EnqueueWait(_stream);
         R::SubmitArrays(_engine, _stream, CUDA::Pressure::Compute, R::ReadAs<R::FixedRows<2>>(_local),
                         R::ReadAs<R::FixedRows<1>>(target), R::WriteAs<R::FixedRows<1>>(_delta), R::WriteAs<R::FixedRows<1>>(_error));
         _stream.Record().WaitHost();

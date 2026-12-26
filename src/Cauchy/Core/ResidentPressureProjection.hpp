@@ -13,6 +13,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<RankExecution> _rank;
         Runtime::EagerEngine &_engine;
         Runtime::ExecutionStream _stream;
+        std::shared_ptr<Runtime::CommunicationContext> _transfers;
         Runtime::Array<index> _slots;
         Runtime::Array<real> _local, _inbox, _sums, _delta;
         Runtime::Array<int> _error;
@@ -37,6 +38,7 @@ namespace DNDS::Cauchy
                         const Runtime::Array<index> &keys, const Runtime::ExecutionStream &producer);
         /// Used only when choosing or validating a target at setup/restart.
         Runtime::Array<real> InitialSums() const;
+        void Exchange();
         void Compute(const Runtime::Array<real> &target);
         void Offset(EquationDofs &state, const Runtime::Array<index> &keys, Runtime::EagerEngine &engine,
                     const Runtime::ExecutionStream &lane);

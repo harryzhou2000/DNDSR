@@ -371,15 +371,26 @@ namespace DNDS::Cauchy
                                     }
 #endif
                                 });
-            context->LocalStage([&]
-                                {
-                if(!halo) return;
+            std::exception_ptr bindingFailure;
+            if (halo)
+                try
+                {
 #ifdef DNDS_USE_CUDA
-                if(resident) execution=resident->Execution(*participants,overlap,controls.collectiveChecks);
+                    if (resident)
+                        execution = resident->Execution(*participants, overlap, controls.collectiveChecks);
 #endif
-                meanHalo.emplace(Bind(*halo,*means,*participants));
-                solver.emplace(problem,*rhs,[&](Field &field){return Bind(*halo,field,*participants);},
-                               NonlinearDetail::ResolveLinear(controls),execution); });
+                    meanHalo.emplace(Bind(*halo, *means, *participants));
+                    solver.emplace(problem, *rhs, [&](Field &field)
+                                   { return Bind(*halo, field, *participants); }, NonlinearDetail::ResolveLinear(controls), execution);
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("combined solver binding failed");
+                    bindingFailure = std::current_exception();
+                }
+            context->LocalStage([&]
+                                { if (bindingFailure) std::rethrow_exception(bindingFailure); },
+                                "combined solver binding failed on another rank");
             prepared = true;
             donors = {};
         }
@@ -625,18 +636,57 @@ namespace DNDS::Cauchy
             }
 #endif
             input.assemble(*data.problem,JacobianAssemblyMap(input.fv,*data.problem,rows,slots)); });
+        R::StreamEvent ready;
+        std::vector<const R::TransferBinding *> means;
         context->LocalStage([&]
-                            { if (!data.participants->UsesCUDA()) data.FillRows(domains); });
-        if (!data.participants->UsesCUDA())
-            data.meanHalo->Begin().Wait();
+                            {
+            if (!data.participants->UsesCUDA())
+                data.FillRows(domains);
+            if (data.meanHalo)
+                means.push_back(&*data.meanHalo);
+            ready = data.rank->Compute().Record(); });
+        // Idle CUDA control ranks join admission with no local payload.
+        auto posted = R::TransferBatch::SubmitAfter(*data.transfers, data.rank->Engine(), data.rank->Communication(),
+                                                    std::move(ready), means);
+#ifdef DNDS_USE_CUDA
+        std::exception_ptr assemblyFailure;
+        if (data.resident)
+            try
+            {
+                data.resident->Accumulate(domains, *data.means, *data.problem, false);
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("local interface accumulation failed");
+                assemblyFailure = std::current_exception();
+            }
+#endif
+        // Retire the accepted transfer even when a local kernel launch failed.
+        try
+        {
+            for (auto &operation : posted)
+                if (data.participants->UsesCUDA())
+                    operation.EnqueueWait(data.rank->Compute());
+                else
+                    operation.Wait();
+        }
+        catch (...)
+        {
+            MPI::AbortCaught(data.transfers->Communicator(), "combined mean exchange failed after posting");
+        }
         if (data.problem)
             data.meanBytes += data.problem->Space().GhostRows() * data.problem->Components() * sizeof(real);
         context->LocalStage([&]
                             {
             if (!data.solver) return;
 #ifdef DNDS_USE_CUDA
-            if (data.resident) data.resident->Add(domains,*data.means,*data.meanHalo,*data.problem);
-            else
+            if (assemblyFailure) std::rethrow_exception(assemblyFailure);
+            if (data.resident)
+            {
+                data.resident->Accumulate(domains,*data.means,*data.problem,true);
+                data.resident->Check();
+                return;
+            }
 #endif
             if (data.extendedGas)
                 data.AddExtendedGasInterfaces(domains);
@@ -647,9 +697,26 @@ namespace DNDS::Cauchy
             else
                 data.AddInterfaces<5>(domains); });
         Linear::LinearIterationReport report;
-        context->LocalStage([&]
-                            {if(data.solver) report=data.solver->Solve(*data.rhs); });
-        data.placement.ControlContext()->Preflight(!data.solver || report.usable, "unusable rank-local correction");
+        std::exception_ptr failure;
+        if (data.solver)
+            try
+            {
+                report = data.solver->Solve(*data.rhs);
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("combined linear solve failed");
+                if (!context->ChecksCollectivePreflight())
+                    MPI::AbortCaught(context->Communicator(), "unchecked combined linear solve failed");
+                failure = std::current_exception();
+            }
+        // As in the independent driver, only rejoin control-only ranks
+        // after participant completion. Usability is a required decision.
+        data.placement.ControlContext()->LocalStage([&]
+                                                    {
+            if (failure) std::rethrow_exception(failure);
+            DNDS_check_throw_info(!data.solver || report.usable, "unusable rank-local correction"); },
+                                                    "unusable rank-local correction");
         context->LocalStage([&]
                             {
             if (!data.solver) return;

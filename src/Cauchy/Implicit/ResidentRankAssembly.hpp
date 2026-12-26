@@ -35,7 +35,8 @@ namespace DNDS::Cauchy
         auto Slots(index k) const { return _domains.at(k).starts.View(Context().device).data(); }
         LinearExecution Execution(const NumericalParticipants &participants, bool overlap, bool checks);
         void Gather(const std::vector<DomainLinearRows> &domains, Field &means, Field &rhs, LinearProblemContext &problem);
-        void Add(const std::vector<DomainLinearRows> &domains, Field &means, Runtime::TransferBinding &halo, LinearProblemContext &problem);
+        void Accumulate(const std::vector<DomainLinearRows> &domains, Field &means, LinearProblemContext &problem, bool dependent);
+        void Check();
         void Scatter(index k, const Field &solution, EquationDofs &increment, const Runtime::ExecutionStream &consumer);
     };
 }

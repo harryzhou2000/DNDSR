@@ -503,19 +503,32 @@ namespace DNDS::Cauchy
 
     index NonlinearSolveGroup::BeginIteration()
     {
-        for (auto reference : domains)
+        std::exception_ptr failure;
+        try
         {
-            auto &domain = reference.get();
-            domain.BeginIteration();
-            DNDS_check_throw_info(_iteration == domain.Iteration(),
-                                  "colocated domains entered different nonlinear iterations");
+            for (auto reference : domains)
+            {
+                auto &domain = reference.get();
+                domain.BeginIteration();
+                DNDS_check_throw_info(_iteration == domain.Iteration(),
+                                      "colocated domains entered different nonlinear iterations");
+            }
+        }
+        catch (...)
+        {
+            MPI::AbortIfSolverFailure("nonlinear iteration entry failed");
+            if (!communication || !collectiveChecks)
+                throw;
+            failure = std::current_exception();
         }
         if (communication && collectiveChecks)
         {
             const auto ops = reductions ? *reductions : NumericalReductions(communication->Communicator());
-            const auto minimum = ops.Value<Runtime::Reduction::Min>(_iteration);
-            const auto maximum = ops.Value<Runtime::Reduction::Max>(_iteration);
-            DNDS_check_throw_info(minimum == maximum,
+            index bounds[]{index(!failure), _iteration, -_iteration};
+            ops.Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 3});
+            if (failure)
+                std::rethrow_exception(failure);
+            DNDS_check_throw_info(bounds[0] && bounds[1] == -bounds[2],
                                   "dislocated domains entered different nonlinear iterations");
         }
         return _iteration;
@@ -539,25 +552,45 @@ namespace DNDS::Cauchy
                 }
                 spatial->EvaluateResiduals(inputs);
             }
-            std::vector<LocalNormSlots> contributions(domains.size());
-            for (size_t i = 0; i < domains.size(); ++i)
+            std::vector<LocalNormSlots> contributions;
+            std::exception_ptr failure;
+            try
             {
-                auto &data = *domains[i].get()._data;
-                DNDS_check_throw_info(data.phase == NonlinearSession::Data::Phase::Observing && data.problem.produceNorms,
-                                      "missing or out-of-order norm producer");
-                const NonlinearDetail::PhaseTimer timer(data.problem.control.profile, NonlinearProfile::Residual);
-                data.problem.produceNorms(contributions[i]);
-                if (data.problem.control.profile)
-                    ++data.problem.control.profile->residualEvaluations;
-                data.phase = NonlinearSession::Data::Phase::AwaitObservation;
+                contributions.resize(domains.size());
+                for (size_t i = 0; i < domains.size(); ++i)
+                {
+                    auto &data = *domains[i].get()._data;
+                    DNDS_check_throw_info(data.phase == NonlinearSession::Data::Phase::Observing && data.problem.produceNorms,
+                                          "missing or out-of-order norm producer");
+                    const NonlinearDetail::PhaseTimer timer(data.problem.control.profile, NonlinearProfile::Residual);
+                    data.problem.produceNorms(contributions[i]);
+                    if (data.problem.control.profile)
+                        ++data.problem.control.profile->residualEvaluations;
+                    data.phase = NonlinearSession::Data::Phase::AwaitObservation;
+                }
             }
-            spatial->CombineResiduals(contributions);
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("nonlinear norm preparation failed");
+                failure = std::current_exception();
+            }
+            spatial->CombineResiduals(contributions, failure);
         }
         else
             for (auto domain : domains)
                 domain.get().SubmitObservation();
-        for (auto domain : domains)
-            domain.get().Observe();
+        const auto observe = [&]
+        {
+            for (auto domain : domains)
+                domain.get().Observe();
+        };
+        // The grouped solvers publish local diagnostics here, including
+        // deferred numerical status. A standalone observer can still own
+        // its own collective and must stay outside this admission.
+        if (communication && spatial && (rankLinear || independentLinear) && collectiveChecks)
+            MPI::LocalStage(MPIInfo(communication->Communicator()), observe, "a peer rejected the residual observation");
+        else
+            observe();
         if (_measureHistory)
             CombineHistory();
     }
@@ -660,8 +693,17 @@ namespace DNDS::Cauchy
                 inputs.push_back(problem.rateInput(coupledStage));
             }
             spatial->EvaluateResiduals(inputs);
-            for (NonlinearSession &session : domains)
-                session._data->problem.publishRate(coupledStage);
+            const auto publish = [&]
+            {
+                for (NonlinearSession &session : domains)
+                    session._data->problem.publishRate(coupledStage);
+            };
+            // A moving IBM stage can own an extension exchange on the
+            // single-domain path. Only grouped local publishers join here.
+            if (communication && spatial->SlotCount() > 1 && (rankLinear || independentLinear) && collectiveChecks)
+                MPI::LocalStage(MPIInfo(communication->Communicator()), publish, "a peer rejected the coupled rate");
+            else
+                publish();
         }
         FinishInterfaces();
     }

@@ -28,6 +28,7 @@ namespace DNDS::Cauchy
 
     void CorrectionBatch::Bind(const NumericalParticipants &participants)
     {
+        _statistics.clear();
         // A disconnected ACM domain may have a free pressure datum, even
         // in a rank-coupled problem. Connected gauges are handled separately.
         if (!participants.Participates())
@@ -58,14 +59,16 @@ namespace DNDS::Cauchy
             {
                 auto nccl = std::dynamic_pointer_cast<R::NCCLTransferProvider>(provider);
                 DNDS_check_throw_info(nccl, "unknown correction reduction provider");
-                _sum = nccl->BindAllreduce(_counts, _limited, R::Reduction::Sum);
-                _min = nccl->BindAllreduce(_minima, _alpha, R::Reduction::Min);
+                _statistics.push_back(nccl->BindAllreduce(_counts, _limited, R::Reduction::Sum));
+                _statistics.push_back(nccl->BindAllreduce(_minima, _alpha, R::Reduction::Min));
             }
+            else if (device.space == R::MemorySpace::CUDA)
+                _statistics.push_back(NumericalReductions::BindDeviceStatistics(participants.Context(), _counts, _limited, _minima, _alpha));
             else
             {
                 NumericalReductions reductions(participants.Context());
-                _sum = reductions.Bind(_counts, _limited, R::Reduction::Sum);
-                _min = reductions.Bind(_minima, _alpha, R::Reduction::Min);
+                _statistics.push_back(reductions.Bind(_counts, _limited, R::Reduction::Sum));
+                _statistics.push_back(reductions.Bind(_minima, _alpha, R::Reduction::Min));
             }
         }
     }
@@ -102,7 +105,7 @@ namespace DNDS::Cauchy
 
     void CorrectionBatch::Combine(const std::vector<DomainLinearRows> &rows, bool forecast, std::vector<AlphaStatistics> &values)
     {
-        if (!_sum || (forecast && !_forecast))
+        if (_statistics.empty() || (forecast && !_forecast))
             return;
         auto &engine = _rank->Engine();
         const auto &compute = _rank->Compute(), &communication = _rank->Communication();
@@ -137,8 +140,12 @@ namespace DNDS::Cauchy
             }
             communication.WaitFor(compute.Record());
         }
-        _sum->Submit(engine, communication);
-        _min->Submit(engine, communication).WaitHost();
+        // Native reductions share a lane. Portable device MPI has one
+        // prepared pair and posts every fold before publishing either table.
+        R::StreamEvent completed;
+        for (const auto &binding : _statistics)
+            completed = binding->Submit(engine, communication);
+        completed.WaitHost();
         const auto limited = host ? _limited : _limited.To(R::Device::Host());
         const auto alpha = host ? _alpha : _alpha.To(R::Device::Host());
         const auto count = limited.Read();

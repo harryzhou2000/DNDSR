@@ -2,6 +2,7 @@
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
+#include "Cauchy/Discretization/BoundaryMigration.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 
 namespace DNDS::Cauchy
@@ -209,12 +210,12 @@ namespace DNDS::Cauchy
         // only aliases shared on every rank in this receiver group. A rank
         // without receiver rows still declares every logical publication.
         using Packet = std::optional<BoundaryInputs>;
-        constexpr size_t roles = 5; // active, midpoint, endpoint, incoming, accepted
+        constexpr size_t roles = Detail::boundaryRoles;
         std::optional<InterfaceCoupling::MigrationHistory> retained;
         struct PacketGroup
         {
             std::array<Packet *, roles> targets{};
-            std::array<size_t, roles> indices{};
+            Detail::BoundaryPacketRoles indices{};
             std::vector<BoundaryInputs> unique;
         };
         std::vector<PacketGroup> packets;
@@ -253,11 +254,17 @@ namespace DNDS::Cauchy
         for (const auto bits : flags)
             DNDS_check_throw_info((bits & (absent | present)) != (absent | present), "inconsistent receiver packet inventory");
 
+        // flags is already global. Nonmembers must join the same agreement
+        // even when no packet is retained anywhere on their own rank.
+        std::vector<MPI::GroupDescription> descriptions;
         MPI::LocalStage(mpi, [&]
                         {
+            if (std::any_of(flags.begin(), flags.end(), [](int bits) { return bits & present; }))
+                descriptions.resize(count);
             for (const auto &input : local)
             {
                 auto &group = packets[input.slot];
+                group.indices.fill(Detail::noPacket);
                 for (size_t i = 0; i < roles; ++i)
                 {
                     const auto bits = flags[input.slot * roles + i];
@@ -270,7 +277,11 @@ namespace DNDS::Cauchy
                     if (j == i)
                         group.unique.push_back(**group.targets[i]);
                 }
+                if (!group.unique.empty())
+                    descriptions[input.slot] = Detail::DescribeBoundaryPackets(
+                        MPIInfo(input.domain.Communicator()), group.unique, &group.indices);
             } }, "interface migration allocation failed on another rank");
+        MPI::AgreeGroupDescriptions(mpi, descriptions);
 
         // Variable boundary parents and statistics still have synchronous
         // subgroup providers. Do not start them inside a local stage.
@@ -280,7 +291,7 @@ namespace DNDS::Cauchy
             auto &group = packets[slot];
             if (group.unique.empty())
                 return;
-            const auto moved = input.domain.Discretization().TransferBoundaryPackets(
+            const auto moved = input.domain.Discretization().TransferAdmittedBoundaryPackets(
                 sources[slot]->Discretization(), group.unique, *transfers[slot], input.domain.ChemicalWorkers());
             for (size_t i = 0; i < roles; ++i)
                 if (flags[slot * roles + i] & present)

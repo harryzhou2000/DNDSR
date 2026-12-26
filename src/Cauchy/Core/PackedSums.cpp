@@ -44,6 +44,46 @@ namespace DNDS::Cauchy
 
     void PackedSums::Combine(RankExecution &rank, const std::vector<Contribution> &contributions)
     {
+        Pack(rank, contributions);
+        Submit(rank);
+    }
+
+    void PackedSums::CombineBatch(const R::CommunicationContext &control, PackedSums *table, RankExecution &rank,
+                                  const std::vector<Contribution> &contributions, std::exception_ptr failure)
+    {
+        if (table)
+            table->_ready = false;
+        control.LocalStage([&]
+                           {
+            if (failure) std::rethrow_exception(failure);
+            if (table) table->Pack(rank, contributions);
+            else
+            {
+                DNDS_check_throw_info(contributions.empty(), "missing sum participant");
+            } },
+                           "a peer rejected the local sum inputs");
+        if (table)
+            try
+            {
+                table->Submit(rank);
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("packed sum failed");
+                if (!control.ChecksCollectivePreflight())
+                    throw;
+                failure = std::current_exception();
+            }
+        // The payload communicator may omit CUDA control-only ranks. Do
+        // not let them advance past a rejected numerical observation.
+        if (control.ChecksCollectivePreflight())
+            control.LocalStage([&]
+                               { if (failure) std::rethrow_exception(failure); },
+                               "a peer rejected the packed sum");
+    }
+
+    void PackedSums::Pack(RankExecution &rank, const std::vector<Contribution> &contributions)
+    {
         _ready = false;
         std::vector<bool> present(_slots.size());
         auto &engine = rank.Engine();
@@ -65,7 +105,11 @@ namespace DNDS::Cauchy
             R::CopyAsync(engine, compute, _one.Storage(), marker);
         }
         communication.WaitFor(compute.Record());
-        _binding->Submit(engine, communication).WaitHost();
+    }
+
+    void PackedSums::Submit(RankExecution &rank)
+    {
+        _binding->Submit(rank.Engine(), rank.Communication()).WaitHost();
         const auto host = _global.GetDevice() == R::Device::Host() ? _global : _global.To(R::Device::Host());
         const auto read = host.Read();
         std::copy_n(read.BorrowData(0), _result.size(), _result.data());

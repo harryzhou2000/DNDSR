@@ -822,7 +822,8 @@ namespace DNDS::Cauchy
         std::vector<BoundaryPoint> BoundaryFaces() const;
         /// Materialize a caller-owned canonical face-center snapshot.
         Runtime::Array<BoundaryPoint>::ReadLease ReadBoundaryFaces() const;
-        /// Direct owned-boundary selection for a physical coupling adapter.
+        /// Local owned-boundary selection. The coupling controller admits
+        /// all zone counts and propagates setup failures across participants.
         /// The result retains the reference mesh without exposing a mutable
         /// owner handle through the solver's read-only mesh facade.
         Geom::BoundaryPatch BuildBoundaryPatch(int zone) const;
@@ -1025,6 +1026,12 @@ namespace DNDS::Cauchy
     private:
         friend class Domain;
         friend class HistoryBatch;
+        friend class DomainInitialization;
+        /// The controller admits all groups' ordered publication identities
+        /// before calling the subgroup payload provider.
+        std::vector<BoundaryInputs> TransferAdmittedBoundaryPackets(
+            const FiniteVolume &, const std::vector<BoundaryInputs> &, CFV::DerivedDataTransfer &,
+            std::optional<Physics::Chemistry::ChemicalWorkerPool>) const;
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryObservation() const;
         /// A null cell destination skips volume evaluation and transfer, including on CUDA.
         void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,

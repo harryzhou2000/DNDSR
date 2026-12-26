@@ -107,7 +107,7 @@ namespace DNDS::Cauchy
         static int LimiterLayers(const NumericsSettings &);
         std::vector<bool> _measureSweeps;
         std::unique_ptr<PackedSums> _sweepSums, _residualSums, _rateSums;
-        void Combine(PackedSums *, const std::vector<LocalNormSlots> &, size_t width, bool required);
+        void Combine(PackedSums *, const std::vector<LocalNormSlots> &, size_t width, bool required, std::exception_ptr failure = {});
         bool _ditr;
         bool _hasAlgebraicRates = false;
 
@@ -187,6 +187,6 @@ namespace DNDS::Cauchy
         void EvaluateLevel(const std::vector<SpatialResidual> &, const std::vector<index> &slots, index level);
         /// Optional slots for startup, explicit DIRK and capped stage checks.
         void CombineRateChecks(const std::vector<LocalNormSlots> &);
-        void CombineResiduals(const std::vector<LocalNormSlots> &);
+        void CombineResiduals(const std::vector<LocalNormSlots> &, std::exception_ptr failure = {});
     };
 }

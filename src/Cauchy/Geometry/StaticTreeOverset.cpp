@@ -178,6 +178,35 @@ namespace DNDS::Cauchy
             std::vector<Geom::DonorPointMatch> matches;
         };
 
+        /// Small, ordered metadata for one interval or one stage. AgreeControl
+        /// prefixes the byte count. Fixed-width words preserve the full floating
+        /// point representation and distinguish absent derivatives from zero.
+        struct MotionControls
+        {
+            std::string bytes;
+
+            void Append(uint64_t value)
+            {
+                for (unsigned shift = 0; shift < 64; shift += 8)
+                    bytes.push_back(static_cast<char>((value >> shift) & 0xff));
+            }
+
+            void Sample(const RigidKinematics &sample)
+            {
+                for (const auto &v : {sample.center, sample.velocity, sample.angularVelocity})
+                    for (auto x : v)
+                        Append(O::RealBits(x));
+                for (auto x : sample.orientation)
+                    Append(O::RealBits(x));
+                for (const auto &extra : {sample.acceleration, sample.angularAcceleration})
+                {
+                    Append(bool(extra));
+                    for (auto x : extra.value_or(Vector3{}))
+                        Append(O::RealBits(x));
+                }
+            }
+        };
+
         template <int dim>
         struct RuntimeOwner final : TreeOversetRuntime
         {
@@ -275,59 +304,82 @@ namespace DNDS::Cauchy
                 return fraction == 1 ? end : begin + (end - begin) * fraction;
             }
 
-            std::vector<O::BodyMotion> Motion(const SimulationConfig &config, real begin, real end) const
+            /// All coupling ranks sample every body, including ranks outside
+            /// its mesh group. Admit both endpoints before any candidate search.
+            std::vector<O::BodyMotion> Motion(const SimulationConfig &config, real begin, real end, real accepted,
+                                              std::vector<Geom::ElementsGeometry::RigidPose> *initial = nullptr) const
             {
                 std::vector<O::BodyMotion> result;
-                for (size_t i = 0; i + 1 < ids.size(); ++i)
-                {
-                    const auto &body = config.TreeOverset()->foreground[i];
-                    const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
-                    auto &motion = result.emplace_back();
-                    motion.referenceRadius = body.motionRadius;
-                    motion.path.dimension = dim;
-                    context->LocalStage([&]
-                                        {
+                MotionControls controls;
+                context->LocalStage([&]
+                                    {
+                    DNDS_check_throw_info(std::isfinite(end) && end > begin, "overset interval clock exhausted");
+                    controls.Append(ids.size() - 1);
+                    controls.Append(O::RealBits(begin));
+                    controls.Append(O::RealBits(end));
+                    controls.Append(O::RealBits(accepted));
+                    result.reserve(ids.size() - 1);
+                    for (size_t i = 0; i + 1 < ids.size(); ++i)
+                    {
+                        const auto &body = config.TreeOverset()->foreground[i];
+                        const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
+                        auto &motion = result.emplace_back();
+                        motion.referenceRadius = body.motionRadius;
+                        motion.path.dimension = dim;
                         const auto start = provider.Sample(begin);
                         std::copy_n(start.center.begin(), dim, motion.path.center.data());
                         motion.travelUpper = provider.TravelUpper(begin, end, body.motionRadius);
                         motion.revision = provider.Settings().trajectory ? provider.Settings().trajectory->revision : 1;
+                        controls.Append(ids[i]);
+                        controls.Append(bool(provider.Settings().trajectory));
+                        controls.Append(motion.revision);
+                        controls.Append(O::RealBits(motion.referenceRadius));
+                        controls.Append(O::RealBits(motion.travelUpper));
+                        controls.Append(O::RealBits(body.displacement));
+                        controls.Sample(start);
+                        controls.Sample(provider.Sample(end));
                         motion.absolutePose = [provider, begin, end](real fraction)
                         {
                             const real time = StageTime(begin, end, fraction);
                             return Geom::ElementsGeometry::RigidPose::FromQuaternion(
                                 provider.Sample(time).orientation, provider.At(time).pose.translation);
-                        }; });
-                }
+                        };
+                        if (initial)
+                            initial->push_back(motion.absolutePose(0));
+                    } }, "another rank rejected foreground interval motion");
+                Geom::Setup::AgreeControl(context, controls.bytes);
                 return result;
             }
 
-            void CheckSamples(const SimulationConfig &config, real time, const Frame *frame = nullptr) const
+            real StageFraction(const SimulationConfig &config, const Frame &frame, real time) const
             {
-                for (size_t i = 0; i + 1 < ids.size(); ++i)
-                {
-                    std::array<uint64_t, 21> bits{};
-                    context->LocalStage([&]
-                                        {
+                if (frame.end == frame.begin)
+                    return 0;
+                real lambda = 0;
+                MotionControls controls;
+                context->LocalStage([&]
+                                    {
+                    const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(frame.end));
+                    DNDS_check_throw_info(time >= frame.begin - eps && time <= frame.end + eps,
+                                          "requested stage outside the admitted overset interval");
+                    lambda = std::clamp((time - frame.begin) / (frame.end - frame.begin), real(0), real(1));
+                    const real sampled = StageTime(frame.begin, frame.end, lambda);
+                    const auto &motion = frame.active.AssemblyEpoch().Motion();
+                    controls.Append(ids.size() - 1);
+                    controls.Append(O::RealBits(time));
+                    controls.Append(O::RealBits(lambda));
+                    controls.Append(O::RealBits(sampled));
+                    for (size_t i = 0; i + 1 < ids.size(); ++i)
+                    {
                         const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
-                        const auto p = provider.Sample(time);
-                        if (frame)
-                        {
-                            const auto &motion=frame->active.AssemblyEpoch().Motion().Bodies()[i];
-                            provider.ValidateTravelSample(frame->begin,time,motion.referenceRadius,motion.travelUpper);
-                        }
-                        size_t k = 0;
-                        for (const auto &v : {p.center, p.velocity, p.angularVelocity})
-                            for (auto x : v)
-                                bits[k++] = O::RealBits(x);
-                        for (auto x : p.orientation)
-                            bits[k++] = O::RealBits(x);
-                        for (const auto &extra:{p.acceleration,p.angularAcceleration})
-                        {
-                            bits[k++]=bool(extra);
-                            for (auto x:extra.value_or(Vector3{})) bits[k++]=O::RealBits(x);
-                        } });
-                    Geom::Setup::AgreeControl(context, bits);
-                }
+                        const auto &body = motion.Bodies().at(i);
+                        provider.ValidateTravelSample(frame.begin, sampled, body.referenceRadius, body.travelUpper);
+                        controls.Append(ids[i]);
+                        controls.Append(provider.Settings().trajectory ? provider.Settings().trajectory->revision : 0);
+                        controls.Sample(provider.Sample(sampled));
+                    } }, "another rank rejected a foreground motion sample");
+                Geom::Setup::AgreeControl(context, controls.bytes);
+                return lambda;
             }
 
             std::vector<Lane> Locate(const SimulationConfig &config, const Frame &frame, real time,
@@ -336,15 +388,7 @@ namespace DNDS::Cauchy
             {
                 const auto &group = *config.TreeOverset();
                 const size_t bodies = group.foreground.size();
-                real lambda = 0;
-                if (frame.end > frame.begin)
-                {
-                    const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(frame.end));
-                    DNDS_check_throw_info(time >= frame.begin - eps && time <= frame.end + eps,
-                                          "requested stage outside the admitted overset interval");
-                    lambda = std::clamp((time - frame.begin) / (frame.end - frame.begin), real(0), real(1));
-                    CheckSamples(config, StageTime(frame.begin, frame.end, lambda), &frame);
-                }
+                const real lambda = StageFraction(config, frame, time);
                 plan = std::make_shared<Plan>(Plan::Prepare(*frame.layout, lambda, O::RealBits(time), 65536, false));
                 std::vector<Lane> lanes(2 * bodies);
                 context->LocalStage([&]
@@ -679,16 +723,10 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!request.partition || group.placement == "weightedSFC",
                                           "joint partition control requires weightedSFC placement"); });
                 const auto begin = current->end, end = real(epoch.Id() + 2) * group.motionInterval;
-                if (group.motionInterval > 0)
-                {
-                    DNDS_check_throw_info(std::isfinite(end) && end > begin, "overset interval clock exhausted");
-                    CheckSamples(config, begin);
-                    CheckSamples(config, end);
-                }
+                auto motion = group.motionInterval > 0 ? Motion(config, begin, end, acceptedTime) : epoch.Motion().Bodies();
                 if (size && !request.replaceSizing)
                     AddPassive(config, begin, end, *size);
-                const auto motion = group.motionInterval > 0 ? Motion(config, begin, end) : epoch.Motion().Bodies();
-                auto prepared = manager.PrepareNext(motion, epoch.Motion().EndTimeId() + 1, size, request.partition);
+                auto prepared = manager.PrepareNext(std::move(motion), epoch.Motion().EndTimeId() + 1, size, request.partition);
                 auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg, begin, end, {}});
                 Sources sources(config.Domains().size());
                 next->sizeVersion = size ? size->version : current->sizeVersion;
@@ -934,14 +972,9 @@ namespace DNDS::Cauchy
                     {return resume->Join(owner->ids,overlay,group.backgroundMinActiveIntervals>0);}; });
             if (group.motionInterval > 0)
             {
-                owner->CheckSamples(config, begin);
-                owner->CheckSamples(config, end);
-                stationary = owner->Motion(config, begin, end);
+                stationary = owner->Motion(config, begin, end, time, &initial);
                 for (size_t b = 0; b < bodies; ++b)
-                {
-                    initial.push_back(stationary[b].absolutePose(0));
                     settings.margins.displacement[b] = group.foreground[b].displacement;
-                }
             }
             std::optional<O::BackgroundSizeUpdate> size;
             if (!resume)

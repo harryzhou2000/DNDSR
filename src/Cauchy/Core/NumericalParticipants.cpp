@@ -35,11 +35,24 @@ namespace DNDS::Cauchy
 
     std::optional<R::RowTransferPlan> NumericalParticipants::Compact(const R::RowTransferPlan &route) const
     {
+        auto result = CompactBatch({route});
+        if (result.empty())
+            return {};
+        return std::move(result.front());
+    }
+
+    std::vector<R::RowTransferPlan> NumericalParticipants::CompactBatch(std::vector<R::RowTransferPlan> routes) const
+    {
         if (_payload == _control)
-            return route;
-        std::vector<std::vector<index>> send, receive;
+            return routes;
+        std::vector<R::RowTransferPlan::KnownGroup> groups;
         _control->LocalStage([&]
                              {
+            auto &group=groups.emplace_back();
+            group.context=_payload;
+            for (const auto &route:routes)
+            {
+            std::vector<std::vector<index>> send, receive;
             int comparison=MPI_UNEQUAL;
             MPI_Comm_compare(_control->Communicator(),route.Communicator(),&comparison);
             DNDS_check_throw_info(route.Valid() && (comparison==MPI_IDENT || comparison==MPI_CONGRUENT),"numerical route has a different control order");
@@ -51,9 +64,11 @@ namespace DNDS::Cauchy
                     receive.push_back(route.ReceiveRows()[peer]);
                 }
                 else
-                    DNDS_check_throw_info(route.SendRows()[peer].empty() && route.ReceiveRows()[peer].empty(),"numerical route refers to a control-only rank"); });
-        if (!_payload)
-            return {};
-        return R::RowTransferPlan::Known(_payload, route.SourceRows(), route.DestinationRows(), std::move(send), std::move(receive));
+                    DNDS_check_throw_info(route.SendRows()[peer].empty() && route.ReceiveRows()[peer].empty(),"numerical route refers to a control-only rank");
+            if (_payload)
+                group.rows.push_back({route.SourceRows(), route.DestinationRows(), std::move(send), std::move(receive), {}});
+            } });
+        auto compact = R::RowTransferPlan::KnownGroups(MPIInfo(_control->Communicator()), std::move(groups));
+        return std::move(compact.front());
     }
 }

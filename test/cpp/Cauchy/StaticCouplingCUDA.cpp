@@ -5,12 +5,33 @@
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "Cauchy/Interface/CUDA/InterfacePacketKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
+#include <atomic>
 #include <limits>
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <filesystem>
 #include <unistd.h>
+
+namespace
+{
+    std::atomic<bool> countingStatistics{false};
+    std::atomic<int> blockingStatisticsVotes{0}, postedStatisticsVotes{0};
+}
+
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (countingStatistics)
+        ++blockingStatisticsVotes;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    if (countingStatistics)
+        ++postedStatisticsVotes;
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
 
 namespace
 {
@@ -183,6 +204,55 @@ TEST_CASE("Resident compact CUDA-aware MPI reductions support in-place and disti
                     CHECK(read.View()(0, i) == expected);
                 }
             }
+}
+
+TEST_CASE("Resident CUDA-aware MPI positivity statistics share fold and publication admission")
+{
+    const auto mpi = CauchyTest::WorldMPI();
+    CauchyTest::NonDefaultCUDAStream lane;
+    const auto device = lane.Context().device;
+    for (bool checked : {false, true})
+        for (I width : {1, 3})
+        {
+            CAPTURE(checked);
+            CAPTURE(width);
+            const auto context = R::CommunicationContext::Duplicate(mpi.comm, checked);
+            const auto layout = R::RowLayout::Dense(1, width);
+            R::Array<I> hostCounts(layout), counts(layout, device), limited(layout, device);
+            R::Array<double> hostMinima(layout), minima(layout, device), alpha(layout, device);
+            const auto binding = C::NumericalReductions::BindDeviceStatistics(context, counts, limited, minima, alpha);
+            for (I pass : {0, 1})
+            {
+                CAPTURE(pass);
+                constexpr I large = I(1) << 53;
+                {
+                    auto c = hostCounts.Write();
+                    auto m = hostMinima.Write();
+                    for (I i = 0; i < width; ++i)
+                    {
+                        c.View()(0, i) = (mpi.rank ? 0 : large) + mpi.rank + i + pass + 1;
+                        m.View()(0, i) = 1. / (mpi.rank + i + pass + 2);
+                    }
+                }
+                counts.CopyFrom(hostCounts, lane.Context()).Wait();
+                minima.CopyFrom(hostMinima, lane.Context()).Wait();
+                blockingStatisticsVotes = postedStatisticsVotes = 0;
+                countingStatistics = true;
+                binding->Submit(lane.engine, lane.stream).WaitHost();
+                countingStatistics = false;
+                CHECK(blockingStatisticsVotes.load() == 0);
+                CHECK(postedStatisticsVotes.load() == (checked && mpi.size > 1 ? 2 : 0));
+                const auto totals = limited.To(R::Device::Host(), lane.Context());
+                const auto bounds = alpha.To(R::Device::Host(), lane.Context());
+                const auto c = totals.Read();
+                const auto m = bounds.Read();
+                for (I i = 0; i < width; ++i)
+                {
+                    CHECK(c.View()(0, i) == large + mpi.size * (i + pass + 1) + I(mpi.size) * (mpi.size - 1) / 2);
+                    CHECK(m.View()(0, i) == 1. / (mpi.size + i + pass + 1));
+                }
+            }
+        }
 }
 
 TEST_CASE("Resident volume admissibility replaces the whole row using the actual donor index")

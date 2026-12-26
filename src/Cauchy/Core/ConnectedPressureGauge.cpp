@@ -74,11 +74,14 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<R::CommunicationContext> context;
             std::optional<R::RowTransferPlan> route;
+            R::Array<real> local, incoming;
+            std::optional<R::TransferBinding> gather, scatter;
             std::vector<index> slots;
             index count = 0, global = 0;
 
         public:
-            Reduction(const DomainPlacement &placement, const std::vector<Key> &keys, const NumericalParticipants &participants)
+            Reduction(const DomainPlacement &placement, const std::vector<Key> &keys, const NumericalParticipants &participants,
+                      bool checkTransfers)
                 : context(placement.ControlContext())
             {
                 const auto size = placement.Size();
@@ -110,6 +113,23 @@ namespace DNDS::Cauchy
                 global = MPI::AllreduceValue<MPI::Reduction::Sum>(count, placement.Control());
                 if (global > 1 || (participants.UsesCUDA() && global))
                     route = batch.Route();
+                if (global > 1)
+                {
+                    // The component map fixes both extents. Bind once for
+                    // stage projection and setup/restart target checks.
+                    context->LocalStage([&]
+                                        {
+                        local = R::Array<real>(R::RowLayout::Dense(keys.size(), 4));
+                        incoming = R::Array<real>(R::RowLayout::Dense(slots.size(), 4)); });
+                    R::TransferOptions options;
+                    options.preflight = checkTransfers ? R::TransferPreflight::Collective : R::TransferPreflight::AbortOnFailure;
+                    options.channel = "pressure-component-gather";
+                    gather.emplace(R::PayloadPlan(*route, local.Layout(), incoming.Layout(), R::ElementSchema::For<real>())
+                                       .Bind(local, incoming, R::TransferTransport::Direct, options));
+                    options.channel = "pressure-component-scatter";
+                    scatter.emplace(R::PayloadPlan(route->Reverse(), incoming.Layout(), local.Layout(), R::ElementSchema::For<real>())
+                                        .Bind(incoming, local, R::TransferTransport::Direct, options));
+                }
             }
             bool Empty() const { return global == 0; }
 #ifdef DNDS_USE_CUDA
@@ -123,7 +143,7 @@ namespace DNDS::Cauchy
                 return std::make_shared<ResidentPressureProjection>(device, participants, *payload, slots, count, std::move(rank));
             }
 #endif
-            void Apply(std::vector<Sum> &values, bool checkTargets) const
+            void Apply(std::vector<Sum> &values, bool checkTargets)
             {
                 if (!global)
                     return;
@@ -145,7 +165,7 @@ namespace DNDS::Cauchy
                         values.front() = s;
                     return;
                 }
-                R::Array<real> local(R::RowLayout::Dense(values.size(), 4)), incoming(R::RowLayout::Dense(slots.size(), 4));
+                DNDS_check_throw_info(index(values.size()) == local.RowCount(), "pressure component count changed");
                 const auto pack = [](auto view, index i, const Sum &s)
                 {
                     view(i, 0) = s.integral;
@@ -158,14 +178,7 @@ namespace DNDS::Cauchy
                     for (size_t i = 0; i < values.size(); ++i)
                         pack(write.View(), i, values[i]);
                 }
-                const auto exchange = [](const R::RowTransferPlan &plan, const auto &from, auto &to)
-                {
-                    R::PayloadPlan(plan, from.Layout(), to.Layout(), R::ElementSchema::For<real>())
-                        .Bind(from, to, R::TransferTransport::Direct, {R::TransferMode::Transient})
-                        .Begin()
-                        .Wait();
-                };
-                exchange(*route, local, incoming);
+                gather->Begin().Wait();
                 std::vector<Sum> sums(count);
                 {
                     auto read = incoming.Read();
@@ -184,7 +197,7 @@ namespace DNDS::Cauchy
                     for (size_t i = 0; i < slots.size(); ++i)
                         pack(write.View(), i, sums[slots[i]]);
                 }
-                exchange(route->Reverse(), incoming, local);
+                scatter->Begin().Wait();
                 auto read = local.Read();
                 const auto v = read.View();
                 for (size_t i = 0; i < values.size(); ++i)
@@ -229,16 +242,16 @@ namespace DNDS::Cauchy
         std::vector<Key> keys;
         std::vector<std::optional<real>> configured;
         std::vector<real> targets;
-        std::shared_ptr<const Reduction> reduce;
-        bool nccl;
+        std::shared_ptr<Reduction> reduce;
+        bool nccl, checkTransfers;
         bool cuda = false;
 #ifdef DNDS_USE_CUDA
         std::shared_ptr<ResidentPressureProjection> resident;
         R::Array<real> deviceTargets;
 #endif
         Data(const DomainPlacement &p, const std::vector<std::unique_ptr<Domain>> &domains,
-             std::vector<std::optional<real>> requested, bool useNCCL)
-            : placement(p), local(domains.size()), configured(std::move(requested)), nccl(useNCCL)
+             std::vector<std::optional<real>> requested, bool useNCCL, bool checked)
+            : placement(p), local(domains.size()), configured(std::move(requested)), nccl(useNCCL), checkTransfers(checked)
         {
             std::optional<R::Device> device;
             std::map<Key, index> slots;
@@ -277,9 +290,9 @@ namespace DNDS::Cauchy
                     packet(domain.Discretization().BoundaryPoints(), map.points);
                 }
             }
-            NumericalParticipants participants(placement.ControlContext(), device, nccl);
+            NumericalParticipants participants(placement.ControlContext()->WithPreflight(checkTransfers), device, nccl);
             cuda = participants.UsesCUDA();
-            reduce = std::make_shared<Reduction>(placement, keys, participants);
+            reduce = std::make_shared<Reduction>(placement, keys, participants, checkTransfers);
 #ifdef DNDS_USE_CUDA
             resident = reduce->Place(participants, device.value_or(R::Device::Host()), device ? domains.at(placement.LocalDomains().front())->_execution.Context().Rank() : nullptr);
             if (resident)
@@ -358,7 +371,8 @@ namespace DNDS::Cauchy
         } });
         if (transferred)
             CheckCorrespondence(placement, pairs);
-        _data = std::make_shared<Data>(placement, domains, std::move(requested), config.Domains().front().settings.execution.communication == "nccl");
+        _data = std::make_shared<Data>(placement, domains, std::move(requested),
+                                       config.Domains().front().settings.execution.communication == "nccl", config.CheckTransferBatches());
         Project(transferred ? Phase::Transferred : Phase::Initial, 0);
     }
 
@@ -391,7 +405,7 @@ namespace DNDS::Cauchy
     {
         auto next = std::unique_ptr<ConnectedPressureGauge>(new ConnectedPressureGauge());
         if (_data)
-            next->_data = std::make_shared<Data>(_data->placement, domains, _data->configured, _data->nccl);
+            next->_data = std::make_shared<Data>(_data->placement, domains, _data->configured, _data->nccl, _data->checkTransfers);
         return next;
     }
 
@@ -516,10 +530,25 @@ namespace DNDS::Cauchy
             return;
 #ifdef DNDS_USE_CUDA
         if (data.cuda)
+        {
+            std::exception_ptr failure;
+            if (data.resident)
+                try
+                {
+                    data.resident->Exchange();
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("resident pressure exchange failed");
+                    failure = std::current_exception();
+                }
+            // Rejoin control-only ranks after the two payload rounds.
             data.placement.ControlContext()->LocalStage([&]
                                                         {
+                if (failure) std::rethrow_exception(failure);
                 if (data.resident)
                     data.resident->Compute(data.deviceTargets); });
+        }
 #endif
         for (auto d : data.placement.LocalDomains())
         {

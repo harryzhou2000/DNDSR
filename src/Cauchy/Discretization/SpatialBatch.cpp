@@ -60,7 +60,7 @@ namespace DNDS::Cauchy
         if (!implicit && !measure)
             return;
         const bool nccl = config.Domains().front().settings.execution.nonlinearReduction == "nccl";
-        NumericalParticipants participants(_control, _domains.empty() ? std::nullopt : std::optional(rank.Device()), nccl);
+        NumericalParticipants participants(_transfers, _domains.empty() ? std::nullopt : std::optional(rank.Device()), nccl);
         if (!participants.Participates())
             return;
         if (measure)
@@ -93,7 +93,7 @@ namespace DNDS::Cauchy
         const bool implicit = time.steady || time.method != "ssprk3";
         if (!implicit && !(n.reconstructionTolerance > 0 && _sweeps))
             return;
-        NumericalParticipants participants(_control, rank.Device(), plan.Settings().execution.nonlinearReduction == "nccl");
+        NumericalParticipants participants(_transfers, rank.Device(), plan.Settings().execution.nonlinearReduction == "nccl");
         if (implicit)
         {
             const bool acm = plan.Settings().equation.system == "incompressibleACM";
@@ -111,15 +111,15 @@ namespace DNDS::Cauchy
         }
     }
 
-    void SpatialBatch::CombineResiduals(const std::vector<LocalNormSlots> &norms)
+    void SpatialBatch::CombineResiduals(const std::vector<LocalNormSlots> &norms, std::exception_ptr failure)
     {
-        Combine(_residualSums.get(), norms, _ditr ? 4 : 1, true);
+        Combine(_residualSums.get(), norms, _ditr ? 4 : 1, true, failure);
     }
 
     void SpatialBatch::CombineRateChecks(const std::vector<LocalNormSlots> &norms)
     {
         auto *table = _ditr ? _residualSums.get() : _rateSums.get();
-        if (table)
+        if (_hasAlgebraicRates)
             Combine(table, norms, _ditr ? 4 : 1, false);
         else
             for (const auto &slots : norms)
@@ -127,23 +127,29 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!slot, "unregistered algebraic rate check");
     }
 
-    void SpatialBatch::Combine(PackedSums *table, const std::vector<LocalNormSlots> &norms, size_t width, bool required)
+    void SpatialBatch::Combine(PackedSums *table, const std::vector<LocalNormSlots> &norms, size_t width, bool required,
+                               std::exception_ptr failure)
     {
-        DNDS_check_throw_info(norms.size() == _domains.size(), "incomplete norm batch");
-        if (!table)
-        {
-            DNDS_check_throw_info(norms.empty(), "missing reduction participant");
-            return;
-        }
         std::vector<PackedSums::Contribution> parts;
-        for (size_t i = 0; i < norms.size(); ++i)
-        {
-            DNDS_check_throw_info(!required || norms[i][0], "missing stopping residual");
-            for (size_t stage = 0; stage < width; ++stage)
-                if (const auto &norm = norms[i][stage])
-                    parts.push_back({size_t(_domains[i]) * width + stage, norm->Local()});
-        }
-        table->Combine(_rank, parts);
+        if (!failure)
+            try
+            {
+                DNDS_check_throw_info(norms.size() == _domains.size(), "incomplete norm batch");
+                DNDS_check_throw_info(table || norms.empty(), "missing reduction participant");
+                for (size_t i = 0; i < norms.size(); ++i)
+                {
+                    DNDS_check_throw_info(!required || norms[i][0], "missing stopping residual");
+                    for (size_t stage = 0; stage < width; ++stage)
+                        if (const auto &norm = norms[i][stage])
+                            parts.push_back({size_t(_domains[i]) * width + stage, norm->Local()});
+                }
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("norm contribution preparation failed");
+                failure = std::current_exception();
+            }
+        PackedSums::CombineBatch(*_control, table, _rank, parts, failure);
         for (size_t i = 0; i < norms.size(); ++i)
             for (size_t stage = 0; stage < width; ++stage)
                 if (const auto &norm = norms[i][stage])

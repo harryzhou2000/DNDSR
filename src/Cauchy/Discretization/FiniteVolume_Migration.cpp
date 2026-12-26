@@ -1,5 +1,6 @@
 #include "Cauchy/Discretization/FiniteVolumeReconstructionStateInternal.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
+#include "Cauchy/Discretization/BoundaryMigration.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -7,17 +8,65 @@ namespace DNDS::Cauchy
                                                         CFV::DerivedDataTransfer &transfer, BoundaryMigrationCache &cache,
                                                         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers) const
     {
-        for (const auto &entry : cache)
-            if (input.SamePublication(entry.first))
-                return entry.second;
-        if (!input.IsPublished())
-            return BuildBoundaryInputs(std::move(workers));
-        auto moved = TransferBoundaryPackets(source, {input}, transfer, std::move(workers));
-        cache.emplace_back(input, moved.front());
+        // This compatibility API is collective. A local alias is insufficient
+        // to skip the payload when another rank holds a different history.
+        index match = -1;
+        for (size_t i = 0; i < cache.size(); ++i)
+            if (input.SamePublication(cache[i].first))
+            {
+                match = index(i);
+                break;
+            }
+        const MPIInfo group(transfer.Cells().Context()->Communicator());
+        const auto published = index(input.IsPublished());
+        std::array<index, 4> bounds{published, -published, match, -match};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(bounds, group.comm);
+        DNDS_check_throw_info(bounds[0] == -bounds[1], "boundary packet publication differs between migration ranks");
+        const bool hit = bounds[2] >= 0 && bounds[2] == -bounds[3];
+        std::optional<BoundaryInputs> result;
+        std::vector<BoundaryInputs> packets;
+        std::vector<MPI::GroupDescription> descriptions;
+        MPI::LocalStage(group, [&]
+                        {
+            if (!published)
+            {
+                result.emplace(BuildBoundaryInputs(std::move(workers)));
+                return;
+            }
+            packets.push_back(input);
+            descriptions.push_back(Detail::DescribeBoundaryPackets(group, packets));
+            if (hit)
+            {
+                // SamePublication compares identity only. Either array may
+                // have been edited after insertion in this transaction.
+                source.ValidateBoundaryInputs(input, input.Time());
+                result.emplace(cache[size_t(match)].second);
+                ValidateBoundaryInputs(*result, input.Time());
+                DNDS_check_throw_info(Detail::DescribeBoundaryPackets(group, {*result}).bytes == descriptions.front().bytes,
+                                      "cached boundary packet identity changed");
+            } }, "boundary packet cache validation failed on another rank");
+        MPI::AgreeGroupDescriptions(group, descriptions);
+        if (result)
+            return std::move(*result);
+        auto moved = TransferAdmittedBoundaryPackets(source, packets, transfer, std::move(workers));
+        MPI::LocalStage(group, [&]
+                        { cache.emplace_back(input, moved.front()); }, "boundary packet cache allocation failed on another rank");
         return std::move(moved.front());
     }
 
     std::vector<BoundaryInputs> FiniteVolume::TransferBoundaryPackets(
+        const FiniteVolume &source, const std::vector<BoundaryInputs> &inputs, CFV::DerivedDataTransfer &transfer,
+        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers) const
+    {
+        const MPIInfo group(transfer.Cells().Context()->Communicator());
+        std::vector<MPI::GroupDescription> descriptions;
+        MPI::LocalStage(group, [&]
+                        { descriptions.push_back(Detail::DescribeBoundaryPackets(group, inputs)); }, "invalid boundary packet inventory on another rank");
+        MPI::AgreeGroupDescriptions(group, descriptions);
+        return TransferAdmittedBoundaryPackets(source, inputs, transfer, std::move(workers));
+    }
+
+    std::vector<BoundaryInputs> FiniteVolume::TransferAdmittedBoundaryPackets(
         const FiniteVolume &source, const std::vector<BoundaryInputs> &inputs, CFV::DerivedDataTransfer &transfer,
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers) const
     {
@@ -157,24 +206,18 @@ namespace DNDS::Cauchy
             const auto values = read.View();
             for (size_t b = 0; b + 1 < next.prefix.size(); ++b)
             {
-                std::vector<bool> used(size_t(next.prefix[b + 1] - next.prefix[b]), false);
-                for (index i = next.prefix[b]; i < next.prefix[b + 1]; ++i)
+                const auto begin = next.prefix[b], end = next.prefix[b + 1];
+                std::vector<bool> used(size_t(end - begin), false);
+                real span = 0;
+                for (index i = begin + 1; i < end; ++i)
+                    for (int d = 0; d < 3; ++d)
+                        span = std::max(span, std::abs(next.rows[i].geometry.point[d] - next.rows[begin].geometry.point[d]));
+                // A center-only parent has no distinct child to measure.
+                for (index i = begin; i < end; ++i)
                 {
-                    index match = -1;
-                    for (index j = next.prefix[b]; j < next.prefix[b + 1]; ++j)
-                    {
-                        if (used[size_t(j - next.prefix[b])] || values(j, 6) != real(next.rows[i].center)) continue;
-                        real error = 0, scale = 1;
-                        for (int d = 0; d < 3; ++d)
-                        {
-                            error = std::max(error, std::abs(values(j, d) - next.rows[i].geometry.point[d]));
-                            error = std::max(error, std::abs(values(j, d + 3) - next.rows[i].geometry.normal[d]));
-                            scale = std::max(scale, std::abs(next.rows[i].geometry.point[d]));
-                        }
-                        if (error < 1e-11 * scale) { match = j; break; }
-                    }
-                    DNDS_check_throw_info(match >= 0, "interface point order/frame has no same-geometry correspondence");
-                    used[size_t(match - next.prefix[b])] = true;
+                    const auto match = Detail::MatchBoundaryPoint(next.rows[i].geometry, span > 0 ? span : 1,
+                                                                  values, begin, end, used);
+                    used[size_t(match - begin)] = true;
                     permutation[i] = match;
                 }
             }

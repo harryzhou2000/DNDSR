@@ -5,6 +5,7 @@
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/IO/OutputMeasurement.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -18,8 +19,8 @@ namespace DNDS::Cauchy
 {
     namespace
     {
-        // Actions may perform collective I/O. Do not catch and continue to a
-        // control agreement: peers may not have left the failing domain action.
+        // A local visit has no agreement semantics. A provider that can
+        // return a coordinated child failure needs a separate group boundary.
         template <class Action>
         void LocalDomains(const DomainPlacement &placement, Action &&action)
         {
@@ -112,13 +113,20 @@ namespace DNDS::Cauchy
                 std::filesystem::create_directories(manifest.parent_path() / generation);
             } });
         Json domains = Json::array();
+        std::vector<std::string> children;
         MPI::LocalStage(control, [&]
                         {
             for (index iDomain = 0; iDomain < _placement.DomainNumber(); ++iDomain)
-                domains.push_back({{"name", _placement.Group(iDomain).name}, {"file", (generation / ("domain" + std::to_string(iDomain) + ".h5")).generic_string()}}); });
-        LocalDomains(_placement, [&](index iDomain)
-                     { GetDomain(iDomain).WriteCheckpoint((manifest.parent_path() / domains[iDomain]["file"].get<std::string>()).string(),
-                                                          _config.Root(), includeReconstruction); });
+            {
+                const auto child=generation / ("domain" + std::to_string(iDomain) + ".h5");
+                domains.push_back({{"name", _placement.Group(iDomain).name}, {"file", child.generic_string()}});
+                children.emplace_back((manifest.parent_path()/child).string());
+            } });
+        // Each child provider owns its collective I/O. Only publish the
+        // manifest after every group has reported success, including groups
+        // which have no ranks in common with the manifest writer.
+        Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                   { GetDomain(id).WriteCheckpoint(children[id], _config.Root(), includeReconstruction); }, "another domain failed to write a checkpoint");
         const auto temporary = manifest.parent_path() / generation / "manifest.h5";
         Serializer::SerializerH5 serializer(control);
         serializer.OpenFile(temporary.string(), false);
@@ -368,9 +376,11 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(std::filesystem::is_regular_file(paths[id]), "missing Cauchy domain checkpoint: " + paths[id]); });
 
         // Child HDF5 readers and persistent-ID import own their collective
-        // protocol. No rank enters a child before all paths are admitted.
-        for (auto id : _spatialBatch->LocalSlots())
-            checkpoints[id].emplace(GetDomain(id).PrepareCheckpoint(paths[id], _config.Root(), mode));
+        // protocol. A readable but incompatible file can be rejected by one
+        // member group after closing it. Finish other scheduled memberships
+        // and report that rejection before any rank proceeds to the clock.
+        Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                   { checkpoints[id].emplace(GetDomain(id).PrepareCheckpoint(paths[id], _config.Root(), mode)); }, "another domain rejected its checkpoint");
         MPI::LocalStage(control, [&]
                         {
             for (auto id : _spatialBatch->LocalSlots())
