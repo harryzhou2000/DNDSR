@@ -9,6 +9,7 @@
 #include "StaticOversetFixture.hpp"
 #include "RotatingVortexFixture.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
+#include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/Interface/CUDA/InterfacePacketKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include <atomic>
@@ -95,8 +96,46 @@ namespace
         return out;
     }
 
+    // Independently replay the accepted VR state through the sampling
+    // operator. A comparison of cell means alone can hide a pointwise error.
+    // Inspect only addressed rows. Unused packet storage can contain NaNs.
+    void AppendVariationalTraces(const C::Simulation &sim, const C::SimulationConfig &config, std::vector<double> &out)
+    {
+        std::vector<std::optional<C::FiniteVolume>> plans(config.Domains().size());
+        std::vector<C::InterfaceDomainInput> donors(plans.size());
+        for (const auto id : sim.Placement().LocalDomains())
+        {
+            const auto &domain = sim.GetDomain(id);
+            plans[id] = domain.Discretization();
+            if (!config.Domains()[id].settings.interfaceDonor)
+                continue;
+            const auto state = domain.CaptureStateSnapshot(true);
+            REQUIRE(state.Reconstruction());
+            donors[id].values = plans[id]->PublishVariationalInterfaceDonor(state.Means(), *state.Reconstruction());
+        }
+        C::InterfaceCoupling replay(config, sim.Placement().ControlContext(), plans);
+        replay.Refresh(donors, sim.Time(), {});
+        const auto rows = replay.DonorRows();
+        for (const auto id : sim.Placement().LocalDomains())
+            if (const auto packet = replay.Inputs(id))
+                for (bool center : {true, false})
+                {
+                    const auto &field = center ? packet->FaceCenterValues() : packet->QuadratureValues();
+                    CHECK(field.Device() == plans[id]->Device());
+                    const auto &owned = field.CoupledField().Owned();
+                    const auto host = field.Device() == R::Device::Host() ? owned : owned.To(R::Device::Host());
+                    const auto read = host.Read();
+                    const auto before = out.size();
+                    for (const auto &row : rows)
+                        if (row.receiver == id && row.center == center)
+                            for (I j = 0; j < host.Layout().Width(); ++j)
+                                out.push_back(read.View()(row.packetRow, j));
+                    CHECK(out.size() > before);
+                }
+    }
+
     template <class Factory>
-    Result Solve(C::Json input, const std::string &provider, const Factory &factory)
+    Result Solve(C::Json input, const std::string &provider, const Factory &factory, bool compareTraces = false)
     {
         const auto mpi = CauchyTest::WorldMPI();
         Backend(input, provider);
@@ -140,12 +179,14 @@ namespace
         }
         r.work = sim.RankLinearWork();
         r.change = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(r.change, mpi.comm);
+        if (compareTraces)
+            AppendVariationalTraces(sim, resolved, r.values);
         return r;
     }
     template <class Factory>
-    void Compare(C::Json input, const Factory &factory, bool remote)
+    void Compare(C::Json input, const Factory &factory, bool remote, bool compareTraces = false)
     {
-        const auto reference = Solve(input, "cpu", factory);
+        const auto reference = Solve(input, "cpu", factory, compareTraces);
         REQUIRE(reference.change > 1.e-12);
         if (remote)
             REQUIRE(reference.diagnostics.remoteValueBytes > 0);
@@ -154,7 +195,7 @@ namespace
             if (provider == "nccl" && !R::NCCLTransferProvider::Available())
                 continue;
             CAPTURE(provider);
-            const auto gpu = Solve(input, provider, factory);
+            const auto gpu = Solve(input, provider, factory, compareTraces);
             CHECK(gpu.combined == reference.combined);
             CHECK(gpu.member == reference.member);
             // CPU includes empty control ranks in the solve communicator.
@@ -445,7 +486,7 @@ TEST_CASE("Resident one-way P2 donor retains off-quadrature moments with a face 
     input["defaults"]["implicit"] = Implicit();
     input["defaults"]["implicit"]["requireConvergedReconstruction"] = false;
     Compare(input, [](I, const auto &, const auto &comm)
-            { return CFVTest::CartesianHexes(comm, 4, true); }, mpi.size > 1);
+            { return CFVTest::CartesianHexes(comm, 4, true); }, mpi.size > 1, true);
 }
 
 TEST_CASE("Resident nonmatching patches advance in the canonical implicit solver")
