@@ -279,7 +279,8 @@ namespace DNDS::Cauchy
                               "foreign interface reconstruction state");
         reconstruction.binding.Check(state);
         InterfaceDonorPublication result(_data, state.NumericAlias());
-        if (prepared && _data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
+        result._prepared = prepared;
+        if (prepared && _data->fluxPolicy.UsesDESDissipation() && _data->settings.interfaceDonor)
         {
             DNDS_check_throw_info(work.rhsTurbulence && work.rhsTurbulence->Layout().Width() == 2,
                                   "prepared DES publication requires a cell shield");

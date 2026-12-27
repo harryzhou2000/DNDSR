@@ -428,6 +428,26 @@ TEST_CASE("Resident connected pressure survives a fitted checkpoint")
     }
 }
 
+TEST_CASE("Resident one-way P2 donor retains off-quadrature moments with a face derivative cache")
+{
+    const auto mpi = CauchyTest::WorldMPI();
+    auto input = C::Json::parse(R"({
+        "domains":[{"name":"source","ranks":[0]},
+                   {"name":"target","overrides":{"boundaries":{"7":{"kind":"interface"}}}}],
+        "defaults":{"mesh":{"dimension":3},"initialPrimitive":[1,0.1,0.2,0.03,1],
+          "numerics":{"reconstruction":"variational","flux":"rusanov","limiter":"none","positivity":false,
+            "reconstructionBoundaryFromPolynomial":false,"reconstructionIterations":2,"reconstructionTolerance":0,
+            "cfv":{"maxOrder":2,"intOrder":3,"cacheDiffBase":true,"cacheDiffBaseOrder":1,"SORInstead":false}},
+          "boundaries":{"7":{"kind":"slipWall"},"8":{"kind":"slipWall"}}},
+        "time":{"method":"bdf1"},"linearCoupling":"perDomain",
+        "interfaces":[{"donor":"source","receiver":"target","donorZone":7,"receiverZone":7,"maxGap":0.01}]})");
+    input["domains"][1]["ranks"] = {mpi.size - 1};
+    input["defaults"]["implicit"] = Implicit();
+    input["defaults"]["implicit"]["requireConvergedReconstruction"] = false;
+    Compare(input, [](I, const auto &, const auto &comm)
+            { return CFVTest::CartesianHexes(comm, 4, true); }, mpi.size > 1);
+}
+
 TEST_CASE("Resident nonmatching patches advance in the canonical implicit solver")
 {
     const auto mpi = CauchyTest::WorldMPI();

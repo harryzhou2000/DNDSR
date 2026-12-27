@@ -382,7 +382,9 @@ sequences at both the Cauchy and Geom boundaries. The selected source files
 must have compilation commands, and the named definitions and loops must
 exist in the resulting graph. The two paths have different dependencies.
 
-1. `Simulation::ApplyPendingRedistribution` prepares a mixed transition.
+1. `Simulation::PrepareRedistribution` prepares a mixed transition at queue
+   admission. `Simulation::ApplyPendingRedistribution` consumes the prepared
+   routes at the requested nonlinear publication.
    For changed cuts, post the tree keys, prepare native transitions, then
    consume the keys to assemble the destination spaces. Check both sets
    of parent rows together before field migration. Optional destination

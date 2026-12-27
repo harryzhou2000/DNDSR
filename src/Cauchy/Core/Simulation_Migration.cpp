@@ -17,30 +17,50 @@ namespace DNDS::Cauchy
     }
     void Simulation::QueueRedistribution(GeometryRedistributionRequest request, index afterIteration, int ghostLayers)
     {
+        auto candidate = PrepareRedistribution(request, afterIteration, ghostLayers);
+        _pendingRedistribution.emplace(std::move(candidate));
+    }
+
+    Simulation::PendingRedistribution Simulation::PrepareRedistribution(
+        const GeometryRedistributionRequest &request, index afterIteration, int ghostLayers) const
+    {
         DNDS_check_throw_info(!_config.Domains().front().settings.immersedWall.enabled, "immersed ownership changes only through the accepted tree update");
-        auto &domains = request.domains;
         DNDS_check_throw_info(!_config.TreeOverset(), "change treeOverset ownership through accepted-boundary reassembly");
         DNDS_check_throw_info(!_config.RankLocalLinear(), "rankLocal ownership is fixed after setup");
-        _placement.ControlContext()->LocalStage([&]
-                                                {
-            DNDS_check_throw_info(!_pendingRedistribution && domains.size() == _domains.size() && afterIteration >= 0 && ghostLayers > 0,
+        const auto control = _placement.ControlContext();
+        std::vector<std::optional<PreparedGeometryRedistribution::Request>> requests;
+        control->LocalStage([&]
+                            {
+            DNDS_check_throw_info(!_pendingRedistribution && request.domains.size() == _domains.size() && afterIteration >= 0 && ghostLayers > 0,
                                   "invalid or overlapping simulation redistribution request");
             DNDS_check_throw_info(_config.Time().steady || _config.Time().method != "ssprk3",
-                                  "queued redistribution requires a steady or implicit nonlinear iteration boundary"); });
+                                  "queued redistribution requires a steady or implicit nonlinear iteration boundary");
+            requests.resize(_domains.size());
+            for (auto i : _placement.LocalDomains())
+            {
+                const auto &fv = _domains[i]->Discretization();
+                requests[i].emplace(PreparedGeometryRedistribution::Request{
+                    fv.PreparedGeometry(), request.domains[i], ghostLayers, fv.Metrics().Communication()});
+            } });
         index schedule[]{afterIteration, -afterIteration, ghostLayers, -index(ghostLayers)};
         MPI_Allreduce(MPI_IN_PLACE, schedule, 4, MPI_INT64_T, MPI_MAX, _placement.Control());
         DNDS_check_throw_info(schedule[0] == -schedule[1] && schedule[2] == -schedule[3],
                               "redistribution iteration or ghost-layer schedule differs between ranks");
-        _pendingRedistribution.emplace(PendingRedistribution{std::move(domains), afterIteration, ghostLayers});
+        // Run Geom's actual collective checks, including member-local maps,
+        // leaf cut positions and matching schedules, before any trial claim.
+        // Only immutable geometry and routes are retained. Solution values
+        // are sampled at the requested nonlinear publication boundary.
+        return {PreparedGeometryRedistribution::PrepareBatch(control, requests), afterIteration};
     }
 
     void Simulation::ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions)
     {
         DNDS_check_throw_info(_pendingRedistribution, "missing redistribution request");
+        auto geometry = std::move(_pendingRedistribution->geometry);
+        _pendingRedistribution.reset();
         const size_t count = _domains.size();
         const auto control = _placement.ControlContext();
         std::vector<index> members;
-        std::vector<std::optional<PreparedGeometryRedistribution::Request>> requests;
         std::vector<OptionalRef<CFV::DerivedDataTransfer>> transfers;
         std::vector<std::unique_ptr<Domain>> candidates;
         std::vector<std::optional<NonlinearSession>> replacements;
@@ -51,7 +71,6 @@ namespace DNDS::Cauchy
                             {
             DNDS_check_throw_info(sessions.size() == count, "inconsistent nonlinear migration slots");
             members = _placement.LocalDomains();
-            requests.resize(count);
             transfers.resize(count);
             candidates.resize(count);
             replacements.resize(count);
@@ -59,17 +78,8 @@ namespace DNDS::Cauchy
             spatial.resize(count);
             workers.resize(count);
             for (auto i : members)
-            {
                 _domains[i]->DrainEvaluationDependency();
-                const auto &fv = _domains[i]->Discretization();
-                requests[i].emplace(PreparedGeometryRedistribution::Request{fv.PreparedGeometry(),
-                    _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, fv.Metrics().Communication()});
-            }
-            _rank->Engine().Synchronize(); });
-        auto geometry = PreparedGeometryRedistribution::PrepareBatch(control, requests);
-
-        control->LocalStage([&]
-                            {
+            _rank->Engine().Synchronize();
             for (auto i : members)
             {
                 transfers[i].Emplace(geometry->Transfer(i));
@@ -124,6 +134,5 @@ namespace DNDS::Cauchy
         _pressureGauge.swap(pressureGauge);
         _controlReductions = std::move(reductions);
         _redistributionRecords.swap(records);
-        _pendingRedistribution.reset();
     }
 }

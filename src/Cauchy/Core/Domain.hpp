@@ -49,6 +49,9 @@ namespace DNDS::Cauchy
         DomainProblem _problem;
         DomainState _state;
         DomainExecution _execution;
+        /// Clock ownership is independent of the integrator, linear solver
+        /// and local placement. A borrowed domain never owns its step.
+        bool _simulationManaged = false;
         // Stepping, checkpoint staging and idle recomputation reuse one trial.
         Runtime::SessionAccess _trialSlot;
         Runtime::SessionAccess::Lease _stepClaim;
@@ -104,6 +107,7 @@ namespace DNDS::Cauchy
         StepResult ApplyExplicit(const ExplicitStageCoefficients &, real time, const ExplicitStageStatistics &);
         bool LocalAdmissible(const EquationDofs &) const;
         int StepAdmission(real dt) const;
+        bool ChangesTransportInitial() const;
         OptionalRef<EquationDofs> BeginTrialState(real dt);
         StepResult FinishStageState();
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
@@ -294,6 +298,9 @@ namespace DNDS::Cauchy
         bool RefreshDerived(DerivedFields &fields, bool onlyIfStale = false) const;
         real Time() const { return _state.time; }
         real InternalObservationTime() const { return _state.progressTime; }
+        /// Method-owned abscissae, including any explicit stages preceding
+        /// this solve. Valid while the implicit group is published.
+        NonlinearObservationClock InternalObservationClock() const;
         /// Actual last committed physical step, including retry halving. Zero
         /// for steady/fresh state or an older restart without this information.
         real PreviousTimeStep() const { return _state.lastAcceptedDt; }

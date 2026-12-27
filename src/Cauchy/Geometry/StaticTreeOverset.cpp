@@ -232,6 +232,7 @@ namespace DNDS::Cauchy
             std::shared_ptr<const Frame> current;
             bool legacySizing = false;
             int backgroundRanks = 0;
+            OversetSizingLimits limits;
             ssp<const CT::PreparedMeshSizing> passive;
             std::string materialRevision;
 
@@ -470,14 +471,13 @@ namespace DNDS::Cauchy
             }
 
             std::shared_ptr<const Geom::WallDistanceSampling> FittedWalls(
-                const SimulationConfig &config, const DomainPlacement &placement, const Active &active, real time) const
+                const SimulationConfig &config, const DomainPlacement &placement, const Active &active) const
             {
                 if (config.Domains()[ids.back()].settings.equation.rans.model == "none")
                     return {};
                 const auto &epoch = active.AssemblyEpoch();
                 const auto &group = *config.TreeOverset();
                 std::vector<O::NumericalWallSet> selection;
-                std::vector<Geom::ElementsGeometry::RigidPose> poses;
                 context->LocalStage([&]
                                     {
                     for (size_t b=0; b<group.foreground.size(); ++b)
@@ -488,11 +488,8 @@ namespace DNDS::Cauchy
                         const auto physical = NumericalWalls(settings);
                         selection.push_back(physical.empty() || competition.empty() ? O::NumericalWallSet::Empty :
                             physical == competition ? O::NumericalWallSet::Competition : O::NumericalWallSet::Separate);
-                        const RigidMotion provider(settings.motion,dim);
-                        poses.push_back(Geom::ElementsGeometry::RigidPose::FromQuaternion(
-                            provider.Sample(time).orientation,provider.At(time).pose.translation));
                     } });
-                auto sampling = O::PrepareWallSampling(epoch.Masks().Overlay(), epoch.Snapshots(), std::move(selection), std::move(poses));
+                auto sampling = O::PrepareWallSampling(epoch.Masks().Overlay(), epoch.Snapshots(), std::move(selection));
                 if (placement.Rank() == placement.Group(ids.back()).ranks.front())
                     sampling->report = [name = group.background, id = epoch.Id(), last = distanceCoverage](const Coverage &c)
                     {
@@ -632,7 +629,9 @@ namespace DNDS::Cauchy
                                         DNDS_check_throw_info(std::find(zones.begin(), zones.end(), mesh.GetFaceZone(face)) == zones.end(),
                                                               "moving overset exposed a fitted wall without an immersed boundary model");
                         } });
-                const auto fittedWalls = FittedWalls(config, placement, active, acceptedTime);
+                // The wall field belongs to the assembly interval, even on a
+                // mid-interval restart. Interface routes still follow the clock.
+                const auto fittedWalls = FittedWalls(config, placement, active);
                 frame.layout.emplace(std::move(layout));
                 std::unordered_map<index, int> bgZones;
                 ssp<Plan> plan;
@@ -706,7 +705,7 @@ namespace DNDS::Cauchy
                 std::optional<O::BackgroundSizeUpdate> size;
                 context->LocalStage([&]
                                     {
-                    size = ResolveOversetSizing(config, acceptedTime, epoch.Id()+2, request, legacySizing);
+                    size = ResolveOversetSizing(config, limits, acceptedTime, epoch.Id()+2, request, legacySizing);
                     DNDS_check_throw_info(!request.partition || group.placement == "weightedSFC",
                                           "joint partition control requires weightedSFC placement"); });
                 const auto begin = current->end, end = real(epoch.Id() + 2) * group.motionInterval;
@@ -728,11 +727,19 @@ namespace DNDS::Cauchy
                     bgCells = current->bg->space.Cells();
                 if (next->bg)
                     nextBgCells = next->bg->space.Cells();
+                const auto &numerics = config.Domains()[ids.back()].settings.numerics;
+                const int degree = request.reconstruct && numerics.reconstruction == "variational" ? numerics.cfv.maxOrder : 0;
+                const auto numbering = [](const auto &bg) -> OptionalRef<const Geom::Cartesian::CartesianCellNumbering>
+                {
+                    if (!bg || !bg->numbering)
+                        return {};
+                    return std::cref(*bg->numbering);
+                };
                 const auto transfer = CFV::CellAverageTransferPlan<dim>::Prepare(
-                    transition, group.transferOrder, bgCells, nextBgCells,
-                    current->bg ? current->bg->numbering.get() : nullptr,
-                    next->bg ? next->bg->numbering.get() : nullptr);
+                    transition, group.transferOrder, bgCells, nextBgCells, numbering(current->bg), numbering(next->bg), degree);
                 const auto &stats = transfer.Counters();
+                diagnostics.transferOrder = stats.transferOrder;
+                diagnostics.prolongationOrder = stats.prolongationOrder;
                 diagnostics.copies = stats.copies;
                 diagnostics.prolongations = stats.prolongations;
                 diagnostics.restrictions = stats.restrictions;
@@ -779,14 +786,7 @@ namespace DNDS::Cauchy
             auto [ranks, context] = BackgroundOrdering(placement, background);
             using Tree = DT::DistributedDyadicTree<dim>;
             std::optional<CartesianDomainSource<dim>> bg;
-            struct Description
-            {
-                CT::CartesianRoot<dim> root;
-                std::array<int32_t, 2 * dim> zones;
-                std::array<bool, dim> periodic;
-                unsigned height;
-                DT::SfcOrdering ordering;
-            } description{};
+            BackgroundDescription<dim> description{};
             R::Array<uint32_t> keys(R::RowLayout::Dense(0, dim + 1));
             context->LocalStage([&]
                                 {
@@ -800,13 +800,12 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(bg && bg->solid.Faces().NumActiveOwned() == bg->space.Cells().NumOwned(),
                                           "treeOverset requires an initially fluid background");
                     const auto &mesh = bg->space.Mesh();
-                    const auto &tree = mesh.Topology();
-                    description = {mesh.Root(), mesh.BoundaryZones(), mesh.Periodic().enabled,
-                                   tree.Topology().Height(), tree.Codec().Ordering()};
-                    keys = tree.OwnedKeys();
+                    description = BackgroundDescription<dim>::From(mesh);
+                    keys = mesh.Topology().OwnedKeys();
                 } });
-            static_assert(std::is_trivially_copyable_v<Description>);
+            static_assert(std::is_trivially_copyable_v<BackgroundDescription<dim>>);
             MPI_Bcast(&description, sizeof(description), MPI_BYTE, 0, context->Communicator());
+            const auto limits = AdmitOversetSizing(config, background, description.root.side, description.height);
             auto tree = Tree::FromOwnedArray(context, description.height, description.ordering, std::move(keys));
             std::vector<O::NativeForeground> foreground(bodies);
             std::vector<O::MaterialCell> solid;
@@ -895,6 +894,7 @@ namespace DNDS::Cauchy
                 { return rule.Sites(cell); };
             }
             auto owner = std::make_unique<RuntimeOwner<dim>>(context);
+            owner->limits = limits;
             owner->backgroundRanks = int(placement.Group(background).ranks.size());
             const auto &cart = config.Domains()[background].settings.mesh.cartesian;
             if (!cart.meshSizeSources.empty())
@@ -966,7 +966,7 @@ namespace DNDS::Cauchy
             std::optional<O::BackgroundSizeUpdate> size;
             if (!resume)
                 context->LocalStage([&]
-                                    { size = ResolveOversetSizing(config, begin, 1); });
+                                    { size = ResolveOversetSizing(config, limits, begin, 1); });
             if (size)
             {
                 size->settings.allowCoarsening = false;

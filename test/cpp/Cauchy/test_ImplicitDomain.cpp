@@ -2,9 +2,12 @@
 #include "doctest.h"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/OutputCoordinator.hpp"
 #include "CartesianFixture.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include <optional>
+#include <filesystem>
+#include <unistd.h>
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
@@ -36,6 +39,192 @@ namespace
                 values(iCell, j) = state[j];
         }
     }
+
+    C::Json SteeringCase(const std::string &method, const std::string &coupling, int levels)
+    {
+        C::Json domains = C::Json::array({{{"name", "a"}}, {{"name", "b"}}});
+        if (mpi.size > 1)
+        {
+            // At three or more ranks, even the control root has no session.
+            domains[0]["ranks"] = {mpi.size - 2};
+            domains[1]["ranks"] = {mpi.size - 1};
+        }
+        C::Json controls{
+            {"iterations", 1}, {"minIterations", 1}, {"pseudoCFL", 2}, {"maxPseudoCFL", 5}, {"relativeTolerance", 0}, {"absoluteTolerance", 0}, {"collectiveChecks", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"iterations", 1}, {"stopping", "fixedCount"}}}, {"multigrid", {{"levels", levels}, {"cycles", 1}, {"preSmooth", 1}, {"postSmooth", 1}, {"coarseSmooth", 1}}}};
+        if (levels)
+            domains[1]["overrides"]["implicit"]["multigrid"]["coarseLevelSettings"]["1"]["solver"] = {{"pseudoCFL", 4}};
+        const C::Json numerics{{"reconstruction", "variational"}, {"flux", "rusanov"}, {"reconstructionIterations", 1}, {"reconstructionTolerance", 0}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}};
+        return {{"domains", domains}, {"linearCoupling", coupling}, {"time", {{"method", method}}}, {"defaults", {{"implicit", controls}, {"numerics", numerics}}}};
+    }
+
+    auto SteeringMesh(DNDS::index, const C::DomainConfig &, const DNDS::MPIInfo &group)
+    {
+        return CauchyTest::PeriodicQuads(group, 4);
+    }
+
+    void CompareSteeredStep(const C::Simulation &reference, const C::Simulation &live, int stages, int levels)
+    {
+        CHECK(reference.Step() == 1);
+        CHECK(live.Step() == 1);
+        for (auto d : live.Placement().LocalDomains())
+        {
+            CAPTURE(d);
+            const auto &expected = reference.GetDomain(d);
+            const auto &actual = live.GetDomain(d);
+            REQUIRE(expected.LastImplicitStages().size() == 1);
+            REQUIRE(actual.LastImplicitStages().size() == 1);
+            const auto &fixed = expected.LastImplicitStages().front();
+            const auto &observed = actual.LastImplicitStages().front();
+            CHECK_FALSE(observed.converged);
+            CHECK(observed.iterations == 1);
+            CHECK(observed.pseudoCFL == fixed.pseudoCFL);
+            CHECK(observed.linearIterations == stages * (levels ? 3 : 1));
+            CHECK(observed.linearIterations == fixed.linearIterations);
+            CHECK(observed.multigridCycles == stages * levels);
+            CHECK(observed.levelCorrections == fixed.levelCorrections);
+            CHECK(observed.residual == fixed.residual);
+            const auto a = actual.Dofs().CoupledField().Owned().Read();
+            const auto b = expected.Dofs().CoupledField().Owned().Read();
+            for (DNDS::index i = 0; i < a.View().RowCount(); ++i)
+                for (int j = 0; j < 5; ++j)
+                    CHECK(a.View()(i, j) == b.View()(i, j));
+        }
+    }
+
+    std::string SharedTemporaryPath(const std::string &label)
+    {
+        int pid = int(getpid());
+        MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+        return (std::filesystem::temp_directory_path() / (label + std::to_string(pid))).string();
+    }
+}
+TEST_CASE("Live pseudo-CFL refreshes both DITR slots and inherited or overridden FAS smoothers")
+{
+    for (const std::string method : {"bdf1", "ditr"})
+        for (const int levels : {0, 1})
+            for (const double requested : {1., 3.})
+            {
+                CAPTURE(method);
+                CAPTURE(levels);
+                CAPTURE(requested);
+                auto input = SteeringCase(method, "perDomain", levels);
+                const auto setup = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+                C::Simulation live(setup, mpi.comm, SteeringMesh);
+                input["defaults"]["implicit"]["pseudoCFL"] = requested;
+                const auto fixed = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+                C::Simulation reference(fixed, mpi.comm, SteeringMesh);
+                std::vector<C::ImplicitSettings> controls;
+                for (const auto &domain : fixed.Domains())
+                    controls.push_back(domain.settings.implicit);
+                if (levels)
+                {
+                    auto invalid = controls;
+                    invalid.back().maxPseudoCFL = 3; // Below b's explicit coarse base of four.
+                    CHECK_THROWS(live.ApplyLiveImplicitSettings(invalid));
+                }
+                live.ApplyLiveImplicitSettings(controls, {true, true});
+                for (const auto d : live.Placement().LocalDomains())
+                {
+                    DensityWave(live.GetDomain(d));
+                    DensityWave(reference.GetDomain(d));
+                }
+                REQUIRE(reference.Advance(.001).accepted);
+                REQUIRE(live.Advance(.001).accepted);
+                CompareSteeredStep(reference, live, method == "ditr" ? 2 : 1, levels);
+            }
+}
+
+TEST_CASE("An iteration-boundary cap at correction one performs exactly the fixed one-correction solve")
+{
+    for (const std::string method : {"bdf1", "ditr"})
+        for (const std::string coupling : {"perDomain", "rankLocal"})
+        {
+            CAPTURE(method);
+            CAPTURE(coupling);
+            const auto dir = SharedTemporaryPath("cauchy-live-cap-" + method + "-" + coupling + "-");
+            auto input = SteeringCase(method, coupling, 0);
+            input["output"] = {{"prefix", dir + "/run"}, {"checkpointInterval", 0}, {"finalSnapshot", false}, {"implicit", {{"consoleInterval", 0}, {"historyInterval", 10}}}};
+            if (method == "ditr" && coupling == "rankLocal")
+                input["time"]["ditr"]["confirmations"] = 1;
+            const auto fixed = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation reference(fixed, mpi.comm, SteeringMesh);
+            input["defaults"]["implicit"]["iterations"] = 4;
+            const auto setup = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation live(setup, mpi.comm, SteeringMesh);
+            for (const auto d : live.Placement().LocalDomains())
+            {
+                DensityWave(live.GetDomain(d));
+                DensityWave(reference.GetDomain(d));
+            }
+            REQUIRE(reference.Advance(.001).accepted);
+            const int stages = method == "ditr" ? 2 : 1;
+            C::RunControl control(setup, mpi.rank);
+            int polls = 0;
+            {
+                C::OutputCoordinator output(live, setup, mpi, MPI_Wtime(), &control, [&]
+                                            {
+                    // DITR's first poll follows the round-zero residual.
+                    if (mpi.rank == 0 && ++polls == stages)
+                    {
+                        const C::Json patch{{"/domains/0/settings/implicit/iterations", 1},
+                                            {"/domains/1/settings/implicit/iterations", 1}};
+                        CHECK(control.EnqueueConfigPatch(patch, C::ControlBoundary::Iteration).first);
+                    } });
+                output.BeginAttempt(.001, 0, .001);
+                REQUIRE(live.Advance(.001).accepted);
+                output.FlushPending();
+            }
+            if (mpi.rank == 0)
+            {
+                CHECK(polls == stages);
+                const auto updates = control.RecentUpdates();
+                REQUIRE(updates.size() == 1);
+                CHECK(updates[0].at("state") == "applied");
+                CHECK(updates[0].at("appliedIteration") == 1);
+            }
+            CompareSteeredStep(reference, live, stages, 0);
+            MPI_Barrier(mpi.comm);
+            if (mpi.rank == 0)
+                std::filesystem::remove_all(dir);
+        }
+}
+
+TEST_CASE("Steady DITR resolves to replayable BDF1 including legacy checkpoint controls")
+{
+    const C::Json input{{"time", {{"method", "ditr"}, {"steady", true}, {"ditr", {{"confirmations", 1}, {"iterations", 3}}}}},
+                        {"defaults", {{"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}}}};
+    const auto steady = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    CHECK(steady.Time().method == "bdf1");
+    CHECK(steady.Time().ditr.confirmations == 0);
+    CHECK_FALSE(steady.Time().ditr.iterations.has_value());
+    CHECK(steady.Provenance().at("/time/ditr/confirmations") == "BDF1 steady limit");
+    CHECK(steady.Provenance().at("/time/ditr/iterations") == "BDF1 steady limit");
+    auto replayInput = input;
+    replayInput["time"] = steady.Root().at("time");
+    CHECK(C::SimulationConfig::Resolve(replayInput, mpi.size).Root() == steady.Root());
+    const auto restore = C::SimulationConfig::ResolveCollective({{"restart", {{"defaultPolicy", "fromCheckpoint"}}}}, mpi.comm);
+    auto old = steady.Root();
+    old["time"]["ditr"]["confirmations"] = 1;
+    CHECK(restore.WithCheckpointConfiguration(old, mpi.size).Root().at("time") == steady.Root().at("time"));
+    old["time"]["steady"] = false;
+    CHECK_THROWS(restore.WithCheckpointConfiguration(old, mpi.size));
+    replayInput["time"] = old["time"];
+    CHECK_THROWS(C::SimulationConfig::Resolve(replayInput, mpi.size));
+
+    const auto path = SharedTemporaryPath("cauchy-steady-ditr-") + ".h5";
+    C::Simulation original(steady, mpi.comm, SteeringMesh);
+    REQUIRE(original.Advance(.001).accepted);
+    original.WriteCheckpoint(path);
+    const auto resolved = C::Simulation::ResolveRestartConfiguration(restore, path, mpi.comm);
+    CHECK(resolved.Root().at("time") == steady.Root().at("time"));
+    C::Simulation replay(resolved, mpi.comm, SteeringMesh);
+    replay.ReadCheckpoint(path);
+    CHECK(replay.Step() == original.Step());
+    CHECK(replay.GetDomain(0).Steady());
+    CHECK(Integral(replay.GetDomain(0)) == Integral(original.GetDomain(0)));
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+        CHECK(std::filesystem::remove(path));
 }
 TEST_CASE("Periodic ACM physical step transports velocity and preserves the pressure gauge")
 {

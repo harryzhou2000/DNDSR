@@ -392,9 +392,13 @@ their rows together. Standalone solvers use `CorrectOnce` or `ApplyCycle`.
 [Rank-local correction](CauchyImplicit.md#multidomain-correction)
 collects both updating and held domains for each slot. Identity rows keep
 held means fixed while their donors remain available. The endpoint consumes
-the intermediate rate from this iteration. With
-`stageFrozen` coupling both stage packets remain fixed. With
-`nonlinearIteration` the policy posts a separate refresh for each slot.
+the intermediate rate from this iteration. On every nonlinear update the
+policy posts a separate refresh for each slot. Before the first rate,
+`StageCoordinator::PrepareTrial` includes donor changes in its timestep
+vote. The simulation primes changed trial inputs before
+`PublishInitialRates`. Unchanged inputs reuse the accepted trace. An exact
+internal resume retains its stored rate and a moving IBM step uses the
+mapped, checked old-support rate.
 [DITR storage and rate evaluation](DITR.md#ownership-and-execution-contract)
 · [Stage bindings](../../src/Cauchy/Core/Domain_ImplicitStep.cpp)
 · [Policy ordering](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
@@ -494,17 +498,22 @@ borrow a compute lane and the station fields. They have no transfer bindings.
 flowchart TD
     A["group.RefreshInterfaces for the current slot"] --> M{"Coupling policy"}
     M -->|no interfaces| N["Continue local domain solve"]
-    M -->|stageFrozen| F["Reuse predictor/refined stage packet prepared by Simulation"]
-    M -->|nonlinearIteration| P["PrepareInterface on local donors<br/>InterfaceCoupling::BeginValueRefresh"]
+    M -->|nonlinearIteration| P["PrepareDonors on outgoing slots<br/>InterfaceCoupling::BeginValueRefresh"]
     P --> D["Sample donor fields and transfer results<br/>retain completion event and receiver rows"]
-    D --> B["Domain::SetEvaluationDependency on receivers"]
+    D -->|checked| V["Controller validates all packets and agrees publication"]
+    V --> B["Domain::SetEvaluationDependency on receivers"]
+    D -->|unchecked| B
     B --> O["Finest FV evaluation can submit interface-independent auxiliary work"]
     O --> W["OperatorSchedule::PublishAfter waits on the receiver event<br/>complete publication, then bind packet"]
-    F & W --> C["Boundary-consuming spatial or correction operators"]
+    W --> C["Boundary-consuming spatial or correction operators"]
     C --> End["group.FinishInterfaces at the policy boundary"]
 ```
 
-The controller supplies one donor refresh per configured round. Nested calls
+The controller supplies one donor refresh per nonlinear update. In checked
+mode every control rank completes and validates staging before a common
+vote. A failed vote discards the staging generation on every rank. With
+checks off, receiver callbacks publish locally after completion. Both
+paths preserve the previous accepted packet until commit. Nested calls
 on the finest level acquire the published dependency. DITR keeps separate
 intermediate and endpoint packets. The reconstruction state retains each
 domain's mean and coefficient bindings. The spatial controller orders

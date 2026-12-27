@@ -58,6 +58,7 @@ namespace DNDS::Cauchy
         uint64_t appliedStep = 0;
         index appliedStage = -1;
         index appliedIteration = -1;
+        Json products;
 
         Json ToJson() const;
     };
@@ -100,7 +101,7 @@ namespace DNDS::Cauchy
         void RecordUpdateLocked(ControlUpdateRecord record);
         void TransitionUpdateLocked(uint64_t revision, const std::string &kind,
                                     const std::string &state, const std::string &message,
-                                    uint64_t step, index stage, index iteration);
+                                    uint64_t step, index stage, index iteration, Json products = {});
 
     public:
         static constexpr size_t HistoryCapacity = 256;
@@ -150,7 +151,7 @@ namespace DNDS::Cauchy
                                  uint64_t step, index stage, index iteration);
         void RecordRejectedConfig(uint64_t revision, const std::string &reason,
                                   uint64_t step, index stage, index iteration);
-        void RecordAppliedSnapshot(uint64_t id, uint64_t step, index stage, index iteration);
+        void RecordAppliedSnapshot(uint64_t id, uint64_t step, index stage, index iteration, Json products);
         void RecordStopApplied(uint64_t step, index stage, index iteration,
                                const std::string &boundaryName);
 

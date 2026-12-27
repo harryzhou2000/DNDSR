@@ -13,6 +13,8 @@
 #include <atomic>
 #include <chrono>
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
@@ -1305,6 +1307,235 @@ TEST_CASE("ACM defaults select relative pressure, velocity and continuity and al
     CHECK_THROWS(resolve());
 }
 
+TEST_CASE("An outgoing interface leaves other domains' warm sweeps and accepted means unchanged")
+{
+    for (const std::string method : {"ssprk3", "bdf1", "ditr"})
+    {
+        CAPTURE(method);
+        auto input = C::Json::parse(R"({
+          "domains":[{"name":"donor"},{"name":"rec"},{"name":"isolated"}],
+          "defaults":{"mesh":{"dimension":3},"initialPrimitive":[1,0.1,0.2,0.03,1],
+             "numerics":{"reconstruction":"variational","flux":"rusanov","limiter":"none","positivity":false,
+                         "reconstructionIterations":1,"reconstructionTolerance":0,"cfv":{"maxOrder":2,"intOrder":3}},
+             "implicit":{"iterations":3,"minIterations":3,"rejectUnconvergedStages":false,"requireConvergedReconstruction":false},
+             "boundaries":{"7":{"kind":"slipWall"},"8":{"kind":"slipWall"}}},
+          "linearCoupling":"perDomain"})");
+        input["time"]["method"] = method;
+        input["defaults"]["execution"]["overlap"] = method != "bdf1";
+        const auto factory = [](I, const auto &, const auto &comm)
+        { return CFVTest::CartesianHexes(comm, 4, true); };
+        C::Simulation reference(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+        input["domains"][1]["overrides"]["boundaries"]["7"] = {{"kind", "interface"}};
+        input["interfaces"] = C::Json::array({{{"donor", "donor"}, {"receiver", "rec"}, {"donorZone", 7}, {"receiverZone", 7}, {"maxGap", .01}}});
+        if (method == "ssprk3")
+            input["interfaces"][0]["refreshCadence"] = "stageFrozen";
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        CHECK(config.Domains()[0].settings.interfaceDonor);
+        CHECK_FALSE(config.Domains()[1].settings.interfaceDonor);
+        CHECK_FALSE(config.Domains()[2].settings.interfaceDonor);
+        C::Simulation connected(config, mpi.comm, factory);
+        const auto compare = [&]
+        {
+            const auto &a = reference.GetDomain(2), &b = connected.GetDomain(2);
+            CHECK(Values(a) == Values(b));
+            const auto left = a.CaptureStateSnapshot(true), right = b.CaptureStateSnapshot(true);
+            REQUIRE(left.Reconstruction());
+            REQUIRE(right.Reconstruction());
+            const auto &l = left.Reconstruction()->CoupledField().Owned();
+            const auto &r = right.Reconstruction()->CoupledField().Owned();
+            // A redundant sweep writes even if its update happens to be zero.
+            CHECK(l.Version() == r.Version());
+            const auto x = l.Read(), y = r.Read();
+            for (I i = 0; i < l.RowCount(); ++i)
+                for (I j = 0; j < l.Layout().Width(); ++j)
+                    CHECK(x.View()(i, j) == y.View()(i, j));
+        };
+        compare();
+        REQUIRE(reference.Advance(1e-4).accepted);
+        REQUIRE(connected.Advance(1e-4).accepted);
+        compare();
+    }
+}
+
+TEST_CASE("Sampling rejects another state binding before the first halo write")
+{
+    for (bool checked : {false, true})
+    {
+        CAPTURE(checked);
+        C::DomainSettings settings;
+        settings.numerics.reconstruction = "constant";
+        settings.numerics.cfv.maxOrder = 1;
+        settings.execution.haloFreshnessChecks = checked;
+        // Keep recoverable admission for this in-process negative test.
+        // An unchecked transfer failure terminates the communicator.
+        settings.implicit.collectiveChecks = true;
+        const auto equation = C::EquationSystem::Resolve(settings.equation);
+        C::FiniteVolume fv(CauchyTest::PeriodicQuads(mpi, 4), settings, equation);
+        auto a = fv.Metrics().BuildField(5), b = fv.Metrics().BuildField(5);
+        const auto fill = [](auto &field, double value)
+        {
+            auto write = field.Write();
+            for (I i = 0; i < field.RowCount(); ++i)
+                for (int j = 0; j < 5; ++j)
+                    write.View()(i, j) = value;
+        };
+        fill(a.Owned(), 1.);
+        fill(b.Owned(), 2.);
+        fill(a.Ghost(), -101.);
+        fill(b.Ghost(), -102.);
+        auto first = C::EquationDofs::Coupled(equation.Schema(), a);
+        auto second = C::EquationDofs::Coupled(equation.Schema(), b);
+        auto reconstruction = fv.BuildReconstructionState(first);
+        auto work = fv.BuildWorkspace(second);
+        const auto va = a.Ghost().Version(), vb = b.Ghost().Version();
+        R::EagerEngine engine;
+        const auto compute = engine.CreateCPUStream(), exchange = engine.CreateCPUStream();
+        CHECK_THROWS(fv.RefreshSamplingInputs(second, *reconstruction, *work, engine, compute, exchange));
+        CHECK(a.Ghost().Version() == va);
+        CHECK(b.Ghost().Version() == vb);
+    }
+}
+
+TEST_CASE("Checked interface publication rejects the whole packet batch then admits a retry")
+{
+    if (mpi.size < 2)
+        return;
+    // Any additional ranks have no local FV consumer, but must join admission.
+    auto input = C::Json::parse(R"({
+       "domains":[{"name":"donor","ranks":[0]},{"name":"rec","ranks":[1]}],
+       "defaults":{"mesh":{"dimension":3},"initialPrimitive":[1,0.1,0.2,0.03,1],
+          "execution":{"transferPreflight":"collective"},"implicit":{"collectiveChecks":true},
+          "boundaries":{"7":{"kind":"interface"},"8":{"kind":"slipWall"}}},
+       "interfaces":[{"donor":"donor","receiver":"rec","donorZone":7,"receiverZone":7,"maxGap":0.01},
+                     {"donor":"rec","receiver":"donor","donorZone":7,"receiverZone":7,"maxGap":0.01}]})");
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation simulation(config, mpi.comm, [](I, const auto &, const auto &group)
+                             { return CFVTest::CartesianHexes(group, 4, true); });
+    std::vector<std::optional<C::FiniteVolume>> local(2);
+    for (const auto id : simulation.Placement().LocalDomains())
+        local[id] = simulation.GetDomain(id).Discretization();
+    C::InterfaceCoupling coupling(config, simulation.Placement().ControlContext(), local);
+    for (int round = 0; round < 3; ++round)
+    {
+        std::vector<C::InterfaceDomainInput> donors(2);
+        for (const auto id : simulation.Placement().LocalDomains())
+        {
+            auto values = simulation.GetDomain(id).Dofs().Clone();
+            auto reconstruction = local[id]->BuildReconstructionState(values);
+            auto work = local[id]->BuildWorkspace(values);
+            {
+                auto write = values.CoupledField().Owned().Write();
+                for (I i = 0; i < write.View().RowCount(); ++i)
+                    write.View()(i, 0) = id == 0 && round == 1 ? -1. : 1.;
+            }
+            donors[id].values = local[id]->PublishInterfaceDonor(values, *reconstruction, *work, false);
+        }
+        C::StateEpoch epoch;
+        epoch.couplingIteration = round;
+        // Round 1 fails only on rank 1. A handle retained by rank 0
+        // must still remain unpublished, despite its valid local samples.
+        const auto receiver = mpi.rank == 0 ? 0 : 1;
+        const auto previous = coupling.Inputs(receiver);
+        auto batch = round ? coupling.BeginValueRefresh(donors, 0., epoch) : coupling.BeginRefresh(donors, 0., epoch);
+        const auto pending = batch.PendingInputs(receiver);
+        if (round == 1)
+        {
+            CHECK_THROWS(batch.Complete());
+            CHECK_THROWS(batch.Inputs(receiver));
+            CHECK_THROWS(batch.PendingInputs(receiver));
+        }
+        else
+            REQUIRE_NOTHROW(batch.Complete());
+        CHECK(batch.Finished());
+        if (local[receiver])
+        {
+            const auto current = coupling.Inputs(receiver);
+            REQUIRE(pending);
+            CHECK(pending->IsPublished() == (round != 1));
+            REQUIRE(current);
+            if (round == 1)
+                CHECK(current->SamePublication(*previous));
+            CHECK(current->Epoch().couplingIteration == (round == 2 ? 2 : 0));
+        }
+        const auto counters = coupling.Diagnostics();
+        CHECK(counters.launches == counters.retirements);
+    }
+}
+
+TEST_CASE("Prepared SA DES exports the actual shield from a donor with or without incoming rows")
+{
+    if (mpi.size != 1)
+        return; // Compare against local donor addresses. Distributed transport has its own fitted test.
+    for (bool bidirectional : {false, true})
+    {
+        CAPTURE(bidirectional);
+        auto input = C::Json::parse(R"({
+          "domains":[{"name":"donor"},{"name":"rec"}],
+          "defaults":{"mesh":{"dimension":3},"initialPrimitive":[1,0.1,0.2,0.03,1],
+           "equation":{"transport":"NewtonianFourier","viscosityModel":"constant","viscosity":0.001,
+            "rans":{"model":"SA","viscosityReference":0.001,"desScale":0.65}},
+           "initialRANS":{"rhoNuTilde":0.1},
+           "numerics":{"faceFallback":false,"reconstruction":"gradient","limiter":"Barth","ransCellCenterViscosity":true,
+            "viscousGradient":"polynomial","cfv":{"maxOrder":1,"intOrder":3},
+            "riemann":{"dissipationMode":"DES","dissipationCoefficient":0.2},"ransState":{"referenceConservative":{"rhoNuTilde":0.1}}},
+           "boundaries":{"7":{"kind":"interface"},"8":{"kind":"noSlipWall"}}},
+          "interfaces":[{"donor":"donor","receiver":"rec","donorZone":7,"receiverZone":7,"maxGap":0.01}]})");
+        // The direct P1 donor supplies its cell diagnostic. A variational
+        // receiver requests both the center and face quadrature sections.
+        auto &receiver = input["domains"][1]["overrides"];
+        receiver["numerics"] = {{"reconstruction", "variational"}, {"limiter", "none"}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}, {"SORInstead", false}}}};
+        if (bidirectional)
+            input["interfaces"].push_back({{"donor", "rec"}, {"receiver", "donor"}, {"donorZone", 7}, {"receiverZone", 7}, {"maxGap", .01}});
+        else
+            input["domains"][0]["overrides"]["boundaries"]["7"] = {{"kind", "slipWall"}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation simulation(config, mpi.comm, [](I, const auto &, const auto &group)
+                                 { return CFVTest::CartesianHexes(group, 4, true); });
+        std::vector<std::optional<C::FiniteVolume>> local(2);
+        std::vector<C::InterfaceDomainInput> donors(2);
+        for (I i = 0; i < 2; ++i)
+        {
+            local[i] = simulation.GetDomain(i).Discretization();
+            auto state = simulation.GetDomain(i).Dofs().NumericAlias();
+            donors[i].values = local[i]->PublishInterfaceDonor(state, *local[i]->BuildReconstructionState(state), *local[i]->BuildWorkspace(state), false);
+        }
+        C::InterfaceCoupling coupling(config, simulation.Placement().ControlContext(), local);
+        coupling.Refresh(donors, 0, {});
+        auto &fv = *local[0];
+        auto state = simulation.GetDomain(0).Dofs().NumericAlias();
+        auto rec = fv.BuildReconstructionState(state);
+        auto work = fv.BuildWorkspace(state);
+        if (bidirectional)
+            fv.SetBoundaryInputs(*work, *coupling.Inputs(0));
+        R::EagerEngine engine;
+        const auto compute = engine.CreateCPUStream();
+        auto aux = fv.BuildAuxiliaryValues(fv.CompleteRHSAuxiliaryRequest({}));
+        auto residual = C::EquationDofOperations::NewVector(state);
+        fv.Evaluate(state, residual, *rec, *work, aux, engine, compute, 0.);
+        donors[0].values = fv.PublishInterfaceDonor(state, *rec, *work, true);
+        coupling.Refresh(donors, 0, {});
+        const auto packet = coupling.Inputs(1);
+        REQUIRE(packet);
+        const auto actual = aux.cellTurbulentViscosity->Read();
+        for (bool center : {true, false})
+        {
+            const auto shield = packet->InterfaceShield(!center)->Read();
+            I rows = 0, different = 0;
+            for (const auto &r : coupling.DonorRows())
+                if (r.donor == 0 && r.center == center)
+                {
+                    const double expected = actual.View()(r.donorOwnedCell, 1);
+                    CHECK(shield.View()(r.packetRow, 0) == expected);
+                    different += expected != 1.;
+                    ++rows;
+                }
+            CHECK(rows > 0);
+            if (!bidirectional)
+                CHECK(different > 0); // Nontrivial scale on the slip patch.
+        }
+    }
+}
+
 TEST_CASE("Automatic linear coupling preserves explicit choices and requires a compatible interface")
 {
     auto input = MovingACMInput();
@@ -1322,9 +1553,22 @@ TEST_CASE("Automatic linear coupling preserves explicit choices and requires a c
         auto frozen = input;
         for (auto &edge : frozen["interfaces"])
             edge["refreshCadence"] = "stageFrozen";
-        CHECK_FALSE(resolve(frozen).RankLocalLinear());
-        frozen["linearCoupling"] = "rankLocal";
-        CHECK_THROWS(resolve(frozen));
+        for (const auto *policy : {"auto", "rankLocal", "perDomain"})
+        {
+            frozen["linearCoupling"] = policy;
+            CHECK_THROWS_WITH_AS(resolve(frozen), doctest::Contains("outer -> disk"), std::exception);
+        }
+        auto omitted = input;
+        for (auto &edge : omitted["interfaces"])
+            edge.erase("refreshCadence");
+        const auto tight = resolve(omitted);
+        REQUIRE(tight.RankLocalLinear());
+        CHECK(tight.Root().at("interfaces").at(0).at("refreshCadence") == "nonlinearIteration");
+        auto legacy = tight.Root();
+        for (auto &edge : legacy["interfaces"])
+            edge["refreshCadence"] = "stageFrozen";
+        CHECK_THROWS_WITH_AS(C::CheckpointMetadata::ConfigurationSelected(legacy, tight.Root()), doctest::Contains("outer -> disk"), std::exception);
+        CHECK(C::CheckpointMetadata::ConfigurationSelected(legacy, tight.Root(), false, C::CheckpointLoadMode::MeansOnly));
         auto incompatible = input;
         incompatible["domains"][0]["overrides"]["implicit"]["linear"]["iterations"] = 1;
         for (const auto *coupling : {"auto", "rankLocal", "perDomain"})
@@ -1521,8 +1765,7 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
             auto &implicit = input["defaults"]["implicit"];
             implicit["requireConvergedReconstruction"] = false;
             implicit["multigrid"] = {{"levels", 1}, {"coarseSmooth", 1}};
-            for (auto &connection : input["interfaces"])
-                connection["refreshCadence"] = "stageFrozen";
+            input["linearCoupling"] = "perDomain";
         };
         const auto wallFreeRANS = [&](bool sst)
         {
@@ -1547,7 +1790,7 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
             input["domains"][0]["overrides"]["boundaries"]["102"]["state"] = field(-2., false);
             input["domains"][1]["overrides"]["initialState"] = field(-1.99, true);
         };
-        SUBCASE("modal P2 with one coarse level and frozen stage packets") { modalWithCoarseLevel(); }
+        SUBCASE("modal P2 with one coarse level and refreshed packets") { modalWithCoarseLevel(); }
         SUBCASE("SA modal with one coarse level on a wall-free moving patch")
         {
             wallFreeRANS(false);
@@ -1651,12 +1894,12 @@ TEST_CASE("Moving ACM disk shares one pressure shift across a closed interface")
     CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
     input["defaults"]["execution"]["device"] = "cpu";
     SUBCASE("BDF with refreshed packets") {}
-    SUBCASE("DITR with stage-frozen packets")
+    SUBCASE("DITR with default per-update refresh")
     {
         input["time"]["method"] = "ditr";
         input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
         for (auto &edge : input["interfaces"])
-            edge["refreshCadence"] = "stageFrozen";
+            edge.erase("refreshCadence");
     }
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Simulation original(config, mpi.comm, factory);
@@ -1787,7 +2030,9 @@ TEST_CASE("CFL and positivity use one placement schedule and preserve domain rep
             }
             std::vector<C::PhysicalStepLimit> limits;
             const auto &time = config.Time();
-            const auto first = run.SelectPhysicalStep(time, limits);
+            double hardDt = 0;
+            const auto first = run.SelectPhysicalStep(time, limits, std::ref(hardDt));
+            CHECK(first == hardDt);
             auto dt = time.dt;
             for (I id = 0; id < count; ++id)
                 if (run.Local(id))
@@ -2989,15 +3234,14 @@ TEST_CASE("Split flow and SA fields cross a rotating interface as one equation p
             }
         }
 }
-TEST_CASE("A rejected frozen interface step hides invalidated donor addresses after redistribution")
+TEST_CASE("A rejected implicit interface step hides invalidated donor addresses after redistribution")
 {
     auto input = MovingACMInput();
     // Both meshes span every rank, including in the two-rank test.
     const auto groups = Domains(false);
     for (size_t d = 0; d < 2; ++d)
         input["domains"][d]["ranks"] = groups[d]["ranks"];
-    for (auto &edge : input["interfaces"])
-        edge["refreshCadence"] = "stageFrozen";
+    input["linearCoupling"] = "perDomain";
     input["defaults"]["execution"]["redistributionSetup"] = "migrate";
     auto &controls = input["defaults"]["implicit"];
     controls["iterations"] = 2;
@@ -3061,7 +3305,7 @@ TEST_CASE("A rejected frozen interface step hides invalidated donor addresses af
     CHECK(donorCount() == initial);
 }
 
-TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinear cadence")
+TEST_CASE("Coupled redistribution preserves tight implicit updates with default or explicit cadence")
 {
     const auto snapshot = [](const C::Simulation &simulation)
     {
@@ -3100,10 +3344,10 @@ TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinea
         return all;
     };
     for (const std::string method : {"bdf1", "ditr"})
-        for (const std::string cadence : {"stageFrozen", "nonlinearIteration"})
+        for (const bool explicitCadence : {false, true})
         {
             INFO(method);
-            INFO(cadence);
+            CAPTURE(explicitCadence);
             auto input = MovingACMInput();
             input["time"]["method"] = method;
             input["defaults"]["implicit"]["minIterations"] = 3;
@@ -3112,13 +3356,15 @@ TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinea
             input["defaults"]["execution"]["redistributionSetup"] = "migrate";
             // Rebuild and import can share a controller even when their
             // memberships and the number of halo rounds differ.
-            if (method == "ditr" && cadence == "stageFrozen")
+            if (method == "ditr" && !explicitCadence)
             {
                 input["domains"][0]["overrides"]["execution"]["redistributionSetup"] = "rebuild";
                 input["output"]["statistics"] = {{"enabled", true}, {"method", "cumulative"}, {"boundary", false}};
             }
-            for (auto &connection : input["interfaces"])
-                connection["refreshCadence"] = cadence;
+            input["linearCoupling"] = "perDomain";
+            if (!explicitCadence)
+                for (auto &connection : input["interfaces"])
+                    connection.erase("refreshCadence");
             const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
             const auto factory = [](I d, const auto &, const auto &domainMPI)
             { return CauchyTest::VortexPatch(domainMPI, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };

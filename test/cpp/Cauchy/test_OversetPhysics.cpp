@@ -3,6 +3,12 @@
 #include "StaticOversetFixture.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "CFV/Plans/WallDistanceSamples.hpp"
+#ifdef DNDS_USE_CANTERA
+#    include "Cauchy/Operators/Source/ChemicalSource.hpp"
+#    include "../CFV/ReconstructionFixture.hpp"
+#endif
+#include <filesystem>
+#include <unistd.h>
 
 namespace
 {
@@ -189,6 +195,136 @@ namespace
     }
 }
 
+TEST_CASE("Fitted SST center quadrature uses numerical parent centers on both sides of the halo")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = PhysicsInput(mpi.size, true, "KOmegaSST", 2, "none");
+    auto &num = input["defaults"]["numerics"];
+    num["resolvedCellOmega"] = true;
+    num["cellCenterWallDistanceForQuadrature"] = true;
+    num["firstLayerCenterWallDistance"] = true;
+    num["firstLayerWallDistanceMethod"] = "halfMaxNodal";
+    C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    const auto &metrics = sim.GetDomain(0).Discretization().Metrics();
+    const auto distances = metrics.WallDistance()->AcquireRead();
+    const auto d = distances.HostView();
+    const auto read = metrics.AcquireRead();
+    std::array<T::I, 3> observed{};
+    read.VisitTyped([&](const auto &view)
+                    {
+        if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, DNDS::CFV::FiniteVolumeHostView>)
+        {
+            const auto topology = view.NumericalTopology();
+            for (T::I face = 0; face < view.mesh.ownedFaces; ++face)
+            {
+                const auto parents = topology.FaceCells(face);
+                const auto slot = topology.ActiveParentSlot(face);
+                if (slot < 0) continue;
+                const double lo = d.cells(parents[slot], 0);
+                double expected = lo;
+                if (parents[1 - slot] == DNDS::UnInitIndex)
+                    ++observed[0];
+                else
+                {
+                    const double hi = d.cells(parents[1 - slot], 0);
+                    expected = d.Covered(lo) && d.Covered(hi) ? .5 * (lo + hi) : DNDS::veryLargeReal;
+                    observed[1] += d.Covered(expected);
+                    observed[2] += d.Covered(lo) != d.Covered(hi);
+                }
+                CHECK(d.faces.RowSize(face) > 1);
+                for (T::I q = 0; q < d.faces.RowSize(face); ++q)
+                    CHECK(d.faces(face, q) == expected);
+            }
+        } });
+    MPI_Allreduce(MPI_IN_PLACE, observed.data(), 3, MPI_INT64_T, MPI_SUM, mpi.comm);
+    for (auto count : observed)
+        CHECK(count > 0);
+}
+
+TEST_CASE("Moving fitted SA replay keeps the interval-origin wall field through the next accepted step")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = PhysicsInput(mpi.size, false, "SA", 1, "none");
+    // A replay can change cuts. Keep the linear iteration independent of
+    // rank-local factorization order so we isolate wall and flow differences.
+    input["defaults"]["implicit"]["linear"]["method"] = "jacobi";
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation original(config, mpi.comm, T::Geometry);
+    int pid = getpid();
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto path = (std::filesystem::temp_directory_path() / ("cauchy-rans-overset-" + std::to_string(pid) + ".h5")).string();
+    const auto sample = [&](C::Simulation &sim)
+    {
+        const auto &bg = sim.GetDomain(0);
+        const auto &metrics = bg.Discretization().Metrics();
+        const auto wall = metrics.WallDistance()->AcquireRead();
+        const auto d = wall.HostView();
+        const auto state = bg.Dofs().CoupledField().Owned().Read();
+        using Sample = std::array<double, 9>;
+        std::vector<Sample> local;
+        for (T::I i = 0; i < bg.Dofs().Space().OwnedRows(); ++i)
+        {
+            const auto x = metrics.GetCellCent(i);
+            auto &row = local.emplace_back();
+            row[0] = x[0];
+            row[1] = x[1];
+            row[2] = d.cellMean(i, 0);
+            for (int k = 0; k < 6; ++k)
+                row[k + 3] = state.View()(i, k);
+        }
+        // Small fixture oracle keyed by exact physical center across recuts.
+        const int bytes = int(local.size() * sizeof(Sample));
+        std::vector<int> counts(mpi.size), offsets(mpi.size);
+        MPI_Allgather(&bytes, 1, MPI_INT, counts.data(), 1, MPI_INT, mpi.comm);
+        std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+        std::vector<Sample> result((offsets.back() + counts.back()) / sizeof(Sample));
+        MPI_Allgatherv(local.data(), bytes, MPI_BYTE, result.data(), counts.data(), offsets.data(), MPI_BYTE, mpi.comm);
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    for (double time : {0., .003, .005})
+    {
+        CAPTURE(time);
+        if (time > original.Time())
+            REQUIRE(original.Advance(time - original.Time(), time).accepted);
+        original.WriteCheckpoint(path, true);
+        const auto resolved = C::Simulation::ResolveRestartConfiguration(config, path, mpi.comm);
+        C::Simulation replay(resolved, mpi.comm, C::Simulation::RestartGeometryFactory(resolved, path, mpi.comm, T::Geometry));
+        replay.ReadCheckpoint(path);
+        CHECK(replay.OversetCheckpoint() == original.OversetCheckpoint());
+        for (int advance : {0, 1})
+        {
+            if (advance)
+            {
+                REQUIRE(original.Advance(.001).accepted);
+                REQUIRE(replay.Advance(.001).accepted);
+            }
+            const auto a = sample(original), b = sample(replay);
+            REQUIRE(a.size() == b.size());
+            T::I covered = 0;
+            double maxDifference = 0;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                covered += a[i][2] < DNDS::veryLargeReal;
+                for (size_t j = 0; j < 3; ++j)
+                    CHECK(a[i][j] == b[i][j]);
+                for (size_t j = 3; j < a[i].size(); ++j)
+                {
+                    const double difference = std::abs(a[i][j] - b[i][j]);
+                    CHECK(std::isfinite(difference));
+                    maxDifference = std::max(maxDifference, difference);
+                }
+            }
+            CHECK(covered > 0);
+            CHECK(maxDifference <= (advance ? 5.e-12 : 0.));
+        }
+    }
+    if (!mpi.rank)
+        std::filesystem::remove(path);
+}
+
 TEST_CASE("Fitted CPU DITR uses the common VR and LVR families through motion and refinement")
 {
     DNDS::MPIInfo mpi;
@@ -291,6 +427,138 @@ TEST_CASE("Fitted CPU DITR transfers DES shielding on center and quadrature rout
 }
 
 #ifdef DNDS_USE_CANTERA
+TEST_CASE("DITR U2R2 takes its initial interface rate from the post-chemistry trial")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    constexpr double dt = .002;
+    const auto factory = [](T::I d, const auto &, const auto &group)
+    {
+        auto mesh = CFVTest::CartesianHexes(group, 3, true);
+        // Zone 8 is y = 0. Turn the second patch over so the two outward
+        // normals are opposite, with pressure driving y momentum.
+        if (d)
+            mesh->TransformCoords([](const T::G::tPoint &p) -> T::G::tPoint
+                                  { return {p[0], -p[1], 1 - p[2]}; });
+        return mesh;
+    };
+    for (const std::string coupling : {"rankLocal", "perDomain"})
+        for (bool split : {false, true})
+        {
+            if (split && mpi.size < 2)
+                continue;
+            CAPTURE(coupling);
+            CAPTURE(split);
+            auto input = C::Json::parse(R"({
+              "domains":[{"name":"left","overrides":{"initialTemperature":1.6}},
+                         {"name":"right","overrides":{"initialTemperature":1.62}}],
+              "interfaces":[{"donor":"left","receiver":"right","donorZone":8,"receiverZone":8,"maxGap":0.01},
+                            {"donor":"right","receiver":"left","donorZone":8,"receiverZone":8,"maxGap":0.01}],
+              "defaults":{
+                "mesh":{"dimension":3},"initialPrimitive":[1,0,0,0,1],
+                "initialMassFractions":{"H2":0.03,"O2":0.2,"H":0.0001},
+                "equation":{"eos":"idealGasMixture","source":"chemical",
+                            "mixture":{"mechanismFile":"h2o2.yaml","U0":1000,"T0":1000,"L0":0.1}},
+                "numerics":{"reconstruction":"gradient","flux":"rusanov","limiter":"none","positivity":true,"faceFallback":false},
+                "implicit":{"iterations":50,"minIterations":4,"diagonal":"block","jacobianAction":"assembled",
+                            "residualComponents":["rhov"],"relativeTolerance":1e-7,
+                            "rejectUnconvergedStages":true,"linear":{"method":"ilu","iterations":2,"stopping":"fixedCount"}},
+                "boundaries":{"7":{"kind":"slipWall"},"8":{"kind":"interface"}}},
+              "time":{"method":"ditr","ditr":{"variant":"U2R2","fraction":0.55},"sourceSplitting":"strang",
+                      "exactReconstructionRollback":true}
+            })");
+            input["linearCoupling"] = coupling;
+            if (split)
+            {
+                input["domains"][0]["ranks"] = {0};
+                input["domains"][1]["ranks"] = {mpi.size - 1};
+            }
+            const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation trial(config, mpi.comm, factory);
+            const auto initial = trial.GetInterfaceDiagnostics();
+            const auto chemistry = C::PhysicsResources::Resolve(config.Domains()[0].settings.equation);
+            const auto react = [&](const C::Domain &domain)
+            {
+                auto post = domain.Dofs().Clone();
+                C::AdvanceChemicalSource(chemistry.equation, domain.Dofs(), post, chemistry.workers->Acquire(),
+                                         .5 * dt, config.Time().reactor);
+                return post;
+            };
+
+            // Build the oracle only after the first half reaction. Its
+            // ordinary initial binding cannot see any pre-reaction values.
+            // Each patch starts uniform, but the two patches differ.
+            auto &defaults = input["defaults"];
+            defaults.erase("initialPrimitive");
+            defaults.erase("initialMassFractions");
+            defaults["equation"]["source"] = "none";
+            input["time"]["sourceSplitting"] = "coupled";
+            for (int d : {0, 1})
+            {
+                std::vector<double> values(chemistry.equation.Schema().LogicalComponents().size());
+                const int owner = config.Domains()[d].placement.ranks.front();
+                if (mpi.rank == owner)
+                {
+                    const auto &domain = trial.GetDomain(d);
+                    const auto post = react(domain);
+                    const auto read = post.CoupledField().Owned().Read();
+                    const auto original = domain.Dofs().CoupledField().Owned().Read();
+                    for (T::I j = 0; j < T::I(values.size()); ++j)
+                        values[j] = read.View()(0, j);
+                    CHECK(std::abs(values[5] - original.View()(0, 5)) > 1.e-9);
+                }
+                MPI_Bcast(values.data(), int(values.size()), MPI_DOUBLE, owner, mpi.comm);
+                auto &settings = input["domains"][d]["overrides"];
+                settings.erase("initialTemperature");
+                settings["initialState"] = {{"type", "cons"}, {"state", values}};
+            }
+            C::Simulation oracle(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+            if (split)
+            {
+                // Reject an intentionally under-iterated trial at another
+                // dt. A retry at the same clock needs fresh half-step values.
+                std::vector<C::ImplicitSettings> normal;
+                for (const auto &domain : config.Domains())
+                    normal.push_back(domain.settings.implicit);
+                auto strict = normal;
+                for (auto &controls : strict)
+                {
+                    controls.iterations = controls.minIterations = 1;
+                    controls.absoluteTolerance = controls.relativeTolerance = 1.e-25;
+                }
+                trial.ApplyLiveImplicitSettings(strict);
+                REQUIRE_FALSE(trial.Advance(.75 * dt).accepted);
+                CHECK(trial.Time() == 0.);
+                trial.ApplyLiveImplicitSettings(normal);
+            }
+            const auto before = trial.GetInterfaceDiagnostics();
+            const auto actualStep = trial.Advance(dt);
+            REQUIRE_MESSAGE(actualStep.accepted, actualStep.reason);
+            const auto oracleStep = oracle.Advance(dt);
+            REQUIRE_MESSAGE(oracleStep.accepted, oracleStep.reason);
+            const auto after = trial.GetInterfaceDiagnostics(), reference = oracle.GetInterfaceDiagnostics();
+            // Exactly one extra mean predictor + prepared trace pair on
+            // source-modified inputs. The transport-only initial packet is valid.
+            CHECK(after.launches - before.launches == reference.launches);
+            CHECK(after.launches == after.retirements);
+            CHECK(initial.queryPoints > 0);
+            double peakMomentum = 0;
+            for (const auto id : trial.Placement().LocalDomains())
+            {
+                const auto expected = react(oracle.GetDomain(id));
+                const auto want = expected.CoupledField().Owned().Read();
+                const auto got = trial.GetDomain(id).Dofs().CoupledField().Owned().Read();
+                for (T::I i = 0; i < expected.Space().OwnedRows(); ++i)
+                {
+                    peakMomentum = std::max(peakMomentum, std::abs(want.View()(i, 2)));
+                    for (T::I j = 0; j < expected.ComponentNumber(); ++j)
+                        CHECK(std::abs(want.View()(i, j) - got.View()(i, j)) <= 3.e-10 * std::max(1., std::abs(want.View()(i, j))));
+                }
+            }
+            CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(peakMomentum, mpi.comm) > 1.e-7);
+        }
+}
+
 TEST_CASE("Fitted CPU DITR transfers reacting mixture means with and without turbulence")
 {
     DNDS::MPIInfo mpi;

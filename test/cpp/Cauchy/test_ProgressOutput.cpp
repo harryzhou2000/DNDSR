@@ -7,6 +7,7 @@
 #include "Cauchy/IO/OutputQueueState.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -162,7 +163,7 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
         progress.iteration = 1; // filtered by the interval
         output.CaptureIteration(progress, 2.01);
         progress.iteration = 2;
-        output.CaptureIteration(progress, 2.02);
+        output.CaptureIteration(progress, 2.02, C::NonlinearObservationClock{1, .295, {}});
         output.FlushIterations();
 
         C::NonlinearIterationReport stage;
@@ -171,6 +172,7 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
         stage.referenceResidual = {8, 10};
         stage.residualTargetRatio = .25;
         stage.pseudoCFL = 9;
+        stage.observation = C::NonlinearObservationClock{1, .295, {}};
         output.StageEnd({3, 1, 0, 99, 1, .3, .01, 2.1}, stage);
 
         C::AcceptedStepProgress step;
@@ -212,6 +214,11 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
     CHECK(iteration.at("stage") == "1");
     CHECK(iteration.at("coupled_stage") == "0");
     CHECK(iteration.at("iteration") == "2");
+    CHECK(std::stod(iteration.at("time")) == doctest::Approx(.3));
+    CHECK(std::stod(iteration.at("observation_time")) == doctest::Approx(.295));
+    CHECK(iteration.at("observation_time") == iteration.at("residual_time"));
+    CHECK(iteration.at("coupled_time_0").empty());
+    CHECK(stage.at("observation_time") == iteration.at("observation_time"));
     CHECK(std::stod(iteration.at("wall")) == doctest::Approx(2.02));
     CHECK(iteration.at("attempt") == "1");
     CHECK(iteration.at("status") == "0");
@@ -230,6 +237,7 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
     CHECK(accepted.at("coupled_stage") == "-1");
     CHECK(accepted.at("iteration") == "-1");
     CHECK(accepted.at("status") == "2");
+    CHECK(accepted.at("observation_time") == accepted.at("time"));
     CHECK(accepted.at("overset_epoch") == "2");
     CHECK(accepted.at("overset_repartitioned") == "1");
     CHECK(accepted.at("overset_migrated_fg_cells") == "17");
@@ -320,9 +328,11 @@ TEST_CASE("Resolved output plan centralizes names cadence inheritance and exact 
     CHECK(C::OutputPlan::TimeAt(3, .25) == .75);
 
     auto state = plan.InitialState(.5);
+    state.steadyReferences[0] = 6.260764414;
     state.history[0] = {2, 3};
     state.history[1] = {4, 5};
     const auto restored = plan.RestoreState(state.ToJson(), .5);
+    CHECK(restored.steadyReferences == state.steadyReferences);
     CHECK(restored.nextCheckpointTime == 3);
     CHECK(restored.nextVisualizationTime == 3);
     CHECK(restored.history[1].block == 4);
@@ -342,6 +352,16 @@ TEST_CASE("Resolved output plan centralizes names cadence inheritance and exact 
     CHECK(restartedBundle.prefix == changed.prefix);
     CHECK(restartedBundle.history[0].block == 0);
     CHECK(restartedBundle.history[0].line == 0);
+    CHECK(restartedBundle.steadyReferences == state.steadyReferences);
+    auto invalid = state.ToJson();
+    invalid["steady_references"][0] = 0;
+    CHECK_THROWS(plan.RestoreState(invalid, .5));
+    invalid.erase("steady_references");
+    CHECK_THROWS(plan.RestoreState(invalid, .5));
+    invalid["schema_version"] = 1;
+    const auto legacy = plan.RestoreState(invalid, .5);
+    REQUIRE(legacy.steadyReferences.size() == 2);
+    CHECK_FALSE(legacy.steadyReferences[0]);
 
     const auto snapped = plan.SnapStep(.25, .25000000001, 2, 2, 2);
     REQUIRE(snapped.exactTime);
@@ -355,4 +375,57 @@ TEST_CASE("Resolved output plan centralizes names cadence inheritance and exact 
     const auto token = C::OutputPlan::TimeToken(.1);
     REQUIRE(token.rfind("-T", 0) == 0);
     CHECK(std::stod(token.substr(2)) == .1);
+}
+
+TEST_CASE("Output event cursors compare the adjacent represented times")
+{
+    C::OutputSettings settings;
+    settings.prefix = "time-rounding";
+    settings.checkpointTimeInterval = settings.visualizationTimeInterval = .03;
+    const C::OutputPlan plan(settings, 1);
+    const auto event = C::OutputPlan::TimeAt(11, .03);
+    for (double t : {std::nextafter(event, 0.), event, std::nextafter(event, 1.)})
+    {
+        const auto state = plan.InitialState(t);
+        CHECK(state.nextCheckpointTime == (t < event ? 11 : 12));
+        CHECK(state.nextVisualizationTime == state.nextCheckpointTime);
+        CHECK(plan.RestoreState(state.ToJson(), t).nextCheckpointTime == state.nextCheckpointTime);
+        auto stale = state.ToJson();
+        stale["next_visualization_time"] = state.nextVisualizationTime - 1;
+        CHECK_THROWS(plan.RestoreState(stale, t));
+    }
+    const auto max = std::numeric_limits<DNDS::real>::max();
+    CHECK_THROWS(C::OutputPlan::NextTimeOrdinal(max, .03));
+    CHECK_THROWS(C::OutputPlan::NextTimeOrdinal(std::ldexp(1., 53), 1));
+    CHECK_THROWS(C::OutputPlan::TimeAt((uint64_t{1} << 53) + 1, 1));
+    CHECK_THROWS(C::OutputPlan::TimeAt(2, max));
+}
+
+TEST_CASE("Snapping honors hard physical limits before all output and end times")
+{
+    const double limit = .002;
+    for (double tolerance : {1e-10, 0.})
+        for (double target : {limit, .0020000000001, .0020000000003})
+            for (int event = 0; event < 3; ++event)
+            {
+                C::OutputSettings settings;
+                settings.prefix = "time-limit";
+                settings.endpointSnapRelativeTolerance = tolerance;
+                settings.checkpointTimeInterval = event == 1 ? target : 0;
+                settings.visualizationTimeInterval = event == 2 ? target : 0;
+                const C::OutputPlan plan(settings, 1);
+                const auto tEnd = event == 0 ? target : 0.;
+                const auto step = plan.SnapStep(0, limit, tEnd, 1, 1, limit);
+                CHECK(step.dt == limit);
+                CHECK(step.exactTime.has_value() == (target == limit));
+                const auto nominal = plan.SnapStep(0, limit, tEnd, 1, 1);
+                CHECK(nominal.exactTime.has_value() == (target <= limit + tolerance * limit));
+                if (target > limit)
+                {
+                    const auto next = plan.SnapStep(limit, limit, tEnd, 1, 1, limit);
+                    REQUIRE(next.exactTime);
+                    CHECK(*next.exactTime == target);
+                    CHECK(next.dt == target - limit);
+                }
+            }
 }

@@ -30,8 +30,16 @@ namespace DNDS::Cauchy
     /// Material regions follow the accepted clock. Empty preserves the
     /// static or externally supplied background.
     std::optional<CartesianMeshSettings> PosedBackgroundSizing(const SimulationConfig &, real time);
+    /// Resolved once against the actual BG frame, including archive/replay
+    /// and externally provided meshes. Reused throughout this tree's life.
+    struct OversetSizingLimits
+    {
+        unsigned maximumLevel = 0;
+        real minimumSide = 0;
+    };
+    OversetSizingLimits AdmitOversetSizing(const SimulationConfig &, index background, real side, unsigned height);
     std::optional<Geom::TreeOverset::BackgroundSizeUpdate> ResolveOversetSizing(
-        const SimulationConfig &, real time, uint64_t version, const OversetUpdateRequest & = {}, bool legacy = false);
+        const SimulationConfig &, OversetSizingLimits, real time, uint64_t version, const OversetUpdateRequest & = {}, bool legacy = false);
 
     using OversetSources = std::vector<std::optional<PreparedDomainGeometry>>;
     using OversetTransfer = std::variant<CFV::CellAverageTransferPlan<2>, CFV::CellAverageTransferPlan<3>>;

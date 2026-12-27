@@ -1,15 +1,27 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "Cauchy/Bindings/PreloadedMeshFactory.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "CartesianFixture.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include <cstdlib>
+#include <limits>
 #include <map>
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+// Count only the calling thread's preloaded mesh lookups. Initial control
+// checks and the common geometry admission are deliberately outside the gate.
+static thread_local bool countLookupVotes = false;
+static thread_local int lookupVotes = 0;
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (countLookupVotes)
+        ++lookupVotes;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
 namespace
 {
     std::vector<double> Values(const C::Domain &domain, bool statistics = false)
@@ -72,6 +84,146 @@ namespace
             std::cout << "MIGRATION_EVIDENCE " << C::Json{{"case", kind}, {"ranks", mpi.size}, {"step", step + 1}, {"max_abs_state_difference", error}, {"owned_payload_bytes", bytes}}.dump() << '\n';
     }
 }
+TEST_CASE("Preloaded SSPRK3 domains reject independent steps before claiming a trial")
+{
+    const int a = mpi.size >= 3 ? 1 : 0, b = mpi.size >= 3 ? 2 : mpi.size - 1;
+    C::Json input{
+        {"domains", {{{"name", "A"}, {"ranks", {a}}}, {{"name", "B"}, {"ranks", {b}}}}},
+        {"time", {{"method", "ssprk3"}}},
+        {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"numerics", {{"reconstruction", "constant"}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const DNDS::MPIInfo self(MPI_COMM_SELF);
+    std::vector<std::shared_ptr<DNDS::Geom::UnstructuredMesh>> meshes(2);
+    for (size_t slot = 0; slot < meshes.size(); ++slot)
+        if (mpi.rank == (slot == 0 ? a : b))
+            meshes[slot] = CauchyTest::PeriodicQuads(self, 4, 10);
+    const C::Simulation::MeshFactory lookup = C::Bindings::PreloadedMeshFactory{meshes}.ForSimulation();
+    int calls = 0;
+    lookupVotes = 0;
+    C::Simulation simulation(config, mpi.comm, [&](I slot, const auto &domain, const auto &group)
+                             {
+        ++calls;
+        countLookupVotes = true;
+        auto result = lookup(slot, domain, group);
+        countLookupVotes = false;
+        return result; });
+    CHECK(calls == int(mpi.rank == a) + int(mpi.rank == b));
+    CHECK(lookupVotes == 0);
+    REQUIRE(simulation.Advance(.001).accepted);
+    if (simulation.Local(0))
+    {
+        auto &domain = simulation.GetDomain(0);
+        const auto trial = domain.TrialIdentifier();
+        CHECK_THROWS((void)domain.BeginStep(.001));
+        CHECK_THROWS((void)domain.PrepareStep(.001));
+        CHECK_THROWS((void)domain.Advance(.001));
+        CHECK_THROWS(domain.CommitStep());
+        CHECK(domain.TrialIdentifier() == trial);
+        CHECK(domain.Time() == simulation.Time());
+    }
+    REQUIRE(simulation.Advance(.001).accepted);
+    CHECK(simulation.Step() == 2);
+    CHECK(simulation.Time() == .002);
+    C::Domain standalone("single", CauchyTest::PeriodicQuads(self, 4, 10), config.Domains()[0].settings, config.Time());
+    REQUIRE(standalone.Advance(.001).accepted);
+}
+
+TEST_CASE("All control ranks reject invalid or inconsistent clocks before stepping")
+{
+    C::Json input{{"time", {{"method", "ssprk3"}}}, {"defaults", {{"numerics", {{"reconstruction", "constant"}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation simulation(config, mpi.comm,
+                             [](I, const auto &, const auto &group)
+                             { return CauchyTest::PeriodicQuads(group, 4, 10); });
+    const auto reject = [&](std::optional<double> target, double dt = .001)
+    {
+        const auto trial = simulation.GetDomain(0).TrialIdentifier();
+        const auto time = simulation.Time();
+        const auto step = simulation.Step();
+        CHECK_THROWS((void)simulation.Advance(dt, target));
+        CHECK(simulation.Time() == time);
+        CHECK(simulation.Step() == step);
+        CHECK(simulation.GetDomain(0).TrialIdentifier() == trial);
+    };
+    for (int bad : {0, mpi.size - 1})
+        reject(mpi.rank == bad ? std::numeric_limits<double>::quiet_NaN() : .001);
+    reject(mpi.rank == 0 ? std::numeric_limits<double>::infinity() : .001);
+    reject(mpi.rank == 0 ? 0. : .001);
+    reject(mpi.rank == 0 ? .002 : .001);
+    if (mpi.size > 1)
+    {
+        reject(mpi.rank == 0 ? std::nullopt : std::optional<double>{.001});
+        // Both targets are individually admissible within rounding tolerance.
+        reject(mpi.rank == 0 ? std::nextafter(.001, 1.) : .001);
+        reject(std::nullopt, mpi.rank == 0 ? .001 : .002);
+    }
+    REQUIRE(simulation.Advance(.001, .001).accepted);
+    reject(std::nextafter(.001, 1.), std::numeric_limits<double>::min());
+    REQUIRE(simulation.Advance(.001, .002).accepted);
+
+    C::Domain standalone("single", CauchyTest::PeriodicQuads(mpi, 4, 10), config.Domains()[0].settings, config.Time());
+    for (int bad : {0, mpi.size - 1})
+    {
+        const double dt = mpi.rank == bad ? std::numeric_limits<double>::quiet_NaN() : .001;
+        CHECK_THROWS((void)standalone.Advance(dt));
+        CHECK(standalone.Time() == 0);
+    }
+    REQUIRE(standalone.Advance(.001).accepted);
+}
+
+TEST_CASE("Rejected redistribution leaves ownership and a corrected queue usable")
+{
+    std::vector<int> ranks;
+    for (int rank = mpi.size - 1; rank >= int(mpi.size > 1); --rank)
+        ranks.push_back(rank);
+    C::Json input{
+        {"domains", {{{"name", "flow"}, {"ranks", ranks}}}},
+        {"time", {{"method", "bdf1"}}},
+        {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"numerics", {{"reconstruction", "constant"}}}, {"implicit", {{"iterations", 3}, {"minIterations", 3}, {"rejectUnconvergedStages", false}, {"linear", {{"method", "jacobi"}, {"stopping", "fixedCount"}, {"iterations", 2}}}}}}}};
+    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm,
+                             [](I, const auto &, const auto &group)
+                             { return CauchyTest::PeriodicQuads(group, 4, 10); });
+    const auto owner = [&]
+    { return simulation.Local(0) ? simulation.GetDomain(0).Discretization().PreparedGeometry().UnstructuredOwner() : nullptr; };
+    const auto original = owner();
+    const bool first = mpi.rank == ranks.front();
+    const auto queue = [&](int destination, I extra, I iteration)
+    {
+        DNDS::Geom::ReorderInput map;
+        if (simulation.Local(0))
+        {
+            const auto cells = simulation.GetDomain(0).Discretization().Metrics().NumCell();
+            const int target = first ? destination : (simulation.Placement().DomainRank(0) + 1) % int(ranks.size());
+            map.explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
+                                        std::vector<DNDS::MPI_int>(size_t(cells + (first ? extra : 0)), target)});
+        }
+        simulation.QueueRedistribution({std::move(map)}, iteration);
+    };
+    // The first destination is legal on control but outside the mesh group.
+    CHECK_THROWS(queue(int(ranks.size()), 0, 1));
+    CHECK_THROWS(queue(0, 1, 1));
+    CHECK_THROWS(queue(0, 0, -1));
+    if (mpi.size > 1)
+        CHECK_THROWS(queue(0, 0, first ? 1 : 2));
+    CHECK_THROWS(simulation.QueueRedistribution(C::GeometryRedistributionRequest({C::CartesianSfcRedistribution{}}), 1));
+    CHECK(simulation.Time() == 0);
+    CHECK(simulation.Step() == 0);
+    CHECK(owner() == original);
+    queue(1 % int(ranks.size()), 0, 1);
+    CHECK_THROWS(queue(-1, 0, 1));
+    CHECK(owner() == original);
+    REQUIRE(simulation.Advance(.001).accepted);
+    if (simulation.Local(0))
+    {
+        CHECK(owner() != original);
+        CHECK_FALSE(simulation.RedistributionRecords().at(0).empty());
+        CHECK_THROWS((void)simulation.GetDomain(0).Advance(.001));
+    }
+    REQUIRE(simulation.Advance(.001).accepted);
+    CHECK(simulation.Step() == 2);
+    CHECK(simulation.Time() == .002);
+}
+
 TEST_CASE("Boundary-only recut preserves face moments when a rank receives its first cell")
 {
     C::Json input{

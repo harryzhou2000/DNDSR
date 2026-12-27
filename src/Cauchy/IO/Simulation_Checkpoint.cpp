@@ -178,7 +178,7 @@ namespace DNDS::Cauchy
     {
         const auto checked = _placement.ControlContext();
         const MPIInfo control(checked->Communicator());
-        const auto &members = _spatialBatch->LocalSlots();
+        const auto &members = _spatialBatch->DonorSlots();
         const int sweeps = AcceptedTraceSweeps();
         std::vector<InterfaceDomainInput> ports;
         std::vector<std::vector<SpatialPreparation::Halo>> halos;
@@ -218,7 +218,7 @@ namespace DNDS::Cauchy
             _interfaces->Refresh(ports, time, epoch);
             MPI::LocalStage(control, [&]
                             {
-                for (auto id : members)
+                for (auto id : _spatialBatch->LocalSlots())
                     if (const auto input = _interfaces->Inputs(id))
                         GetDomain(id).BindInterfaceInputs(*input); });
         };
@@ -455,6 +455,7 @@ namespace DNDS::Cauchy
         _step = uint64_t(step);
         _awaitingOversetRestart = _awaitingImmersedRestart = false;
         _restoredOutputController = std::move(outputController);
+        _resumedWithoutController = resume && !_restoredOutputController;
         _resumedTrialDt = resumedTrialDt;
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)

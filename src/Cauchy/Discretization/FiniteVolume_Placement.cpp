@@ -102,7 +102,7 @@ namespace DNDS::Cauchy
             options.retainHostPayloads = false;
             // Centered boundary consumers evaluate independently of the face
             // quadrature cache and therefore retain central moments/scale.
-            options.arbitraryPointSampling = _data->hasInterfaces || bool(_data->geometry.Activity()) || bool(_data->shiftedWallSites) ||
+            options.arbitraryPointSampling = _data->settings.interfaceDonor || _data->hasInterfaces || bool(_data->geometry.Activity()) || bool(_data->shiftedWallSites) ||
                                              _data->settings.numerics.reconstructionBoundaryFromPolynomial;
             options.basis = true;
             options.basisDerivativeOrder = 1;

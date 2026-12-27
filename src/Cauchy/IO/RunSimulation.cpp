@@ -47,11 +47,12 @@ namespace DNDS::Cauchy
                     : step >= time.steps)
                 break;
 
-            real dt = simulation.SelectPhysicalStep(time, limits);
+            real hardDt = 0;
+            real dt = simulation.SelectPhysicalStep(time, limits, std::ref(hardDt));
             std::optional<real> exactTarget;
             if (!time.steady && !simulation._resumedTrialDt)
             {
-                const auto adjusted = outputs.SnapStep(dt);
+                const auto adjusted = outputs.SnapStep(dt, hardDt);
                 dt = adjusted.dt;
                 exactTarget = adjusted.exactTime;
             }

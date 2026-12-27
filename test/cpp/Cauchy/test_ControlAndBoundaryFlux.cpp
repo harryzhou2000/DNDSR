@@ -7,6 +7,7 @@
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/IO/ControlServer.hpp"
 #include "Cauchy/IO/OutputCoordinator.hpp"
+#include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/IO/RunControl.hpp"
 #include "Cauchy/IO/SteeringRules.hpp"
 #include "Cauchy/IO/HistoryQuery.hpp"
@@ -297,12 +298,14 @@ TEST_CASE("RunControl coalesces memory and field snapshots without changing lega
     CHECK(updates[1].at("state") == "coalesced");
     CHECK(updates[2].at("state") == "coalesced");
     CHECK(updates[3].at("state") == "pending");
-    control.RecordAppliedSnapshot(merged->id, 2, 0, 3);
+    control.RecordAppliedSnapshot(merged->id, 2, 0, 3, {{"checkpoint", true}, {"visualization", true}, {"memory", true}});
     updates = control.RecentUpdates();
     CHECK(updates[3].at("state") == "applied");
     CHECK(updates[3].at("appliedStep") == 2);
     CHECK(updates[3].at("appliedStage") == 0);
     CHECK(updates[3].at("appliedIteration") == 3);
+    CHECK(updates[3].at("products").at("visualization") == true);
+    CHECK(updates[3].at("products").at("memory") == true);
 
     const auto remaining = control.TakePendingSnapshot(C::ControlBoundary::Step);
     REQUIRE(remaining.has_value());
@@ -310,9 +313,76 @@ TEST_CASE("RunControl coalesces memory and field snapshots without changing lega
     CHECK(remaining->checkpoint);
     CHECK_FALSE(remaining->visualization);
     CHECK_FALSE(remaining->memory);
-    control.RecordAppliedSnapshot(remaining->id, 2, -1, -1);
+    control.RecordAppliedSnapshot(remaining->id, 2, -1, -1, {{"checkpoint", true}});
     CHECK(control.RecentUpdates()[0].at("state") == "applied");
     CHECK_FALSE(control.TakePendingSnapshot(C::ControlBoundary::Step).has_value());
+}
+
+TEST_CASE("Disjoint live snapshots reject incomplete combinations and certify actual files")
+{
+    if (mpi.size < 2)
+        return;
+    const auto directory = UniqueTempDir("live-disjoint");
+    const auto prefix = directory + "/run";
+    int provided = MPI_THREAD_SINGLE;
+    MPI_Query_thread(&provided);
+    const C::Json input{
+        {"domains", C::Json::array({{{"name", "left"}, {"ranks", {mpi.size - 2}}},
+                                    {{"name", "right"}, {"ranks", {mpi.size - 1}}}})},
+        {"defaults", {{"mesh", {{"dimension", 2}}}, {"implicit", {{"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}}}}},
+        {"time", {{"method", "bdf1"}, {"dt", .001}, {"steps", 1}}},
+        {"output", {{"prefix", prefix}, {"finalSnapshot", false}, {"asynchronous", provided == MPI_THREAD_MULTIPLE}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const C::OutputPlan plan(config.Output(), 2);
+    {
+        C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
+                                 { return CauchyTest::PeriodicQuads(group, 4); });
+        C::RunControl control(config, mpi.rank);
+        C::OutputCoordinator output(simulation, config, mpi, MPI_Wtime(), &control);
+        if (mpi.rank == 0)
+        {
+            for (bool visualization : {false, true})
+            {
+                const auto rejected = control.EnqueueSnapshot(true, visualization, C::ControlBoundary::Iteration);
+                CHECK(rejected.state == "rejected");
+                CHECK(rejected.message.find("applyAt=step") != std::string::npos);
+            }
+            CHECK_FALSE(control.TakePendingSnapshot(C::ControlBoundary::Iteration));
+            CHECK(control.EnqueueSnapshot(false, true, C::ControlBoundary::Iteration).state == "pending");
+        }
+        output.BeginAttempt(.001, 0, .001);
+        REQUIRE(simulation.Advance(.001).accepted);
+        output.FlushPending();
+        output.CompleteAcceptedStep(.001, 0, {}, false, false);
+        if (mpi.rank == 0)
+        {
+            const auto update = control.RecentUpdates().back();
+            CHECK(update.at("state") == "applied");
+            CHECK(update.at("products").at("visualization") == true);
+            CHECK(update.at("products").at("checkpoint") == false);
+            const auto token = C::OutputPlan::InternalToken(1, 0, 1) + "-live3";
+            for (int d : {0, 1})
+            {
+                CHECK(std::filesystem::is_regular_file(plan.InternalSnapshotManifestPath(d, token)));
+                CHECK(std::filesystem::is_regular_file(plan.VisualizationPrefix(d, token) + ".vtkhdf"));
+                CHECK_FALSE(std::filesystem::exists(plan.InternalCheckpointPath(d, token)));
+            }
+            CHECK(control.EnqueueSnapshot(true, true, C::ControlBoundary::Step).state == "pending");
+        }
+        REQUIRE(output.PollStop() == C::RunStop::None);
+        if (mpi.rank == 0)
+        {
+            const auto update = control.RecentUpdates().back();
+            CHECK(update.at("state") == "applied");
+            CHECK(update.at("products").at("checkpoint") == true);
+            CHECK(update.at("products").at("visualization") == true);
+            const auto token = C::OutputPlan::StepToken(1) + "-live4";
+            CHECK(std::filesystem::is_regular_file(plan.SnapshotManifestPath(token)));
+            CHECK(std::filesystem::is_regular_file(plan.CheckpointPath(token)));
+        }
+        output.Finalize(C::RunStop::None, true);
+    }
+    RemoveDir(directory);
 }
 
 TEST_CASE("ControlServer scans from 53000, handles bind failure non-fatally, and enforces bearer auth")
@@ -691,13 +761,14 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
             std::vector<double> fields;
             while (std::getline(input, item, ','))
                 fields.push_back(std::stod(item));
-            REQUIRE(fields.size() == 18);
+            REQUIRE(fields.size() == 19);
             const int step = (row + 3) / 4;
             const int iteration = row % 4;
             CHECK(fields[0] == step);
             CHECK(fields[1] == (iteration ? 0 : -1));
             CHECK(fields[3] == (iteration ? iteration : -1));
             CHECK(fields[5] == doctest::Approx(step * 0.001));
+            CHECK(fields.back() == fields[5]);
             CHECK(fields[8] == (iteration ? 0 : 2));
             CHECK(fields[9] == doctest::Approx(area));
             for (size_t j = 10; j < fields.size(); ++j)
@@ -760,6 +831,39 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
         const auto accepted = query.Query(noslipCsv, {{"kind", "step"}, {"columns", "step"}});
         CHECK(accepted.at("indices") == C::Json::array({0, 4, 8}));
         CHECK(accepted.at("rows").back().at("step") == 2);
+    }
+    RemoveDir(dir);
+}
+
+TEST_CASE("A legacy history rotates once before observation clocks appear")
+{
+    const auto dir = UniqueTempDir("legacy-csv");
+    if (mpi.rank == 0)
+    {
+        const auto base = dir + "/flux";
+        std::ofstream(base + ".csv") << "step,force_t_z\n1,0\n";
+        const DNDS::CsvSchema schema(std::vector<DNDS::CsvColumn>{
+            {"step", DNDS::CsvColumnType::Integer}, {"force_t_z", DNDS::CsvColumnType::Real}, {"observation_time", DNDS::CsvColumnType::Real}});
+        CHECK_THROWS(C::ProgressHistory::RotateLegacy(schema, base, 10, {0, 2}));
+        const auto cursor = C::ProgressHistory::RotateLegacy(schema, base, 10, {0, 1});
+        REQUIRE(cursor.block == 1);
+        REQUIRE(cursor.line == 0);
+        {
+            C::ProgressHistory history(schema, base, 10, 10, cursor);
+            auto row = history.NewRow();
+            row.Set("step", DNDS::index(2));
+            row.Set("force_t_z", 0.);
+            row.Set("observation_time", .125);
+            history.Write(row);
+            history.Flush();
+        }
+        C::HistoryQuery query;
+        const auto rows = query.Query(base + ".csv", {}).at("rows");
+        REQUIRE(rows.size() == 2);
+        CHECK(rows.at(0).at("observation_time").is_null());
+        CHECK(rows.at(1).at("observation_time") == .125);
+        std::ofstream(base + "_2.csv") << "step,other\n3,1\n";
+        CHECK_THROWS(query.Query(base + ".csv", {}));
     }
     RemoveDir(dir);
 }

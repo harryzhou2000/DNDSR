@@ -51,6 +51,10 @@ namespace DNDS::Cauchy
         void Flush();
         CsvLogPosition Position() const { return _log.Position(); }
         const std::vector<std::string> &Columns() const { return _columns; }
+        /// Validate the last pre-observation-clock CSV segment before
+        /// changing its header in a new segment. Leave old files intact.
+        static CsvLogPosition RotateLegacy(const CsvSchema &schema, const std::string &bare,
+                                           index segmentRows, CsvLogPosition cursor);
     };
 
     /// Local operational logger. Scientific history/checkpoints never pass
@@ -72,7 +76,7 @@ namespace DNDS::Cauchy
         TerminalStyle _style;
 
     public:
-        /// Domain progress writers may be nonzero world ranks. Grant their
+        /// Domain progress writers may be nonzero control ranks. Grant their
         /// console sink explicitly; this does not change per-rank file naming
         /// or perform a collective. Progress cadence remains controller-owned.
         OperationalLogger(const OutputSettings &settings, int globalRank,
@@ -104,6 +108,7 @@ namespace DNDS::Cauchy
         index stage = -1, coupledStage = -1, iteration = -1, attempt = 0;
         real time = 0, dt = 0, wall = 0;
         bool steady = false;
+        std::optional<NonlinearObservationClock> observation;
     };
     /// Assembly totals are global and repeated per domain. Linear work is
     /// the domain writer's rank-local count on its current graph.
@@ -193,7 +198,8 @@ namespace DNDS::Cauchy
         void BeginAttempt(ProgressLocation location);
         /// Capture the frontend's elapsed wall time at observation, not the
         /// attempt-start time or the later sink-flush time.
-        void CaptureIteration(const NonlinearProgress &progress, real wall);
+        void CaptureIteration(const NonlinearProgress &progress, real wall,
+                              std::optional<NonlinearObservationClock> observation = {});
         /// A due snapshot prints its row when implicit console reporting is
         /// enabled, even if its ordinary cadence skips this update.
         void FlushIterations(bool snapshotDue = false);

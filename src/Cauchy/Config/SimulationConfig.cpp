@@ -134,10 +134,11 @@ namespace DNDS::Cauchy
             if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
             {
                 const auto &cart = mesh.cartesian;
-                const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
+                // Archived BG frame and effective depth are known only at ingress.
+                const real floor = cart.archive.empty() ? std::ldexp(cart.side, -cart.maximumLevel) : cart.minimumSide;
                 for (const auto &region : body.sizeRegions)
                 {
-                    DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
+                    DNDS_check_throw_info(std::isfinite(region.size) && region.size > 0 && region.size >= floor && region.size <= cart.baseSize,
                                           "following size must respect the BG minimum and base size");
                     (void)region.region.Build(mesh.dimension);
                 }
@@ -719,6 +720,10 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(connection.refreshCadence == "stageFrozen" ||
                                       connection.refreshCadence == "nonlinearIteration",
                                   "unknown interface refresh cadence");
+            DNDS_check_throw_info(connection.refreshCadence == "nonlinearIteration" ||
+                                      (!data->time.steady && data->time.method == "ssprk3"),
+                                  "interface " + connection.donor + " -> " + connection.receiver +
+                                      " requires nonlinearIteration refresh for implicit time integration");
             if (!interfaceCadence)
                 interfaceCadence = connection.refreshCadence;
             else
@@ -729,6 +734,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(receivers.emplace(connection.receiver, connection.receiverZone).second, "interface receiver zone has multiple incoming connections");
             const index donor = domainIndices.at(connection.donor);
             const index receiver = domainIndices.at(connection.receiver);
+            data->domains[donor].settings.interfaceDonor = true;
             if (data->domains[donor].settings.equation.system == "incompressibleACM")
                 data->domains[donor].settings.connectedPressure = data->domains[receiver].settings.connectedPressure = true;
             // Packets carry code-unit state. Check the full resolved material
@@ -836,6 +842,7 @@ namespace DNDS::Cauchy
                 auto equation = Json(settings.equation);
                 settings.connectedPressure = settings.equation.system == "incompressibleACM";
                 settings.movingOverset = moving;
+                settings.interfaceDonor = true;
                 equation.erase("acmPressureMean");
                 DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
                                           ((d != bg && moving) || (!settings.motion.trajectory && settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{})) &&
@@ -930,11 +937,20 @@ namespace DNDS::Cauchy
                 data->provenance["/time/positivity/enabled"] = "BDF1 steady limit";
             }
             data->time.method = "bdf1";
+            // A steady solve never consumes DITR coefficients or overrides.
+            // Keep the saved effective configuration valid as BDF1 input.
+            data->time.ditr = {};
             data->time.steps = std::min(index(1), data->time.steps);
             data->time.tEnd = data->time.cfl = 0;
             data->time.maxRetries = 0;
             data->time.steadyMinSteps = std::min(index(1), data->time.steadyMinSteps);
             const Json effective = data->time;
+            for (const auto &[name, value] : effective["ditr"].items())
+                if (data->root["time"]["ditr"][name] != value)
+                {
+                    data->root["time"]["ditr"][name] = value;
+                    data->provenance["/time/ditr/" + name] = "BDF1 steady limit";
+                }
             for (const auto *name : {"method", "steps", "tEnd", "cfl", "maxRetries", "steadyMinSteps"})
                 if (data->root["time"][name] != effective[name])
                 {

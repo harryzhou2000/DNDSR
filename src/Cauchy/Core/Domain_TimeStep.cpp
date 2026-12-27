@@ -217,25 +217,36 @@ namespace DNDS::Cauchy
         }
     };
 
-    real Simulation::SelectPhysicalStep(const TimeSettings &time, std::vector<PhysicalStepLimit> &reports)
+    real Simulation::SelectPhysicalStep(const TimeSettings &time, std::vector<PhysicalStepLimit> &reports,
+                                        OptionalRef<real> hardDt)
     {
         if (_resumedTrialDt)
         {
             reports.assign(_domains.size(), PhysicalStepLimit{*_resumedTrialDt});
+            if (hardDt)
+                *hardDt = *_resumedTrialDt;
             return *_resumedTrialDt;
         }
-        real dt = std::min(time.dt, PreparePhysicalInterval());
+        real maximum = PreparePhysicalInterval();
         std::vector<Domain *> slots;
         slots.reserve(_domains.size());
         for (const auto &domain : _domains)
             slots.push_back(domain.get());
         PhysicalStepCoordinator coordinator(*_spatialBatch, _controlReductions);
         if (time.cfl > 0)
-            dt = coordinator.Stable(std::vector<const Domain *>(slots.begin(), slots.end()), time.cfl, dt);
+            maximum = coordinator.Stable(std::vector<const Domain *>(slots.begin(), slots.end()), time.cfl, maximum);
+        real dt = std::min(time.dt, maximum);
         if (time.positivity.enabled)
+        {
+            // Positivity certifies the tested step only, even if no cell
+            // reduced it. A larger snapped step has not been tested.
             dt = coordinator.Limit(slots, dt, reports);
+            maximum = dt;
+        }
         else
             reports.assign(_domains.size(), PhysicalStepLimit{});
+        if (hardDt)
+            *hardDt = maximum;
         return dt;
     }
 

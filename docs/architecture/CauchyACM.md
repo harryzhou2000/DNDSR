@@ -138,15 +138,14 @@ rotating disk with a pressure perturbation and a single outlet on the outer
 domain. It compares the second accepted step after restart with uninterrupted
 execution in colocated and dislocated placement. The native CUDA comparison
 also checks every owned component against CPU after two BDF1 steps, for
-direct P1 with nonlinear packet refresh and modal P2 with stage-frozen
-packets and one coarse pMG level. The latter checks that coarse cycles ran.
+direct P1 and modal P2 with one coarse pMG level. Both refresh each round. The latter checks that coarse cycles ran.
 The closed-disk test changes the anchor target by six pressure units and
 compares both domains before and after advancing. It also compares a
 means-only restart with the shifted datum and an exact restart continuation.
 
 The wall-free rotating-disk fixture also exercises SA with P2 reconstruction,
-one coarse pMG level and stage-frozen packets, and SST with direct P1 and
-per-iteration packets. Changing only the outer donor's turbulence variables
+one coarse pMG level and SST with direct P1. Both update interface values
+on each nonlinear iteration. Changing only the outer donor's turbulence variables
 changes the inner disk's SA working variable or both SST scalars. CPU and CUDA
 accepted fields and CUDA restart are compared component by component. Both
 domains have a shared physical pressure datum. For interfaces near a moving

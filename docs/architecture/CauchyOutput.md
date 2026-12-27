@@ -18,7 +18,7 @@ run-resolved.json
 run-run-manifest.json
 run-D<domain>-history.csv
 run-D<domain>-history_1.csv ...
-run-events-rank<global-rank>.log         # rank 0 and domain progress writers
+run-events-rank<control-rank>.log        # rank 0 and domain progress writers
 run-D<domain>-S<step>.vtkhdf
 run-D<domain>-T<round-trip-time>.vtkhdf
 run-D<domain>-S<step>_bnd.vtkhdf
@@ -37,6 +37,10 @@ snapshots have independent controls. A snapshot manifest records the accepted st
 checkpoint, volume and boundary paths. The run manifest records the
 detailed-history schema, status enumeration and logical component names once,
 so CSV rows remain compact numeric data.
+All rank suffixes, including setup and diagnostics, use numbering in the
+simulation's control communicator. Entry `controlToWorldRanks[r]` in the
+run manifest gives control rank `r`'s MPI world rank. Give independently
+launched control groups separate output prefixes.
 
 The canonical numerical history remains one combined segmented `DNDS::CsvLog`
 stream per domain with a typed schema. It contains nonlinear iterations,
@@ -46,10 +50,22 @@ stage ends and physical-step rows. Force integrations remain the additional
 after the decimal, as in Euler), independently of the shorter CLI display.
 The event log is not a numerical data substitute.
 
-Segments repeat the same header. `stage=-1,iteration=-1` denotes an accepted
-step; `iteration=-1` with a nonnegative stage denotes a stage end. Empty cells
+Segments of the same schema repeat the header. `stage=-1,iteration=-1` denotes an accepted
+step. `iteration=-1` with a nonnegative stage denotes a stage end. Empty cells
 mean that a quantity does not apply, never false zero. Console messages and
 CSV rows use the same `ProgressOutputController` reports.
+
+In detailed-history v4, `time` retains the attempted endpoint on nonlinear
+and stage rows, and the accepted clock on step rows. `observation_time`
+identifies the physical state sampled in that row and in per-boundary
+histories. The stage number includes explicit stages, so ESDIRK's first
+implicit solve has `stage=1`. For a single implicit equation,
+`residual_time` gives the time of its residual. DITR reports the endpoint
+state and boundary observations in `coupled_stage=1`. Its combined
+residual spans the two times in `coupled_time_0` and `coupled_time_1`,
+leaving `residual_time` empty. Internal manifests record the same physical
+clock and, for DITR, both entries of `coupledTimes`. The manifest flag
+`historyStateBounds` indicates whether per-component bounds are included.
 
 `min_<component>` and `max_<component>` cover every logical component of
 the owned cell means, including RANS and species. Nonlinear rows use the
@@ -325,13 +341,20 @@ time `t`, target `target` and configured relative tolerance `r`, Cauchy snaps
 when
 
 ```text
-target - t <= dt + r*dt.
+0 < target - t <= min(dt + r*dt, hardDt)
 ```
 
-The submitted step uses exactly `target-t`; after acceptance the clock is set
-to `target`, rather than incremented. If an unsnapped `t+dt` cannot advance the
+The hard maximum is the shortest admitted motion interval remainder, CFL
+limit and tested positivity step. Disabled constraints impose no cap.
+When a target is just beyond a motion interval the solver finishes the
+interval first, reassembles, then advances the remaining time.
+The submitted snapped step uses exactly `target-t`. Acceptance sets the
+clock to `target`. If an unsnapped `t+dt` cannot advance the
 floating-point clock, the frontend fails explicitly. Step- and time-based
 triggers at the same accepted state are coalesced into one snapshot bundle.
+The writer and reader locate the first represented event strictly after
+the accepted clock by checking neighboring ordinal products. They reject
+overflow or adjacent times that the real-valued clock cannot distinguish.
 
 ## Requested snapshot locations
 
@@ -388,6 +411,17 @@ output does not advance reconstruction. Only packed output fields pass to
 the file writer. Each per-domain product has an
 `internal-snapshot.v1` manifest whose `restartScope` is `visualization_only`
 when no checkpoint is written at that boundary.
+
+An internal manifest identifies the trial, retry, stage, completed
+correction, observed residual iteration and terminal status. With a
+before-update policy the last correction and the subsequent terminal
+observation can have the same correction number. Their checkpoint
+cursors and reconstruction can differ. The terminal observation adds
+`-terminal` to the stem. A retried trial adds `-retry<N>-T<trial>`
+before any terminal suffix. Exact internal checkpoints carry the retry
+cursor through restart. Each distinct publication has its own files.
+The writer closes the payloads before renaming the complete JSON manifest
+into place. A consumer can open files listed in the published manifest.
 
 A positive `output.implicit.checkpointInterval` schedules nonlinear checkpoints.
 The default applies to scheduled, explicitly selected, live and graceful-stop
@@ -548,14 +582,26 @@ queued writes, and close the checkpoint.
 The [HTTP monitor](../guides/cauchy_monitor.md) exposes recent telemetry
 and paged CSV history. HTTP workers enqueue requests and read published
 data. The solver thread applies requests at supported boundaries.
-With asynchronous output, a request can be acknowledged before the files
-close. Use the completion manifest when consuming a snapshot.
+A multidomain iteration request containing a checkpoint is rejected in
+full. Request `applyAt=step` for checkpoints, or visualization alone at an
+iteration. HTTP 202 means queued. The update becomes `applied` after its
+files and manifests are complete, including asynchronous writes. Its
+`products` report identifies the completed checkpoint, visualization,
+physical wall and memory outputs, including coalesced requests.
+Ordinary scheduled output continues asynchronously.
 
 Checkpoint controller metadata includes exact-time event ordinals, resolved
 cadence and typed CSV segment cursors. Continuing with the same output prefix
 validates and appends at those cursors without duplicating the initial/accepted
 row. Choosing a new prefix starts a new output bundle from the restored
-numerical state.
+numerical state. Full continuation preserves the first finite stopping
+reference in each domain across both choices. In controller schema 2
+`steady_references` is a domain-ordered list with `null` for an
+uninitialized test. `meansOnly` starts new references. Full continuation
+from a legacy checkpoint without this history warns and resets the
+references. A legacy CSV cursor is validated before the writer starts a
+fresh segment with the appended observation columns. The embedded and
+companion history readers return null for those columns on older rows.
 
 ## Checkpoint capture and publication
 

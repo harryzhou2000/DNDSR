@@ -1100,14 +1100,28 @@ namespace DNDS::Cauchy
         auto session = _data->fineSolver.ReserveForMultigrid();
         return _data->ApplyCycle(source, mass, rhsScale, time, stage, pseudoCFL, rate, derivative);
     }
-    void PolynomialMultigrid::UpdateLinearLimits(const ImplicitSettings &fine)
+    void PolynomialMultigrid::UpdateSmootherControls(const ImplicitSettings &fine)
     {
-        for (size_t i = 0; i < _data->coarse.size(); ++i)
+        // Keep the prepared hierarchy and local check policy. Resolve every
+        // level first, since a changed fine bound may invalidate an override.
+        auto &h = *_data;
+        auto candidate = h.settings;
+        CopyLiveImplicitControls(candidate, fine);
+        std::vector<ImplicitSettings> smoothers;
+        smoothers.reserve(h.coarse.size());
+        for (size_t i = 0; i < h.coarse.size(); ++i)
+            smoothers.push_back(candidate.ResolveCoarseLevel(index(i + 1)));
+
+        CopyLiveImplicitControls(h.settings, candidate);
+        CopyLiveImplicitControls(h.nonlinearSetup->settings, candidate);
+        h.nonlinearSetup->settings.iterations = h.settings.multigrid.cycles;
+        h.smootherBaseCFL[0] = candidate.pseudoCFL;
+        h.smootherMaxCFL[0] = candidate.maxPseudoCFL;
+        for (size_t i = 0; i < smoothers.size(); ++i)
         {
-            auto &level = *_data->coarse[i];
-            auto controls = level.discrete.Settings().implicit;
-            controls.linear = fine.ResolveCoarseLevel(index(i + 1)).linear;
-            level.solver->UpdateImplicitSettings(controls);
+            h.smootherBaseCFL[i + 1] = smoothers[i].pseudoCFL;
+            h.smootherMaxCFL[i + 1] = smoothers[i].maxPseudoCFL;
+            h.coarse[i]->solver->UpdateImplicitSettings(smoothers[i]);
         }
     }
 

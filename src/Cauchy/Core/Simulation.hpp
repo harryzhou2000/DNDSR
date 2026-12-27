@@ -105,6 +105,8 @@ namespace DNDS::Cauchy
         std::unique_ptr<RankLinearSystem> _rankLinear;
         std::unique_ptr<IndependentLinearSystems> _independentLinear;
         index _liveIterationLimit = _config.Domains().front().settings.implicit.iterations;
+        /// Identical on the whole control communicator, including nonmembers.
+        uint64_t _implicitRevision = 0;
         ImplicitLinearSettings _liveLinear = _config.Domains().front().settings.implicit.linear;
         void PublishImplicitSettings(index domain, const ImplicitSettings &controls, bool updatePseudoCFL);
         std::unique_ptr<ConnectedPressureGauge> _pressureGauge;
@@ -113,21 +115,22 @@ namespace DNDS::Cauchy
         real _time = 0;
         uint64_t _step = 0;
         std::optional<Json> _restoredOutputController;
+        bool _resumedWithoutController = false;
         /// Duration of an in-flight transient checkpoint, even on ranks
         /// outside its domain. Consumed by the first completed attempt.
         std::optional<real> _resumedTrialDt;
         std::function<bool(index stage, index completedIteration)> _stopAfterCorrection;
         /// Control-wide output boundary, including ranks with no local session.
         /// Called after every local cursor is published, before any rebind.
-        std::function<void(index stage, index completedIteration, bool terminal, bool redistributing)> _observePublication;
+        std::function<void(index stage, index completedIteration, bool terminal, bool redistributing, uint64_t trial)> _observePublication;
         using Sessions = std::vector<std::optional<NonlinearSession>>;
         OptionalRef<Sessions> _activeSessions;
         struct PendingRedistribution
         {
-            std::vector<DomainRedistributionInput> domains;
-            index afterIteration = 1;
-            int ghostLayers = 1;
+            std::unique_ptr<PreparedGeometryRedistribution> geometry;
+            index afterIteration;
         };
+        PendingRedistribution PrepareRedistribution(const GeometryRedistributionRequest &, index afterIteration, int ghostLayers) const;
         std::optional<PendingRedistribution> _pendingRedistribution;
         std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
@@ -152,6 +155,9 @@ namespace DNDS::Cauchy
         /// Queue a collective same-geometry redistribution of the complete
         /// finest domain group. Call on every simulation rank, serialized with
         /// stepping; inputs are in configuration order (unused on nonmembers).
+        /// Geometry and parent routes are prepared before queue admission.
+        /// A rejected request leaves the current ownership and queue intact.
+        /// Keep the source geometry fixed while a request is pending.
         /// It is consumed after the specified nonlinear round is published,
         /// including pressure projection and completed interface exchanges.
         /// No communication or allocations are added when no request is queued.
@@ -206,7 +212,10 @@ namespace DNDS::Cauchy
         /// any output-time snapping. Reports follow global domain order.
         /// An exact transient resume reuses the saved trial duration and
         /// reports no new limiter work until that attempt finishes.
-        real SelectPhysicalStep(const TimeSettings &, std::vector<PhysicalStepLimit> &reports);
+        /// The optional hard maximum limits subsequent endpoint snapping.
+        /// A nominal time.dt alone may be rounded up within snap tolerance.
+        real SelectPhysicalStep(const TimeSettings &, std::vector<PhysicalStepLimit> &reports,
+                                OptionalRef<real> hardDt = {});
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         const ImmersedUpdate &LastImmersedUpdate() const { return _immersedUpdate; }

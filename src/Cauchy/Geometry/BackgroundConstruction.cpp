@@ -19,7 +19,9 @@ namespace DNDS::Cauchy
     CartesianMeshSettings InitialBackgroundSizing(const SimulationConfig &config, index bg, real time)
     {
         const auto &mesh = config.Domains().at(bg).settings.mesh;
-        auto cart = PosedBackgroundSizing(config, time).value_or(mesh.cartesian);
+        // On replay the archive owns the initial leaves. Moving caps are
+        // applied later against that frame, during the coupled size update.
+        auto cart = mesh.cartesian.archive.empty() ? PosedBackgroundSizing(config, time).value_or(mesh.cartesian) : mesh.cartesian;
         cart.meshSizeSources.clear();
         if (mesh.dimension == 3 && config.TreeOverset()->foregroundPolicy == "B" && cart.balance == "face")
             cart.balance = "faceEdge";
@@ -69,27 +71,13 @@ namespace DNDS::Cauchy
             const auto initial = InitialBackgroundSizing(config, bg, 0);
             const auto context = BackgroundOrdering(placement, bg).context;
             const bool member = placement.DomainRank(bg) >= 0;
-            auto size = ResolveOversetSizing(config, 0, 1);
-            const auto ordering = cart.ordering == "morton" ? DT::SfcOrdering::Morton : DT::SfcOrdering::Hilbert;
             Runtime::Array<uint32_t> keys(Runtime::RowLayout::Dense(0, dim + 1));
-            CT::CartesianRoot<dim> root;
-            CT::PeriodicAxes<dim> periodic;
-            std::array<int32_t, 2 * dim> zones{};
-            root.side = initial.side;
-            for (int i = 0; i < dim; ++i)
-            {
-                root.origin[i] = initial.origin[i];
-                periodic.enabled[i] = initial.periodicAxes[i];
-                for (int j = 0; j < dim; ++j)
-                    root.axes[i][j] = initial.axes[i][j];
-                for (int s : {2 * i, 2 * i + 1})
-                    zones[s] = periodic.enabled[i] ? 0 : initial.boundaryZones[s];
-            }
+            BackgroundDescription<dim> description{};
             // A partition-only run needs the same base grid and foreground
             // inputs as regular startup. Keep one slot per fitted size source
             // plus the BG, even on ranks outside the background prefix.
             const MPIInfo control(context->Communicator());
-            const size_t bodies = size ? size->foreground.size() : 0;
+            const size_t bodies = group.foregroundSizing ? group.foreground.size() : 0;
             std::optional<DomainConfig> background;
             std::vector<DomainSetupTimings> timings(bodies + 1);
             std::vector<std::optional<DomainMeshInput>> inputs(bodies + 1);
@@ -128,6 +116,7 @@ namespace DNDS::Cauchy
                         {
                             DNDS_check_throw_info(base.solid.Faces().NumActiveOwned() == base.space.Cells().NumOwned(),
                                                   "sized background requires initially fluid cells");
+                            description = BackgroundDescription<dim>::From(base.space.Mesh());
                             keys = base.space.Mesh().Topology().OwnedKeys();
                         }
                         else DNDS_check_throw_info(false, "unexpected background geometry");
@@ -136,7 +125,14 @@ namespace DNDS::Cauchy
                 for (size_t b = 0; b < bodies; ++b)
                     if (prepared[b]) meshes[b] = prepared[b]->UnstructuredOwner();
                 prepared.clear(); });
-            auto tree = Tree::FromOwnedArray(context, cart.height, ordering, std::move(keys));
+            static_assert(std::is_trivially_copyable_v<BackgroundDescription<dim>>);
+            MPI_Bcast(&description, sizeof(description), MPI_BYTE, 0, context->Communicator());
+            const auto &root = description.root;
+            CT::PeriodicAxes<dim> periodic;
+            periodic.enabled = description.periodic;
+            const auto limits = AdmitOversetSizing(config, bg, root.side, description.height);
+            auto size = ResolveOversetSizing(config, limits, 0, 1);
+            auto tree = Tree::FromOwnedArray(context, description.height, description.ordering, std::move(keys));
             if (size)
             {
                 if (!cart.meshSizeSources.empty())
@@ -195,8 +191,8 @@ namespace DNDS::Cauchy
             if (member)
                 try
                 {
-                    auto finalTree = Tree::FromOwnedArray(placement.Context(bg), cart.height, ordering, tree.OwnedKeys());
-                    auto space = CT::CartesianCellSpace<dim>::Build(CT::CartesianTreeMesh<dim>::Build(std::move(finalTree), root, nullptr, zones, periodic));
+                    auto finalTree = Tree::FromOwnedArray(placement.Context(bg), description.height, description.ordering, tree.OwnedKeys());
+                    auto space = CT::CartesianCellSpace<dim>::Build(CT::CartesianTreeMesh<dim>::Build(std::move(finalTree), root, nullptr, description.zones, periodic));
                     result.emplace(space, CT::CartesianSolidMask<dim>::Prepare(space, {}));
                 }
                 catch (...)

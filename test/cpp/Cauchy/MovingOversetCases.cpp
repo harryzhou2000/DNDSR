@@ -84,6 +84,82 @@ TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the c
     }
 }
 
+TEST_CASE("Reconstructed overset refinement keeps complete child families conservative at transferOrder one")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    for (int degree : {2, 3})
+    {
+        CAPTURE(degree);
+        auto input = MovingInput(mpi.size, false);
+        auto &num = input["defaults"]["numerics"];
+        num["reconstruction"] = "variational";
+        num["cfv"] = {{"maxOrder", degree}, {"intOrder", degree == 2 ? 3 : 5}};
+        num["reconstructionIterations"] = 6;
+        auto &group = input["treeOverset"];
+        group["transferOrder"] = 1;
+        group["foregroundSizing"] = false;
+        C::OversetUpdateRequest request;
+        if (degree == 2)
+        {
+            // The moving region just reaches the negative-x neighbor
+            // during this interval. The automatic request itself stays empty.
+            C::CartesianSizeRegionSettings cap;
+            cap.size = .15625;
+            cap.region.center = {.102, 3.28, 0.};
+            cap.region.radius = .1;
+            group["foreground"][0]["sizeRegions"] = C::Json::array({C::Json(cap)});
+        }
+        else
+        {
+            auto &size = request.size.emplace();
+            size.backgroundCap = .15625;
+            size.version = 2;
+            size.settings.maximumLevel = 6;
+            size.settings.minimumSide = .15625;
+            size.settings.balanceRoundLimit = 9;
+        }
+        C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        REQUIRE(sim.Advance(.005).accepted);
+        {
+            auto &bg = sim.GetDomain(0);
+            auto write = bg.Dofs().WriteOwned();
+            const auto layout = write.ComponentLayout();
+            const auto values = layout.View();
+            for (T::I i = 0; i < bg.Dofs().Space().OwnedRows(); ++i)
+            {
+                const auto x = bg.Discretization().Metrics().GetCellCent(i);
+                values(i, 0) = 1. + .02 * (x[0] * x[0] + (x[1] - 3.28) * (x[1] - 3.28));
+            }
+        }
+        const auto mean = [&](int expected)
+        {
+            const auto &bg = sim.GetDomain(0);
+            const auto u = bg.Dofs().CoupledField().Owned().Read();
+            double sum[2]{};
+            for (T::I i = 0; i < bg.Dofs().Space().OwnedRows(); ++i)
+            {
+                const auto x = bg.Discretization().Metrics().GetCellCent(i);
+                if (x[0] < 0 && x[0] > -.3125 && x[1] > 3.125 && x[1] < 3.4375)
+                {
+                    ++sum[0];
+                    sum[1] += u.View()(i, 0);
+                }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, sum, 2, MPI_DOUBLE, MPI_SUM, mpi.comm);
+            CHECK(sum[0] == expected);
+            return sum[1] / expected;
+        };
+        const auto before = mean(1);
+        sim.UpdateTreeOverset(request);
+        CHECK(mean(4) == doctest::Approx(before).epsilon(5e-14));
+        const auto &stats = sim.GetOversetDiagnostics();
+        CHECK_FALSE(stats.constantFallback);
+        CHECK(stats.transferOrder == 1);
+        CHECK(stats.prolongationOrder == 2);
+    }
+}
+
 TEST_CASE("Overset positivity totals include every owned row once across dislocated domains")
 {
     DNDS::MPIInfo world;

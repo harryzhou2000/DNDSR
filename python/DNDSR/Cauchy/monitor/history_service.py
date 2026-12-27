@@ -89,10 +89,18 @@ class HistoryIndex:
             stat = path.stat()
             s.update(size=stat.st_size, stamp=stat.st_mtime_ns,
                      tail=self.tail(path, s['end']))
-        header = next((s['header']
-                      for s in cache['segments'] if s['header']), [])
-        if any(s['header'] and s['header'] != header for s in cache['segments']):
-            raise ValueError('history segment schema changed')
+        header = []
+        for s in cache['segments']:
+            if not s['header']:
+                continue
+            if header and s['header'] != header:
+                # Legacy checkpoints rotate when observation clocks appear.
+                upgraded = header + ['observation_time']
+                if header[-1] != 'force_t_z':
+                    upgraded += ['residual_time', 'coupled_time_0', 'coupled_time_1']
+                if s['header'] != upgraded:
+                    raise ValueError('history segment schema changed')
+            header = s['header']
         total = sum(s['rows'] for s in cache['segments'])
         position, reset = 0, False
         if args.get('cursor'):
@@ -118,7 +126,7 @@ class HistoryIndex:
                     f.readline()
                 while local < s['rows'] and len(rows) < limit:
                     values = next(csv.reader([f.readline().decode()]))
-                    if len(values) != len(header):
+                    if len(values) != len(s['header']):
                         raise ValueError('malformed complete CSV row')
                     row = {}
                     for k, v in zip(header, values):
@@ -134,7 +142,7 @@ class HistoryIndex:
                         continue
                     if (math.isfinite(lo) or math.isfinite(hi)) and (row.get(axis) is None or not lo <= row[axis] <= hi):
                         continue
-                    rows.append({k: row[k] for k in columns})
+                    rows.append({k: row.get(k) for k in columns})
                     indices.append(ordinal)
             if len(rows) == limit:
                 break

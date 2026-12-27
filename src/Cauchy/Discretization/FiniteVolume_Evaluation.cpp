@@ -384,14 +384,16 @@ namespace DNDS::Cauchy
 
         void Validate(bool samplingOnly)
         {
+            DNDS_check_throw_info(work.owner == _data && reconstruction.owner == _data &&
+                                      std::isfinite(time) &&
+                                      engine.Owns(stream) && engine.Owns(communication) &&
+                                      stream.Context().device == plan.Device() &&
+                                      communication.Context().device == plan.Device(),
+                                  "foreign equation workspace/state, invalid time or stream placement");
+            plan.ValidateWorkspace(state, work);
+            reconstruction.binding.Check(state);
             if (samplingOnly)
-            {
-                plan.ValidateWorkspace(state, work);
-                DNDS_check_throw_info(engine.Owns(stream) && engine.Owns(communication) &&
-                                          stream.Context().device == plan.Device() && communication.Context().device == plan.Device(),
-                                      "sampling refresh stream or placement differs");
                 return;
-            }
             if (!auxiliary && work.rhsAuxiliary)
                 auxiliary.Emplace(*work.rhsAuxiliary);
             gradientAuxiliary = auxiliary && (_data->fluxPolicy.UsesDESDissipation() ||
@@ -411,14 +413,6 @@ namespace DNDS::Cauchy
             work.faceFallbacks = {};
             work.diagnostics.Reset();
             work.characteristicFallbacks = 0;
-            DNDS_check_throw_info(work.owner == _data && reconstruction.owner == _data &&
-                                      std::isfinite(time) &&
-                                      engine.Owns(stream) && engine.Owns(communication) &&
-                                      stream.Context().device == plan.Device() &&
-                                      communication.Context().device == plan.Device(),
-                                  "foreign equation workspace/state, invalid time or stream placement");
-            plan.ValidateWorkspace(state, work);
-            reconstruction.binding.Check(state);
             if (residual)
             {
                 DNDS_check_throw_info((!_data->fluxPolicy.UsesDESDissipation() && (work.meanOnly || !_data->settings.numerics.ransCellCenterViscosity)) ||
@@ -924,7 +918,7 @@ namespace DNDS::Cauchy
                 work.PublishSpatialObservation(*residual);
             work.boundaryMomentumCurrent = bool(residual);
             work.boundaryFacialFluxCurrent = bool(residual) && work.captureBoundaryFlux;
-            if (_data->fluxPolicy.UsesDESDissipation() && plan.HasInterfaces())
+            if (_data->fluxPolicy.UsesDESDissipation() && _data->settings.interfaceDonor)
                 work.rhsTurbulence = auxiliary->cellTurbulentViscosity;
             work.rhsState.emplace(state, boundary, time);
             if (reconstruction.coefficients)
@@ -1035,7 +1029,7 @@ namespace DNDS::Cauchy
 
     void SpatialBatch::Run(Admission checks, R::EagerEngine &engine,
                            const R::ExecutionStream &compute, const R::ExecutionStream &communication,
-                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, OptionalRef<SpatialBatch> batch, bool asynchronous, OptionalRef<const std::vector<index>> explicitSlots)
+                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, OptionalRef<SpatialBatch> batch, bool asynchronous, OptionalRef<const std::vector<index>> explicitSlots, bool seed)
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         using Frame = FiniteVolume::SpatialFrame;
@@ -1325,7 +1319,7 @@ namespace DNDS::Cauchy
             halos.Consume(schedule, compute);
             // The observation schedule must survive one producer failing.
             // CUDA control-only ranks also join the same admission.
-            const bool observe = batch ? ((explicitSlots && !asynchronous) || batch->_measureSweeps.at(iteration))
+            const bool observe = batch ? (seed || batch->_measureSweeps.at(iteration))
                                        : frames.front()->Sweeping(iteration) && frames.front()->MeasuresSweep(iteration);
             std::vector<PackedSums::Contribution> parts;
             halos.Local([&]
@@ -1493,7 +1487,7 @@ namespace DNDS::Cauchy
             requests.push_back({input});
             requests.back().seedSweep = true;
         }
-        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 1, _orders, false, std::ref(*this), false, std::cref(slots));
+        Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 1, _orders, false, std::ref(*this), false, std::cref(slots), true);
     }
 
     void SpatialBatch::EvaluateMeans(const std::vector<MeanResidual> &inputs)
@@ -1689,14 +1683,14 @@ namespace DNDS::Cauchy
         requests.reserve(inputs.size());
         for (const auto &input : inputs)
             requests.push_back({input});
-        DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete donor batch");
+        DNDS_check_throw_info(inputs.size() == _donors.size(), "incomplete donor batch");
         return requests;
     }
 
     void SpatialBatch::PrepareDonors(const std::vector<SpatialInput> &inputs, bool reconstruct)
     {
         Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(),
-            DonorRequests(inputs), _sweeps, _orders, !reconstruct, std::ref(*this));
+            DonorRequests(inputs), _sweeps, _orders, !reconstruct, std::ref(*this), false, std::cref(_donors));
     }
 
     void SpatialBatch::ExchangeRestoredFields(const R::CommunicationContext &checked,
@@ -1725,7 +1719,7 @@ namespace DNDS::Cauchy
                            {
             DNDS_check_throw_info(checked.ChecksCollectivePreflight(), "checkpoint traces require checked admission");
             requests = DonorRequests(inputs); });
-        Run({checked}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, std::ref(*this));
+        Run({checked}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, std::ref(*this), false, std::cref(_donors));
     }
 
     void SpatialBatch::EvaluateExplicit(const std::vector<ExplicitResidual> &inputs)
@@ -1758,6 +1752,11 @@ namespace DNDS::Cauchy
         for (const auto &r : inputs)
         {
             auto &dependency = dependencies.emplace_back(r.context.AcquireEvaluationDependency());
+            // A published fine trace has already installed an alias for each
+            // coarse workspace. Replaying the fine packet here would bypass
+            // that alias and use the wrong layout for a center-only level.
+            if (level && dependency && !dependency->publicationPending)
+                dependency.reset();
             requests.push_back({r.input, std::ref(r.residual), std::ref(r.auxiliary), dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency) : OptionalRef<const QueuedEvaluationDependency>{}, r.sourceDerivative, {}, std::ref(r.publication)});
         }
         Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, level ? 0 : _sweeps, level ? 0 : _orders, false, std::ref(*this), true, std::cref(slots));

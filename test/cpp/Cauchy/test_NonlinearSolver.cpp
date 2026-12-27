@@ -538,6 +538,61 @@ TEST_CASE("DITR confirmation reopens both native stages and respects the live co
     CHECK(C::NonlinearSolveState::FromJson(state->ToJson()).consecutiveReady == state->consecutiveReady);
 }
 
+TEST_CASE("DITR steering tests the current residual once before another pair can start")
+{
+    C::ImplicitSettings settings;
+    settings.iterations = 4;
+    settings.relativeTolerance = 0;
+    settings.absoluteTolerance = .1;
+    bool cap = false, tighten = false;
+    SUBCASE("cap at a pending confirmation") { cap = true; }
+    SUBCASE("tighten while held") { tighten = true; }
+    SUBCASE("accept the current observation") { settings.absoluteTolerance = .001; }
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    C::NonlinearSolveSetup setup(settings, schema, mpi.rank, "ditrSequential2Stage",
+                                 {2, C::NonlinearDetail::ResidualObservation::AfterUpdate, true});
+    C::NonlinearProblem problem;
+    auto state = std::make_shared<C::NonlinearSolveState>();
+    problem.control.state = state;
+    int corrections = 0, observations = 0;
+    problem.advanceStage = [&](int, auto &, bool apply)
+    { corrections += int(apply); };
+    problem.evaluate = [] {};
+    problem.measure = [&](auto &residual)
+    {
+        residual[0] = observations++ == 0 ? 1. : .01;
+    };
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    auto session = C::NonlinearSession::Prepare(setup, 0, std::move(problem));
+    C::NonlinearSolveGroup group;
+    group.domains.emplace_back(session);
+    group.ditrConfirmations = cap || tighten ? 1 : 0;
+    group.stopAfterCorrection = [&]
+    {
+        if (group.Iteration() == 1)
+        {
+            if (cap)
+                settings.iterations = 1;
+            else
+                settings.absoluteTolerance = tighten ? .001 : .1;
+            session.UpdateSettings(settings);
+        }
+        return false;
+    };
+    C::SolveNonlinearGroup(group);
+    const int expected = tighten ? 4 : 1;
+    CHECK(session.Report().iterations == expected);
+    CHECK(corrections == 2 * expected);
+    CHECK(observations == expected + 1);
+    CHECK(state->terminal);
+    CHECK(state->capped == (cap || tighten));
+    CHECK(state->converged == !(cap || tighten));
+    CHECK(state->consecutiveReady == (cap ? 1 : 0));
+    CHECK(state->referenceResidual[0] == 1.);
+    CHECK(state->residualTargetRatio == doctest::Approx(tighten ? 10. : .1));
+}
+
 TEST_CASE("Pseudo-CFL growth starts after the configured nonlinear correction")
 {
     C::ImplicitSettings settings;

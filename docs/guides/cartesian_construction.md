@@ -53,6 +53,11 @@ Set `mesh.cartesian.archive` to a native `.dnds.h5` file containing the
 `cartesian_tree` and `cartesian_solid` groups. Both frontends read the tree and
 whole-box certificates together and evenly distribute the stored SFC rows.
 The archive supplies the physical frame, outer zone IDs and leaf topology.
+Fitted BG sizing uses the archived side and logical height on startup,
+restart and subsequent updates. An omitted `maximumLevel` is capped by the
+archived height. An explicit level beyond that height, or a `minimumSide`
+larger than the finest side allowed by the selected level, fails admission.
+The Cartesian frame fields may be omitted when reading a native tree.
 When using a logical half wall, the symmetry plane uses the archived
 frame. Configure the same symmetry-side zone ID as the archive and
 assign it a stationary `slipWall` condition.

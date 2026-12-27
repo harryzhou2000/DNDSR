@@ -75,7 +75,7 @@ namespace DNDS::Cauchy
         for (auto local : _placement.LocalDomains())
             domainProgressWriter |= _placement.DomainRank(local) == 0;
         auto setupLogger = std::make_shared<OperationalLogger>(
-            _config.Output(), MPIWorldRank(), domainProgressWriter);
+            _config.Output(), _placement.Rank(), domainProgressWriter);
         const int requestedWorkers = OMP::DistributedThreads();
         const int observedWorkers = Diagnostics::SetupProgress::ObservedWorkers(requestedWorkers);
         const int ingressWorkers = OMP::IngressThreads();
@@ -229,10 +229,9 @@ namespace DNDS::Cauchy
     void Simulation::PrepareDonors(std::vector<std::unique_ptr<Domain>> &domains, int slot, bool reconstruct, real time)
     {
         std::vector<SpatialInput> inputs;
-        inputs.reserve(_placement.LocalDomains().size());
-        for (auto &domain : domains)
-            if (domain)
-                inputs.push_back(domain->InterfaceInput(slot, reconstruct, time));
+        inputs.reserve(_spatialBatch->DonorSlots().size());
+        for (const auto id : _spatialBatch->DonorSlots())
+            inputs.push_back(domains[id]->InterfaceInput(slot, reconstruct, time));
         _spatialBatch->PrepareDonors(inputs, reconstruct);
     }
 
@@ -278,11 +277,8 @@ namespace DNDS::Cauchy
             {
                 PrepareDonors(domains, 0, prepared, _time);
                 std::vector<InterfaceDomainInput> ports(domains.size());
-                for (index iDomain = 0; iDomain < index(domains.size());
-                     ++iDomain)
-                    if (auto &domain = domains[iDomain])
-                        ports[iDomain] = {
-                            domain->PublishInterfaceDonor(0, prepared)};
+                for (const auto id : _spatialBatch->DonorSlots())
+                    ports[id] = {domains[id]->PublishInterfaceDonor(0, prepared)};
                 interfaces->Refresh(ports, _time, {});
                 for (index iDomain = 0; iDomain < index(domains.size());
                      ++iDomain)
@@ -462,6 +458,7 @@ namespace DNDS::Cauchy
             _rankLinear->UpdateTolerances(linear);
         _liveIterationLimit = settings.front().iterations;
         _liveLinear = linear;
+        ++_implicitRevision;
         for (index i : _placement.LocalDomains())
             PublishImplicitSettings(i, resolved[i], !updatePseudoCFL.empty() && updatePseudoCFL[i]);
     }
@@ -482,6 +479,7 @@ namespace DNDS::Cauchy
         controls.ValidateLiveControls();
         if (time.method == "ditr")
             controls = time.ditr.ResolveControls(controls);
+        ++_implicitRevision;
         PublishImplicitSettings(iDomain, controls, updatePseudoCFL);
     }
 

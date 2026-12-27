@@ -267,12 +267,16 @@ exchanged between sweeps. The simulation communicator handles stage
 agreement, interface coordination and joint termination.
 
 Serialized BDF/DIRK stages and coupled DITR groups use the same candidate
-reservation/commit transaction. For DITR with interfaces, the controller first
-prepares independent intermediate and endpoint boundary packets. Each packet owns
+reservation/commit transaction. For DITR the controller admits the trial on all ranks. A source half-step or
+wall constraint can change an outgoing donor at the accepted time. In that
+case the controller refreshes predictor and prepared traces from the trial
+before evaluating the initial rate. The accepted packet remains available
+for rollback. The controller then prepares independent intermediate and
+endpoint packets. Each packet owns
 its sampled equation rows and publication metadata, so preparing the endpoint
 cannot invalidate the intermediate state through the interface coordinator's reusable
-incoming allocation. Stage-frozen mode retains those packets. Nonlinear
-refresh uses separate intermediate and endpoint routes. A moving fitted system
+incoming allocation. Each nonlinear update refreshes the intermediate and
+endpoint routes separately. A moving fitted system
 also builds a correction graph for each slot. At acceptance and restart,
 DITR reconstructs traces at the accepted pose before the next initial rate.
 
@@ -402,7 +406,6 @@ flowchart TD
   E --> F[Resample and publish stage traces]
   F --> G[Explicit update or per-domain or rank-local implicit correction]
   G -->|Another round with nonlinear refresh| E
-  G -->|Another round with frozen packets| G
   G --> H[Complete the stage group]
   H --> I{Final stage?}
   I -->|no| A
@@ -417,9 +420,13 @@ absolute total energy are unchanged. Intrinsic mesh geometry/VR caches stay in
 their reference frame. A new stage-time pose rebuilds correspondence/sampling;
 the predictor/refined rounds at that time reuse stable scratch and persistent
 native result bindings. Surface connections share a single `refreshCadence`.
-The default `stageFrozen` holds these values for the stage solve.
-`nonlinearIteration` refreshes them each nonlinear round. TreeOverset always
-uses nonlinear refresh. Linear coupling is selected separately.
+The default `nonlinearIteration` refreshes each implicit round, including
+each slot of DITR. TreeOverset uses the same physical cadence. Explicit
+SSPRK3 also accepts `stageFrozen` and primes traces at each stage. Linear
+coupling is selected separately. Only domains with outgoing routes enter
+donor sweeps. They publish the prepared DES shield when enabled, even if
+they have no receiving boundary of their own. The predictor may use a
+unit shield before that field exists.
 
 Accepted and trial boundary packets use separate allocations. Repeated trial
 rounds reuse scratch; commit swaps packet handles, and discard restores the

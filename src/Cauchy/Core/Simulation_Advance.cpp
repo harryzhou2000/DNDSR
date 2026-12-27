@@ -48,8 +48,9 @@ namespace DNDS::Cauchy
             /// event, but must retire their accepted interface transfers too.
             void Finish()
             {
-                CompletionEvent().WaitHost();
-                Complete();
+                std::lock_guard<std::mutex> lock(_mutex);
+                if (!_operation.Finished())
+                    _operation.Complete();
             }
             std::optional<BoundaryInputs> Inputs(index domain)
             {
@@ -77,32 +78,34 @@ namespace DNDS::Cauchy
     {
         const TimelineScope timeline("Cauchy/Step", std::int64_t(_step));
         DNDS_check_throw_info(!_awaitingOversetRestart && !_awaitingImmersedRestart, "read accepted moving geometry fields before stepping");
-        real limits[2]{dt, -dt};
-        int valid = std::isfinite(dt) && dt > 0;
-        valid = _controlReductions.Value<Runtime::Reduction::Min>(valid);
-        DNDS_check_throw_info(valid, "invalid coordinated Cauchy timestep");
-        _controlReductions.Reduce<Runtime::Reduction::Min>(
-            SpanView<real>{limits, 2});
-        DNDS_check_throw_info(limits[0] == -limits[1], "simulation ranks requested different timesteps");
-        const bool movingOverset = _tree && _config.TreeOverset()->motionInterval > 0;
-        int targetFlags[2]{int(acceptedTime.has_value()), -int(acceptedTime.has_value())};
-        _controlReductions.Reduce<Runtime::Reduction::Min>(
-            SpanView<int>{targetFlags, 2});
-        DNDS_check_throw_info(targetFlags[0] == -targetFlags[1], "simulation ranks disagree on exact accepted-time snapping");
-        real acceptedTarget = acceptedTime.value_or(0);
-        if (acceptedTime)
+        // A floating minimum can hide a NaN on just one participant. Admit
+        // every local clock and optional target before comparing extrema.
+        const real expected = _time + dt;
+        const bool validStep = std::isfinite(dt) && dt > 0 &&
+                               ((_config.Time().steady && !acceptedTime) || (std::isfinite(expected) && expected > _time));
+        const int snapping = int(acceptedTime.has_value());
+        const real target = acceptedTime.value_or(_time);
+        bool validTarget = !snapping || (std::isfinite(target) && target > _time);
+        if (snapping && validStep && validTarget)
         {
-            real targets[2]{acceptedTarget, -acceptedTarget};
-            _controlReductions.Reduce<Runtime::Reduction::Min>(
-                SpanView<real>{targets, 2});
-            DNDS_check_throw_info(targets[0] == -targets[1] && std::isfinite(acceptedTarget) && acceptedTarget > _time,
-                                  "simulation ranks requested different or invalid exact accepted times");
-            const real expected = _time + dt;
             const real tolerance = 8 * std::numeric_limits<real>::epsilon() *
-                                   std::max({real(1), std::abs(expected), std::abs(acceptedTarget)});
-            DNDS_check_throw_info(std::abs(expected - acceptedTarget) <= tolerance,
-                                  "exact accepted time is inconsistent with the requested timestep");
+                                   std::max({real(1), std::abs(expected), std::abs(target)});
+            validTarget = std::abs(expected - target) <= tolerance;
         }
+        const bool clocksMatch = std::isfinite(_time) && std::all_of(_domains.begin(), _domains.end(), [&](const auto &domain)
+                                                                     { return !domain || (domain->Time() == _time && domain->Epoch().acceptedStep == _step); });
+        int admission[]{validStep, snapping, -snapping, validTarget, clocksMatch};
+        _controlReductions.Reduce<Runtime::Reduction::Min>(SpanView<int>{admission, 5});
+        DNDS_check_throw_info(admission[0], "invalid coordinated Cauchy timestep");
+        DNDS_check_throw_info(admission[1] == -admission[2], "simulation ranks disagree on exact accepted-time snapping");
+        DNDS_check_throw_info(admission[3], "invalid exact accepted time or inconsistent with the requested timestep");
+        DNDS_check_throw_info(admission[4], "domain advanced outside its Simulation");
+        real limits[]{dt, -dt, _time, -_time, target, -target};
+        _controlReductions.Reduce<Runtime::Reduction::Min>(SpanView<real>{limits, snapping ? 6 : 4});
+        DNDS_check_throw_info(limits[0] == -limits[1], "simulation ranks requested different timesteps");
+        DNDS_check_throw_info(limits[2] == -limits[3], "simulation ranks disagree on the accepted clock");
+        DNDS_check_throw_info(!snapping || limits[4] == -limits[5], "simulation ranks requested different exact accepted times");
+        const bool movingOverset = _tree && _config.TreeOverset()->motionInterval > 0;
         // Check all externally supplied clock values before an endpoint
         // can consume a pending reassembly or advance the BG lifetime.
         if (movingOverset)
@@ -135,10 +138,8 @@ namespace DNDS::Cauchy
             const auto ports = [&](bool prepared, int coupledStage)
             {
                 std::vector<InterfaceDomainInput> inputs(_domains.size());
-                for (index iDomain = 0; iDomain < index(_domains.size()); ++iDomain)
-                    if (auto &domain = _domains[iDomain])
-                        inputs[iDomain] = {
-                            domain->PublishInterfaceDonor(coupledStage, prepared)};
+                for (const auto id : _spatialBatch->DonorSlots())
+                    inputs[id] = {_domains[id]->PublishInterfaceDonor(coupledStage, prepared)};
                 return inputs;
             };
             const auto refresh = [&](real time, int stage, bool prepared,
@@ -195,7 +196,10 @@ namespace DNDS::Cauchy
                 // installing callbacks that can run on that same lane. Delay
                 // the receiver binding until its normal consumption point so
                 // cached auxiliaries still see a pending publication.
-                if (retainStage)
+                // Checked runs admit every receiver together, including on
+                // control-only ranks. Unchecked callbacks remain local.
+                const bool admitted = retainStage || _config.CheckLocalBatches();
+                if (admitted)
                     publication->Finish();
                 for (index iDomain = 0; iDomain < index(_domains.size());
                      ++iDomain)
@@ -207,7 +211,7 @@ namespace DNDS::Cauchy
                         QueuedEvaluationDependency dependency;
                         dependency.completion = completion;
                         dependency.owner = publication;
-                        auto packet = retainStage ? publication->Inputs(iDomain) : publication->PendingInputs(iDomain);
+                        auto packet = admitted ? publication->Inputs(iDomain) : publication->PendingInputs(iDomain);
                         DNDS_check_throw_info(packet, "missing interface receiver packet");
                         dependency.incoming = std::make_shared<const BoundaryInputs>(
                             retainStage ? domain->RetainInterfaceInput(*packet, coupledStage) : std::move(*packet));
@@ -245,6 +249,7 @@ namespace DNDS::Cauchy
                 group.reductions.Emplace(_controlReductions);
                 group.policy = _updatePolicy;
                 group.ditrConfirmations = _config.Time().ditr.confirmations;
+                group.controlRevision.Emplace(_implicitRevision);
                 group.collectiveChecks = _nonlinearCollectiveChecks;
                 const bool beforeUpdate = _updatePolicy->Descriptor().observation == NonlinearDetail::ResidualObservation::BeforeUpdate;
                 if (_stopAfterCorrection)
@@ -285,7 +290,7 @@ namespace DNDS::Cauchy
                 {
                     const bool redistributing = _pendingRedistribution && iteration >= _pendingRedistribution->afterIteration;
                     if (_observePublication)
-                        _observePublication(description.stage, iteration + index(beforeUpdate && !terminal), terminal, redistributing);
+                        _observePublication(description.stage, iteration + index(beforeUpdate && !terminal), terminal, redistributing, trialIdentifier);
                     if (redistributing)
                         ApplyPendingRedistribution(sessions);
                 };
@@ -306,29 +311,30 @@ namespace DNDS::Cauchy
             std::vector<std::optional<Domain::CandidateReservation>> candidates(_domains.size());
             const auto prepareAndCommit = [&]() -> StepResult
             {
-                localPhase([&](index, Domain &d)
-                           { d.RequireAcceptedClock(_time, _step); });
                 StageCoordinator stages(_domains, _spatialBatch, _controlReductions,
                                         _placement.Control(), _placement.SimulationRank(0, 0), _config.Time());
+                const auto primeTraces = [&](real time, int stage, int slot, int sweeps)
+                {
+                    PrepareDonors(_domains, slot, false, time);
+                    refresh(time, stage, false, false, slot);
+                    for (int sweep = 0; sweep < sweeps; ++sweep)
+                    {
+                        PrepareDonors(_domains, slot, true, time);
+                        refresh(time, stage, true, false, slot);
+                    }
+                };
+                const auto initial = [&]
+                {
+                    if (_interfaces)
+                        primeTraces(_time, 0, 0, InitialTraceSweeps());
+                };
                 const auto prime = [&](const DomainStageGroup &group)
                 {
-                    // This loop prepares independent frozen stage packets.
-                    // Nonlinear update ordering belongs to the chosen policy.
                     if (_interfaces)
                         for (int slot = 0; slot < group.coupledStages; ++slot)
-                        {
-                            const real time = group.times[size_t(slot)];
-                            PrepareDonors(_domains, slot, false, time);
-                            refresh(time, group.stage, false, false, slot);
-                            const int sweeps = group.implicit ? 1 : InitialTraceSweeps();
-                            for (int sweep = 0; sweep < sweeps; ++sweep)
-                            {
-                                PrepareDonors(_domains, slot, true, time);
-                                refresh(time, group.stage, true, false, slot);
-                            }
-                        }
+                            primeTraces(group.times[size_t(slot)], group.stage, slot, group.implicit ? 1 : InitialTraceSweeps());
                 };
-                if (auto result = stages.Run(dt, trialIdentifier, prime, solveGroup); !result)
+                if (auto result = stages.Run(dt, trialIdentifier, initial, prime, solveGroup); !result)
                     return result;
                 if (_interfaces)
                 {

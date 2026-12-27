@@ -93,6 +93,8 @@ namespace DNDS::Cauchy
             {"message", message}};
         if (!patch.is_null() && !patch.empty())
             out["patch"] = patch;
+        if (!products.is_null())
+            out["products"] = products;
         if (state == "applied" || state == "rejected")
         {
             out["appliedStep"] = appliedStep;
@@ -268,12 +270,18 @@ namespace DNDS::Cauchy
             try
             {
                 const auto &entries = candidate.at("domains");
-                const auto first = entries.at(0).at("settings").at("implicit").get<ImplicitSettings>();
-                first.ValidateLiveControls();
+                const auto admitted = [&](index d)
+                {
+                    auto settings = entries.at(d).at("settings").at("implicit").get<ImplicitSettings>();
+                    settings.ValidateLiveControls();
+                    if (method == "ditr")
+                        timeJson.at("ditr").get<DITRTimeSettings>().ResolveControls(settings);
+                    return settings;
+                };
+                const auto first = admitted(0);
                 for (index d = 1; d < domainCount; ++d)
                 {
-                    const auto other = entries.at(d).at("settings").at("implicit").get<ImplicitSettings>();
-                    other.ValidateLiveControls();
+                    const auto other = admitted(d);
                     const auto mismatch = ImplicitScheduleMismatch(first, other);
                     if (!mismatch.empty())
                         return {false, "live changes require a common implicit schedule on every domain at /implicit" + mismatch};
@@ -307,7 +315,7 @@ namespace DNDS::Cauchy
 
     void RunControl::TransitionUpdateLocked(uint64_t revision, const std::string &kind,
                                             const std::string &state, const std::string &message,
-                                            uint64_t step, index stage, index iteration)
+                                            uint64_t step, index stage, index iteration, Json products)
     {
         for (auto it = _updates.rbegin(); it != _updates.rend(); ++it)
             if (it->revision == revision && it->kind == kind)
@@ -317,6 +325,7 @@ namespace DNDS::Cauchy
                 it->appliedStep = step;
                 it->appliedStage = stage;
                 it->appliedIteration = iteration;
+                it->products = std::move(products);
                 return;
             }
         ControlUpdateRecord rec;
@@ -327,6 +336,7 @@ namespace DNDS::Cauchy
         rec.appliedStep = step;
         rec.appliedStage = stage;
         rec.appliedIteration = iteration;
+        rec.products = std::move(products);
         RecordUpdateLocked(std::move(rec));
     }
 
@@ -412,7 +422,8 @@ namespace DNDS::Cauchy
     ControlUpdateRecord RunControl::EnqueueSnapshot(bool checkpoint, bool visualization,
                                                     ControlBoundary applyAt, bool memory)
     {
-        const bool deferred = applyAt == ControlBoundary::Iteration && !_supportsIterationBoundary;
+        const bool unsupported = checkpoint && _domainCount > 1 && applyAt == ControlBoundary::Iteration;
+        const bool deferred = applyAt == ControlBoundary::Iteration && !_supportsIterationBoundary && !unsupported;
         if (applyAt == ControlBoundary::Auto || deferred)
             applyAt = ControlBoundary::Step;
         std::lock_guard<std::mutex> lock(_mutex);
@@ -422,6 +433,13 @@ namespace DNDS::Cauchy
         record.category = ToString(LiveConfigCategory::Output);
         record.applyAt = ToString(applyAt);
         record.patch = {{"checkpoint", checkpoint}, {"visualization", visualization}, {"memory", memory}};
+        if (unsupported)
+        {
+            record.state = "rejected";
+            record.message = "Multidomain checkpoints require an accepted step. Use applyAt=step for this snapshot.";
+            RecordUpdateLocked(record);
+            return record;
+        }
         if ((!checkpoint && !visualization && !memory) ||
             (memory && !_configuration.at("output").at("diagnostics").at("allocations").get<bool>()))
         {
@@ -506,10 +524,10 @@ namespace DNDS::Cauchy
         TransitionUpdateLocked(revision, "config", "rejected", reason, step, stage, iteration);
     }
 
-    void RunControl::RecordAppliedSnapshot(uint64_t id, uint64_t step, index stage, index iteration)
+    void RunControl::RecordAppliedSnapshot(uint64_t id, uint64_t step, index stage, index iteration, Json products)
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        TransitionUpdateLocked(id, "snapshot", "applied", "snapshot written", step, stage, iteration);
+        TransitionUpdateLocked(id, "snapshot", "applied", "snapshot written", step, stage, iteration, std::move(products));
     }
 
     void RunControl::RecordStopApplied(uint64_t step, index stage, index iteration,

@@ -704,8 +704,9 @@ flowchart TD
 ```
 
 Stage topology, pose and transfer bindings are retained in separate coupled-stage
-slots. `stageFrozen` reuses a stage's packet; `nonlinearIteration` republishes
-donor reconstructions and posts value transfers at the policy's refresh points.
+slots. Both correction modes require `nonlinearIteration`. Each update
+republishes donor reconstructions and posts value transfers at the policy's
+refresh points. Rank-local coupling additionally assembles donor blocks.
 The packet retains its source epoch and storage versions. `InterfaceDonorPublication`
 is a typed retained record of local mean/reconstruction allocations and their
 sampled generations. The active transfer owns it independently of temporary

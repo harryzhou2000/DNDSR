@@ -119,7 +119,17 @@ namespace DNDS::Cauchy
                 if (header.empty())
                     header = s.header;
                 else if (!s.header.empty() && header != s.header)
-                    throw std::runtime_error("history segment schema changed");
+                {
+                    // A pre-clock checkpoint rotates before appending the
+                    // observation columns. No other schema drift is allowed.
+                    auto upgraded = header;
+                    upgraded.push_back("observation_time");
+                    if (header.back() != "force_t_z")
+                        upgraded.insert(upgraded.end(), {"residual_time", "coupled_time_0", "coupled_time_1"});
+                    if (s.header != upgraded)
+                        throw std::runtime_error("history segment schema changed");
+                    header = s.header;
+                }
             }
             auto [position, reset] = HistoryCursor::Resume(arg("cursor"), cache.generation, total);
             auto columns = arg("columns").empty() ? header : Csv::SplitRecord(arg("columns"));
@@ -146,10 +156,10 @@ namespace DNDS::Cauchy
                 {
                     std::getline(in, line);
                     const auto values = Csv::SplitRecord(line);
-                    if (values.size() != header.size())
+                    if (values.size() != s.header.size())
                         throw std::runtime_error("malformed complete CSV row");
                     Json row = Json::object();
-                    for (size_t j = 0; j < header.size(); ++j)
+                    for (size_t j = 0; j < s.header.size(); ++j)
                     {
                         try
                         {

@@ -11,7 +11,6 @@
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 
 namespace DNDS::Cauchy
 {
@@ -77,17 +76,10 @@ namespace DNDS::Cauchy
                 }
                 MPI::LocalStage(mpi, [&]
                                 {
-                    const auto publish = [](const std::string &path, const Json &manifest)
-                    {
-                        std::ofstream file(path);
-                        file << manifest.dump(2) << '\n';
-                        file.close();
-                        DNDS_check_throw_info(bool(file), "cannot publish asynchronous snapshot manifest");
-                    };
                     for (const auto &entry : internalManifests)
-                        publish(entry.first, entry.second);
+                        OutputPlan::PublishManifest(entry.first, entry.second);
                     if (mpi.rank == 0 && !snapshotPath.empty())
-                        publish(snapshotPath, snapshotManifest); });
+                        OutputPlan::PublishManifest(snapshotPath, snapshotManifest); });
             }
         };
     }

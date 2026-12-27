@@ -65,8 +65,24 @@ namespace DNDS::Cauchy
         size.field = std::move(configured);
     }
 
+    OversetSizingLimits AdmitOversetSizing(const SimulationConfig &config, index background, real side, unsigned height)
+    {
+        const auto &cart = config.Domains().at(background).settings.mesh.cartesian;
+        const auto key = "/domains/" + std::to_string(background) + "/settings/mesh/cartesian/maximumLevel";
+        const bool automatic = config.Provenance().at(key) == "schema default";
+        const unsigned level = automatic ? std::min(unsigned(cart.maximumLevel), height) : unsigned(cart.maximumLevel);
+        DNDS_check_throw_info(level <= height, "explicit BG maximumLevel exceeds the admitted tree height");
+        const real finest = std::ldexp(side, -int(level));
+        DNDS_check_throw_info(std::isfinite(finest) && finest > 0 && cart.minimumSide <= finest,
+                              "BG minimumSide is incompatible with maximumLevel on the admitted root");
+        for (const auto &body : config.TreeOverset()->foreground)
+            for (const auto &region : body.sizeRegions)
+                DNDS_check_throw_info(region.size >= finest, "following size is below the admitted BG minimum");
+        return {level, finest};
+    }
+
     std::optional<Geom::TreeOverset::BackgroundSizeUpdate> ResolveOversetSizing(
-        const SimulationConfig &config, real time, uint64_t version, const OversetUpdateRequest &extra, bool legacy)
+        const SimulationConfig &config, OversetSizingLimits limits, real time, uint64_t version, const OversetUpdateRequest &extra, bool legacy)
     {
         if (extra.replaceSizing)
             return extra.size;
@@ -83,9 +99,9 @@ namespace DNDS::Cauchy
             auto &size = result.emplace();
             size.version = version;
             size.backgroundCap = cart.baseSize;
-            size.settings.minimumSide = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
-            size.settings.maximumLevel = cart.maximumLevel;
-            size.settings.balanceRoundLimit = cart.maximumLevel + 1;
+            size.settings.minimumSide = limits.minimumSide;
+            size.settings.maximumLevel = limits.maximumLevel;
+            size.settings.balanceRoundLimit = limits.maximumLevel + 1;
             size.settings.balanceMode = Geom::Cartesian::StaticBalance(cart);
             Geom::Cartesian::ConfigureConstruction(size.settings, cart);
         }

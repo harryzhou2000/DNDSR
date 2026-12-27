@@ -1,4 +1,5 @@
 #include "Cauchy/Bindings/Operators_bind.hpp"
+#include "Cauchy/Bindings/PreloadedMeshFactory.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
@@ -316,17 +317,7 @@ PYBIND11_MODULE(cauchy_pybind11, m)
             }
         });
         return std::make_unique<C::Simulation>(std::move(config), mpi.comm,
-                                               [&](DNDS::index iDomain, const auto &, const auto &domainMPI)
-        {
-            DNDS::MPI::LocalStage(domainMPI, [&]
-            {
-                int comparison = MPI_UNEQUAL;
-                MPI_Comm_compare(meshes[iDomain]->getMPI().comm, domainMPI.comm, &comparison);
-                DNDS_check_throw_info(comparison == MPI_IDENT || comparison == MPI_CONGRUENT,
-                                      "Python mesh communicator differs from configured domain membership/order");
-            });
-            return meshes[iDomain];
-        });
+                                               C::Bindings::PreloadedMeshFactory{meshes}.ForSimulation());
     }),
              py::arg("meshes"), py::arg("mpi"), py::arg("config_json") = "{}", py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("time", &C::Simulation::Time)

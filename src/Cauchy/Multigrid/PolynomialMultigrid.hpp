@@ -104,8 +104,9 @@ namespace DNDS::Cauchy
                                             OptionalRef<const EquationDofs> rate = {}, OptionalRef<const Runtime::Array<real>> derivative = {});
         /// Number of edges below the finest level, fixed at hierarchy setup.
         index CoarseLevelCount() const;
-        /// Refresh inherited linear limits without replacing the level matrices.
-        void UpdateLinearLimits(const ImplicitSettings &fine);
+        /// Refresh the cycle bounds and all coarse smoothers from the admitted
+        /// controls of the shared fine solver. Preserve prepared level overrides.
+        void UpdateSmootherControls(const ImplicitSettings &fine);
         /// Apply one caller-ordered traversal with the configured per-level smoothers.
         /// All domain ranks supply the same steps and frozen stage source.
         NonlinearIterationReport ApplySchedule(const std::vector<Multigrid::FASOperation> &steps,

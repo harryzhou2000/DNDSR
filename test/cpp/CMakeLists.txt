@@ -385,7 +385,7 @@ target_link_libraries(dnds_test_distributed_failure PRIVATE cauchy cfv geom dnds
 set_target_properties(dnds_test_distributed_failure PROPERTIES EXCLUDE_FROM_ALL ON)
 foreach(NP ${DNDS_TEST_NP_LIST})
     if(NP GREATER 1)
-        foreach(MODE factory transfer reducer-completion solver-checked-preflight solver-unchecked-preflight solver-worker)
+        foreach(MODE factory transfer reducer-completion solver-checked-preflight solver-unchecked-preflight solver-worker sampling-binding)
             dnds_register_test(dnds_test_distributed_failure dnds_distributed_failure_${MODE}_np${NP}
                 COMMAND ${CMAKE_COMMAND} "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DNP_FLAG=${MPIEXEC_NUMPROC_FLAG}"
                     "-DNP=${NP}" "-DMPI_FLAGS=${MPIEXEC_PREFLAGS}" "-DFIXTURE=$<TARGET_FILE:dnds_test_distributed_failure>"

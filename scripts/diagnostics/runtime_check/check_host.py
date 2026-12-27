@@ -226,9 +226,10 @@ def check_migrations(args, commands):
     rows = geom / 'Setup/PartitionRows.hpp'
     c = 'DNDS::Cauchy::'
     providers = {
+        c + 'Simulation::PrepareRedistribution':
+            (simulation, [c + 'PreparedGeometryRedistribution::PrepareBatch']),
         c + 'Simulation::ApplyPendingRedistribution':
-            (simulation, [c + 'PreparedGeometryRedistribution::PrepareBatch',
-                          c + 'FiniteVolumePreparation::Redistribute', c + 'DomainInitialization::Migrate',
+            (simulation, [c + 'FiniteVolumePreparation::Redistribute', c + 'DomainInitialization::Migrate',
                           c + 'PreparedGeometryRedistribution::Publish']),
         c + 'Simulation::UpdateTreeOverset': (overset, [c + 'TreeOversetRuntime::Update']),
         'DNDS::Cauchy::PreparedGeometryRedistribution::PrepareBatch':
@@ -283,6 +284,7 @@ def check_migrations(args, commands):
                              *('--root-file=' + str(path.resolve()) for path in local),
                              *('--phase-owner=' + name for name in providers),
                              *('--forbid-loop-waits=' + name for name in recut_drivers),
+                             '--forbid-loop-waits=' + c + 'Simulation::PrepareRedistribution',
                              '--forbid-loop-waits=' + c + 'Simulation::ApplyPendingRedistribution',
                              '--forbid-loop-waits=' + c + 'Simulation::UpdateTreeOverset',
                              '--forbid-loop-waits=DNDS::Cauchy::PreparedGeometryRedistribution::PrepareBatch',
@@ -707,6 +709,15 @@ def main():
         root = 'DNDS::Geom::NativeMeshAssembler::Assembly::NeedsSupport'
         result = check_unit(args, commands, source, root, {root: source},
                             ['--inspect-system-header=array', '--inspect-system-header=optional'])
+        if result:
+            return result
+
+        # The preloaded Python provider runs inside the domain slot loop.
+        # Configuration and returned-communicator agreement live outside it.
+        bindings = Path('src/Cauchy/Bindings')
+        factory = 'DNDS::Cauchy::Bindings::PreloadedMeshFactory::operator()'
+        result = check_unit(args, commands, bindings / 'cauchy_pybind11.cpp', factory,
+                            {factory: bindings / 'PreloadedMeshFactory.hpp'}, ['--inspect-system-header=stl_vector.h'])
         if result:
             return result
 

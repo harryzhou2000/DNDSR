@@ -6,6 +6,8 @@
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Geom/Cartesian/MaterialSizing.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
+#include "DNDS/Serializer/SerializerH5.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include <filesystem>
 #include <cstring>
@@ -408,7 +410,7 @@ TEST_CASE("Passive-only sizing uses the coupled BG prefix before binding and agr
     auto &cart = input["domains"][0]["overrides"]["mesh"]["cartesian"];
     cart["meshSizeSources"] = C::Json::array({{{"file", path}, {"multiplier", 2.}, {"averageMinPasses", 2}}});
     auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
-    const auto resolved = C::ResolveOversetSizing(config, 0, 1);
+    const auto resolved = C::ResolveOversetSizing(config, C::AdmitOversetSizing(config, 0, 10, 9), 0, 1);
     REQUIRE(resolved);
     CHECK(resolved->foreground.empty());
     C::DomainPlacement placement(mpi.comm, config.RankGroups());
@@ -451,6 +453,83 @@ TEST_CASE("Passive-only sizing uses the coupled BG prefix before binding and agr
     CHECK_THROWS(C::BuildSizedBackground(rejected, placement, 0));
 }
 
+TEST_CASE("Fitted sizing follows the archived tree on initial assembly and update")
+{
+    int pid = getpid();
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto path = (std::filesystem::temp_directory_path() / ("cauchy-bg-" + std::to_string(pid) + ".dnds.h5")).string();
+    C::CartesianMeshSettings frame;
+    frame.origin = {-.25, -.25, 0};
+    frame.side = .5;
+    frame.baseSize = .015625;
+    frame.height = 9;
+    frame.maximumLevel = 6;
+    frame.ordering = "morton";
+    frame.periodicAxes = {true, true, false};
+    {
+        const auto context = T::R::CommunicationContext::Duplicate(mpi.comm);
+        const auto grid = C::PrepareCartesianDomainGeometry(2, frame, context);
+        const auto writer = std::make_shared<DNDS::Serializer::SerializerH5>(mpi);
+        writer->OpenFile(path, false);
+        grid.VisitSource([&](const auto &source)
+                         {
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, C::CartesianDomainSource<2>>)
+            {
+                const auto image = T::G::Cartesian::CartesianSolidSnapshot<2>::Capture(source.space, source.solid);
+                image.WriteTreeArchive(context, writer, "cartesian_tree");
+                image.WriteArchive(context, writer, "cartesian_solid");
+            } });
+        writer->CloseFile();
+    }
+    // Scale both foregrounds with the archive so this is the same physical
+    // problem as the standard fixture in a smaller unit system.
+    const auto factory = [](T::I id, const C::DomainConfig &domain, const DNDS::MPIInfo &local)
+    {
+        if (!id)
+            return T::Geometry(id, domain, local);
+        auto mesh = T::Geometry(id, domain, local).UnstructuredOwner();
+        mesh->TransformCoords([](const T::G::tPoint &x) -> T::G::tPoint
+                              { return x * .05; });
+        return C::PreparedDomainGeometry(std::move(mesh));
+    };
+    auto input = T::Input(mpi.size, false, false);
+    auto &group = input["treeOverset"];
+    group["overlap"] = .004;
+    for (int b = 0; b < 2; ++b)
+        group["foreground"][b]["solidPoint"] = {b ? .0825 : -.0825, 0., 0.};
+    auto &cart = input["domains"][0]["overrides"]["mesh"]["cartesian"];
+    std::vector<Signature> expected;
+    for (int variant : {0, 1, 2})
+    {
+        CAPTURE(variant);
+        cart = variant == 0 ? C::Json(frame) : C::Json{{"baseSize", frame.baseSize}};
+        cart["archive"] = path;
+        if (variant < 2)
+            cart["maximumLevel"] = frame.maximumLevel;
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        const auto limits = C::AdmitOversetSizing(config, 0, frame.side, frame.height);
+        CHECK(limits.maximumLevel == (variant == 2 ? 9 : 6));
+        CHECK(limits.minimumSide == std::ldexp(frame.side, -int(limits.maximumLevel)));
+        C::Simulation sim(config, mpi.comm, factory);
+        const auto initial = Samples(sim);
+        if (!variant)
+            expected = initial;
+        CHECK_FALSE(initial.empty());
+        CHECK(initial == expected);
+        sim.UpdateTreeOverset({});
+        CHECK(Samples(sim) == expected);
+    }
+    cart["maximumLevel"] = 10;
+    auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    CHECK_THROWS(C::AdmitOversetSizing(config, 0, frame.side, frame.height));
+    cart["maximumLevel"] = 6;
+    cart["minimumSide"] = .01;
+    config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    CHECK_THROWS(C::AdmitOversetSizing(config, 0, frame.side, frame.height));
+    if (!mpi.rank)
+        std::filesystem::remove(path);
+}
+
 TEST_CASE("Fitted smoothed diameter uses an explicit material field through forced placement")
 {
     auto input = T::Input(mpi.size, false, true);
@@ -459,7 +538,7 @@ TEST_CASE("Fitted smoothed diameter uses an explicit material field through forc
     input["treeOverset"]["foreground"][1]["sizeField"] = "maximumEdge";
     input["treeOverset"]["foreground"][1]["sizeMultiplier"] = 2.;
     auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
-    const auto size = C::ResolveOversetSizing(config, 0, 1);
+    const auto size = C::ResolveOversetSizing(config, C::AdmitOversetSizing(config, 0, 10, 9), 0, 1);
     REQUIRE(size);
     REQUIRE(size->foreground.size() == 2);
     CHECK(size->foreground[0].cellField == "diameter");

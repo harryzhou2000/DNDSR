@@ -194,7 +194,8 @@ namespace DNDS::Cauchy
             update.migrated = counts[2];
             // Restrict full boxes by volume. The direct P1 polynomial is
             // affine so its child average equals its centroid value.
-            const auto plan = CFV::CellAverageTransferPlan<dim>::Prepare(change, 1, old.numbering.get(), &numbering);
+            const auto plan = CFV::CellAverageTransferPlan<dim>::Prepare(
+                change, 1, old.numbering ? OptionalRef(*old.numbering) : nullptr, std::cref(numbering));
             sample.prepare();
             out.history = plan.TryApply({accepted}, 4, [&](size_t, const auto &route)
                                         { return sample.local(route); }, {}, {}, CFV::CellAverageTransferPlan<dim>::SampleOrder::Donor)

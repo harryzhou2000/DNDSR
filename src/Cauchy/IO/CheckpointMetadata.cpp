@@ -57,7 +57,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
             value.erase(key);
         return value;
     }
-    bool ConfigurationSelected(const Json &saved, const Json &current, bool exactInternal)
+    bool ConfigurationSelected(const Json &saved, const Json &current, bool exactInternal, CheckpointLoadMode mode)
     {
         if (!saved.is_object() || !current.is_object())
             return false;
@@ -65,6 +65,16 @@ namespace DNDS::Cauchy::CheckpointMetadata
             return CompatibleConfig(saved) == CompatibleConfig(current);
         const auto selected = SelectRestartConfiguration(current, saved);
         const auto previous = NormalizeCheckpointConfiguration(saved);
+        // Restart control selection intentionally skips interfaces. Inspect
+        // the saved equations before applying any current scheduling policy.
+        const auto &time = previous.at("time");
+        if (mode != CheckpointLoadMode::MeansOnly && previous.contains("interfaces") &&
+            (time.value("steady", false) || time.value("method", "ssprk3") != "ssprk3"))
+            for (const auto &edge : previous.at("interfaces"))
+                DNDS_check_throw_info(edge.value("refreshCadence", "stageFrozen") == "nonlinearIteration",
+                                      "checkpoint interface " + edge.at("donor").get<std::string>() + " -> " +
+                                          edge.at("receiver").get<std::string>() +
+                                          " used frozen implicit values. Start from means only to change the coupling.");
         for (size_t d = 0; d < selected.at("domains").size(); ++d)
             DNDS_check_throw_info(selected["domains"][d]["settings"]["equation"]["referenceScales"] ==
                                       previous["domains"][d]["settings"]["equation"]["referenceScales"],

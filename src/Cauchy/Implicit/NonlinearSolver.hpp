@@ -5,6 +5,7 @@
 #include "Cauchy/Implicit/LinearSolver.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
 #include <array>
+#include <optional>
 
 namespace DNDS::Cauchy
 {
@@ -137,6 +138,14 @@ namespace DNDS::Cauchy
         /// Component-wise maxima observed in earlier stages of this step attempt.
         std::vector<real> precedingStageResidualMax;
     };
+    /// Physical sample behind a nonlinear report. A coupled residual spans
+    /// both times, while the published state and flux belong to the endpoint.
+    struct NonlinearObservationClock
+    {
+        int stage = 0;
+        real time = 0;
+        std::optional<real> middleTime;
+    };
     template <class Norms>
     struct BasicNonlinearIterationReport
     {
@@ -158,6 +167,7 @@ namespace DNDS::Cauchy
         std::vector<real> stateBounds;
         std::vector<BoundaryFluxIntegral> boundaryFluxes;
         std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
+        std::optional<NonlinearObservationClock> observation;
     };
     using NonlinearIterationReport = BasicNonlinearIterationReport<std::vector<real>>;
     /// CPU whole-equation stage adapter over the shared nonlinear iteration

@@ -86,6 +86,13 @@ Cartesian recut. Rank numbers follow the domain communicator. Cartesian
 recuts require one ghost layer. An all-unstructured call can still pass a
 vector of reorder inputs. Only one request may be pending.
 
+Queue admission prepares the detached destination geometry and parent
+routes immediately. Invalid schedules, destinations outside the mesh
+communicator, inconsistent maps and split-leaf cuts are rejected before a
+new trial can start. A rejection leaves any earlier request intact. The
+pending geometry retains shared source reads, so keep the mesh fixed until
+publication. No solution state is copied at queue time.
+
 This queue applies to independent linear systems at steady or implicit
 iteration boundaries. A `rankLocal` graph retains its placement. TreeOverset
 and immersed ownership changes use their own accepted-step protocols.
@@ -98,7 +105,7 @@ Once the new spaces exist, a single admission checks native and compact
 parent routes. If the native transition rejects its input, the pending
 tree round drains its matched traffic before the caller can retry.
 
-The request is honored after a complete finest nonlinear iteration group has
+Numerical transfer and ownership publication occur after a complete finest nonlinear iteration group has
 been published. All participating domains, pMG work, DITR stage corrections,
 interface refresh and pressure projection finish first. Streams are drained.
 The replacement preserves:

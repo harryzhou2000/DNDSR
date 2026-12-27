@@ -13,19 +13,19 @@ namespace DNDS::Geom::TreeOverset
         Separate
     };
 
-    /// Freeze a local FG to BG sampler on the activated geometry. This uses
-    /// all material support, including inactive foreground cells. Only a
-    /// distinct no-slip field requires an extra sparse value exchange.
+    /// Freeze the local FG to BG sampler on the overlay's own interval-origin
+    /// poses, including on replay. All material support participates, including
+    /// inactive cells. Only a distinct no-slip field needs a value exchange.
     template <int dim>
     std::shared_ptr<WallDistanceSampling> PrepareWallSampling(
         SpatialOverlay<dim> overlay, const std::vector<std::optional<ForegroundSnapshot>> &snapshots,
-        std::vector<NumericalWallSet> selection, std::vector<ElementsGeometry::RigidPose> poses)
+        std::vector<NumericalWallSet> selection)
     {
         const auto &context = overlay.Tree().Context();
         const bool separate = std::find(selection.begin(), selection.end(), NumericalWallSet::Separate) != selection.end();
         using Rows = std::vector<std::array<real, 16>>;
         auto data = std::make_shared<Rows>();
-        context->Preflight(selection.size() == snapshots.size() && selection.size() == poses.size(),
+        context->Preflight(selection.size() == snapshots.size() && selection.size() == overlay.Poses().size(),
                            "inconsistent fitted material descriptors");
         if (separate)
         {
@@ -62,7 +62,7 @@ namespace DNDS::Geom::TreeOverset
         }
         auto result = std::make_shared<WallDistanceSampling>();
         auto support = std::make_shared<decltype(overlay.ReadLeafSupport())>(overlay.ReadLeafSupport());
-        result->sample = [overlay = std::move(overlay), data, support, poses = std::move(poses),
+        result->sample = [overlay = std::move(overlay), data, support,
                           selection = std::move(selection)](index leaf, const tPoint &point)
         {
             std::optional<real> minimum;
@@ -72,7 +72,7 @@ namespace DNDS::Geom::TreeOverset
                 const auto &cell = incidence.material;
                 if (cell.role != MaterialRole::Foreground || selection[cell.body] == NumericalWallSet::Empty)
                     continue;
-                const auto located = ElementsGeometry::PosedGeometryView(cell.Geometry(), poses[cell.body]).PointCell(point);
+                const auto located = overlay.Geometry(cell).PointCell(point);
                 DNDS_check_throw_info(located.status != ElementsGeometry::QueryStatus::Uncertain,
                                       "unresolved fitted distance on background leaf " + std::to_string(leaf));
                 if (!located.Contained())

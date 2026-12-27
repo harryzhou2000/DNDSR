@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Geom/TreeOverset/OversetTransition.hpp"
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
 
@@ -15,11 +16,11 @@ namespace DNDS::CFV
         index remoteSamples = 0, samples = 0;
         index foregroundLosses = 0, backgroundLossPieces = 0, mixedParents = 0, overlapSlots = 0;
         real coordinateError = 0, closureError = 0;
+        int transferOrder = 0, prolongationOrder = 0;
     };
 
-    /// The same rule must be installed before handoff and used after
-    /// repartition. A positive order-two rule reproduces affine means on
-    /// affine cells. Higher orders can be selected for Cartesian VR.
+    /// Activation uses the rule certified before handoff. Inherited
+    /// Cartesian children have a known parent and may use a higher rule.
     struct TransferQuadrature
     {
         int dimension = 2, order = 2;
@@ -32,12 +33,14 @@ namespace DNDS::CFV
         struct Data;
         std::shared_ptr<const Data> _data;
         explicit CellAverageTransferPlan(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        // An absent borrow uses the coupling tree's cell space. A borrowed
+        // nullopt means the rank is outside the solver's BG subgroup.
         static CellAverageTransferPlan Build(const Geom::Cartesian::CartesianTransition<dim> &,
-                                             const Geom::TreeOverset::OversetTransition<dim> *,
-                                             int order, const std::optional<Geom::EntitySpace> *background,
-                                             bool compact, const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
-                                             const Geom::Cartesian::CartesianCellNumbering *newNumbering,
-                                             const std::optional<Geom::EntitySpace> *nextBackground = nullptr);
+                                             OptionalRef<const Geom::TreeOverset::OversetTransition<dim>>,
+                                             int order, int degree, OptionalRef<const std::optional<Geom::EntitySpace>> background,
+                                             bool compact, OptionalRef<const Geom::Cartesian::CartesianCellNumbering> oldNumbering,
+                                             OptionalRef<const Geom::Cartesian::CartesianCellNumbering> newNumbering,
+                                             OptionalRef<const std::optional<Geom::EntitySpace>> nextBackground = {});
 
     public:
         using Array = Runtime::Array<real>;
@@ -51,36 +54,38 @@ namespace DNDS::CFV
             Donor
         };
         using Evaluator = std::function<Array(size_t, const Geom::DistributedDonorPointRoute &)>;
-        static CellAverageTransferPlan Prepare(const Geom::Cartesian::CartesianTransition<dim> &change, int order = 2)
+        /// Pass the degree of the sampled BG polynomial for prolongation.
+        /// A constant evaluator needs no extra quadrature.
+        static CellAverageTransferPlan Prepare(const Geom::Cartesian::CartesianTransition<dim> &change, int order = 2, int degree = 0)
         {
-            return Build(change, nullptr, order, nullptr, false, nullptr, nullptr);
+            return Build(change, {}, order, degree, {}, false, {}, {});
         }
         static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order = 2)
         {
-            return Build(change.Background(), &change, order, nullptr, false, nullptr, nullptr);
+            return Build(change.Background(), std::cref(change), order, 0, {}, false, {}, {});
         }
         /// When the BG solver lives on a subgroup, pass its old domain
         /// cell space on members and nullopt on other coupling ranks.
         static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order,
                                                const std::optional<Geom::EntitySpace> &background)
         {
-            return Build(change.Background(), &change, order, &background, false, nullptr, nullptr);
+            return Build(change.Background(), std::cref(change), order, 0, std::cref(background), false, {}, {});
         }
-        /// Numberings are present on BG members and null on absent coupling ranks.
+        /// Numberings are present on BG members and empty on absent coupling ranks.
         /// Destination slots outside transition activity are left zero for stage extension.
         static CellAverageTransferPlan Prepare(const Geom::Cartesian::CartesianTransition<dim> &change, int order,
-                                               const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
-                                               const Geom::Cartesian::CartesianCellNumbering *newNumbering)
+                                               OptionalRef<const Geom::Cartesian::CartesianCellNumbering> oldNumbering,
+                                               OptionalRef<const Geom::Cartesian::CartesianCellNumbering> newNumbering, int degree = 0)
         {
-            return Build(change, nullptr, order, nullptr, true, oldNumbering, newNumbering);
+            return Build(change, {}, order, degree, {}, true, oldNumbering, newNumbering);
         }
         static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order,
                                                const std::optional<Geom::EntitySpace> &background,
                                                const std::optional<Geom::EntitySpace> &nextBackground,
-                                               const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
-                                               const Geom::Cartesian::CartesianCellNumbering *newNumbering)
+                                               OptionalRef<const Geom::Cartesian::CartesianCellNumbering> oldNumbering,
+                                               OptionalRef<const Geom::Cartesian::CartesianCellNumbering> newNumbering, int degree = 0)
         {
-            return Build(change.Background(), &change, order, &background, true, oldNumbering, newNumbering, &nextBackground);
+            return Build(change.Background(), std::cref(change), order, degree, std::cref(background), true, oldNumbering, newNumbering, std::cref(nextBackground));
         }
         /// Pass host arrays in source owned order. Absent domains have no
         /// array. Without an evaluator use a bounded constant per source.

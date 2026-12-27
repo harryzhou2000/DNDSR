@@ -121,6 +121,20 @@ namespace DNDS::Cauchy
     }
     void ProgressHistory::Flush() { _log.Flush(); }
 
+    CsvLogPosition ProgressHistory::RotateLegacy(const CsvSchema &schema, const std::string &bare,
+                                                 index segmentRows, CsvLogPosition cursor)
+    {
+        if (!cursor.line)
+            return cursor;
+        DNDS_check_throw_info(cursor.block < std::numeric_limits<int>::max(), "CSV segment number overflow");
+        // The new columns are appended so the old header can be validated
+        // by CsvLog with precisely the same continuation checks as today.
+        auto columns = schema.Columns();
+        columns.resize(schema.Index("observation_time"));
+        CsvLog previous(CsvSchema(std::move(columns)), bare, ".csv", segmentRows, cursor);
+        return {cursor.block + 1, 0};
+    }
+
     OperationalLogger::OperationalLogger(const OutputSettings &settings, int globalRank,
                                          bool domainProgressWriter) : _globalRank(globalRank)
     {
@@ -262,6 +276,10 @@ namespace DNDS::Cauchy
                 result.push_back({"min_" + name, T::Real});
                 result.push_back({"max_" + name, T::Real});
             }
+        result.push_back({"observation_time", T::Real});
+        result.push_back({"residual_time", T::Real});
+        result.push_back({"coupled_time_0", T::Real});
+        result.push_back({"coupled_time_1", T::Real});
         return CsvSchema(std::move(result));
     }
     std::vector<std::string> DetailedHistoryColumns(const EquationSchema &schema)
@@ -325,6 +343,7 @@ namespace DNDS::Cauchy
         cols.push_back({"force_t_x", T::Real});
         cols.push_back({"force_t_y", T::Real});
         cols.push_back({"force_t_z", T::Real});
+        cols.push_back({"observation_time", T::Real});
         return CsvSchema(std::move(cols));
     }
 
@@ -350,6 +369,10 @@ namespace DNDS::Cauchy
             row.Set("iteration", location.iteration);
             row.Set("attempt", location.attempt);
             row.Set("time", location.time);
+            if (status == ProgressRecordStatus::AcceptedStepEnd)
+                row.Set("observation_time", location.time);
+            else if (location.observation)
+                row.Set("observation_time", location.observation->time);
             row.Set("dt", location.dt);
             row.Set("wall", location.wall);
             row.Set("status", index(status));
@@ -371,6 +394,21 @@ namespace DNDS::Cauchy
         row.Set("iteration", location.iteration);
         row.Set("attempt", location.attempt);
         row.Set("time", location.time);
+        if (status == ProgressRecordStatus::AcceptedStepEnd)
+            row.Set("observation_time", location.time);
+        else if (location.observation)
+            row.Set("observation_time", location.observation->time);
+        if (location.observation)
+        {
+            const auto &clock = *location.observation;
+            if (clock.middleTime)
+            {
+                row.Set("coupled_time_0", *clock.middleTime);
+                row.Set("coupled_time_1", clock.time);
+            }
+            else
+                row.Set("residual_time", clock.time);
+        }
         row.Set("dt", location.dt);
         row.Set("wall", location.wall);
         row.Set("status", index(status));
@@ -467,7 +505,8 @@ namespace DNDS::Cauchy
                                         status.empty() ? "" : status + style.reset);
         _logger->Progress(styled, plain);
     }
-    void ProgressOutputController::CaptureIteration(const NonlinearProgress &progress, real wall)
+    void ProgressOutputController::CaptureIteration(const NonlinearProgress &progress, real wall,
+                                                    std::optional<NonlinearObservationClock> observation)
     {
         if (!_writer)
             return;
@@ -475,6 +514,9 @@ namespace DNDS::Cauchy
         location.wall = wall;
         location.stage = progress.stage;
         location.coupledStage = progress.coupledStage;
+        location.observation = observation;
+        if (observation && observation->middleTime)
+            location.coupledStage = 1;
         location.iteration = progress.iteration;
         _captured.push_back({location, progress});
     }
@@ -516,6 +558,12 @@ namespace DNDS::Cauchy
         if (!_writer)
             return;
         location.iteration = -1;
+        if (report.observation)
+        {
+            location.observation = report.observation;
+            location.stage = report.observation->stage;
+            location.coupledStage = report.observation->middleTime ? 1 : -1;
+        }
         auto row = Base(location, ProgressRecordStatus::ImplicitStageEnd);
         NonlinearProgress progress;
         progress.stage = int(location.stage);

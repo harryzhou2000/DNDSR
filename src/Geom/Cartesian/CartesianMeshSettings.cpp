@@ -34,13 +34,16 @@ namespace DNDS::Geom::CartesianInput
         DNDS_check_throw_info((construction.redistribution == "adaptive" || construction.redistribution == "always" || construction.redistribution == "never") && std::isfinite(construction.imbalanceTolerance) && construction.imbalanceTolerance >= 0 && construction.maximumLocalLeaves >= 0, "invalid Cartesian construction controls");
         for (const auto &source : meshSizeSources)
             DNDS_check_throw_info(!source.file.empty() && (source.metric == "volume" || source.metric == "maximumEdge" || source.metric == "diameter" || source.metric == "minimumChord") && source.averageMinPasses >= 0 && std::isfinite(source.multiplier) && source.multiplier > 0 && std::isfinite(source.padding) && source.padding >= 0, "invalid Cartesian mesh sizing source");
-        DNDS_check_throw_info(height >= 0 && height <= 63 / dimension && maximumLevel >= 0 && maximumLevel <= height,
+        // An archive owns the frame and logical height. Sizing on that
+        // publication checks the coupled limits after the archive is read.
+        DNDS_check_throw_info(height >= 0 && height <= 63 / dimension && maximumLevel >= 0 &&
+                                  maximumLevel <= (archive.empty() ? height : 63 / dimension),
                               "invalid Cartesian logical height or maximum refinement level");
         DNDS_check_throw_info(std::isfinite(side) && side > 0 && std::isfinite(baseSize) && baseSize > 0 &&
-                                  std::isfinite(minimumSide) && minimumSide >= 0 && minimumSide <= side,
+                                  std::isfinite(minimumSide) && minimumSide >= 0 && (!archive.empty() || minimumSide <= side),
                               "Cartesian sides and requested size must be finite and positive; minimumSide may be zero");
         const real finestSide = std::ldexp(side, -maximumLevel);
-        DNDS_check_throw_info(std::isfinite(finestSide) && finestSide > 0 && minimumSide <= finestSide,
+        DNDS_check_throw_info(!archive.empty() || (std::isfinite(finestSide) && finestSide > 0 && minimumSide <= finestSide),
                               "Cartesian maximumLevel violates the explicit size floor or underflows the represented side");
         DNDS_check_throw_info(std::isfinite(wallResolution) && (wallResolution == 0 || wallResolution >= finestSide),
                               "wallResolution must be zero or attainable at maximumLevel");

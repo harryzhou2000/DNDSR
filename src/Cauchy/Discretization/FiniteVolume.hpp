@@ -1201,6 +1201,7 @@ namespace DNDS::Cauchy
         std::optional<Runtime::Array<real>> _turbulence;
         uint64_t _turbulenceVersion = 0;
         Kind _kind = Kind::Constant;
+        bool _prepared = false;
         InterfaceDonorPublication(std::shared_ptr<const FiniteVolume::Data> owner,
                                   EquationDofs means)
             : _owner(std::move(owner)), _means(std::move(means)) {}

@@ -115,8 +115,11 @@ namespace DNDS::Cauchy
         /// never mutate the means frozen by a pending spatial evaluation.
         std::function<void()> projectPressure;
         /// Optional collective poll after a correction, before observers
-        /// publish its restart cursor. It does not change convergence state.
+        /// publish its restart cursor. It may update the live stop criteria.
         std::function<bool()> stopAfterCorrection;
+        /// A shared revision avoids repeating the DITR stop vote on an idle
+        /// poll. Without one, a custom poll may always have changed settings.
+        OptionalRef<const uint64_t> controlRevision;
         /// Group-wide quiescent publication, after FinishIteration on every
         /// domain (including locally held ones), before any next BeginIteration.
         /// No stage-rate/halo operation may remain in flight here.
@@ -150,6 +153,8 @@ namespace DNDS::Cauchy
         bool CanObserve() const;
         bool CanCorrect() const;
         bool HasLocalHistory() const;
+        bool PollAfterCorrection(bool terminal);
+        bool CommitIteration(bool terminal);
         void CombineHistory();
         void ApplyLinear(std::optional<int> coupledStage);
         friend void SolveNonlinearGroup(NonlinearSolveGroup &group);

@@ -888,6 +888,9 @@ namespace DNDS::Cauchy
         StatisticsSettings statistics;
         /// Simulation alone resolves the pressure datum of connected ACM domains.
         bool connectedPressure = false;
+        /// Directed outgoing sampling demand. A donor can have zero incoming
+        /// boundary rows. This role applies on every rank in its domain.
+        bool interfaceDonor = false;
         /// Resolved for every participating domain, including the fixed background.
         bool movingOverset = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
@@ -1179,7 +1182,7 @@ namespace DNDS::Cauchy
     struct InterfaceSettings
     {
         std::string donor, receiver, routing = "coarseBoxes";
-        std::string refreshCadence = "stageFrozen";
+        std::string refreshCadence = "nonlinearIteration";
         int donorZone = 0, receiverZone = 0, coarseBoxesPerRank = 4;
         real maxGap = 1e-8;
         DNDS_DECLARE_CONFIG(InterfaceSettings)
@@ -1190,7 +1193,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(receiverZone, "Interface receiver boundary zone");
             DNDS_FIELD(routing, "coarseBoxes or allGatherBoundary correctness baseline");
             DNDS_FIELD(refreshCadence,
-                       "stageFrozen or nonlinearIteration value refresh policy");
+                       "nonlinearIteration refreshes each implicit update. stageFrozen requires explicit time integration.");
             DNDS_FIELD(coarseBoxesPerRank, "Maximum coarse routing boxes per donor rank");
             DNDS_FIELD(maxGap, "Maximum physical point-to-surface projection distance");
         }

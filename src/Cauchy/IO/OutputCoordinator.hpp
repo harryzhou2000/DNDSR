@@ -41,7 +41,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<OperationalLogger> Logger() const;
 
         /// Apply exact output/end-time snapping to one proposed physical step.
-        OutputPlan::StepTarget SnapStep(real proposedDt) const;
+        OutputPlan::StepTarget SnapStep(real proposedDt, real hardDt) const;
         /// Start one retryable attempt in every local domain's progress sink.
         void BeginAttempt(real dt, index retries, real targetTime);
         /// Drain buffered nonlinear rows after the collective solve returns.

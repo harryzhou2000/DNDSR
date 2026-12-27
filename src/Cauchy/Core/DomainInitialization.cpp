@@ -218,6 +218,7 @@ namespace DNDS::Cauchy
                                    {
             const auto started=MPI_Wtime();
             domains[id].reset(new Domain(std::move(prepared[id].value()),config.Time(),observer(id),rank));
+            domains[id]->_simulationManaged = true;
             if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started; }, "domain placement failed on another rank");
         prepared.clear();
         MPI::LocalStage(MPIInfo(control->Communicator()), [&]

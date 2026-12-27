@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/ImmersedStageRate.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
@@ -37,6 +38,7 @@ namespace DNDS::Cauchy
         BasicResidualConvergence<std::vector<real>> convergence;
         index limit = 0, nextIteration = 0, currentIteration = -1;
         index consecutiveReady = 0;
+        real constraintRatio = 0;
         int nextCoupledStage = 0;
         bool localConverged = false, localTerminal = false, held = false, skipNextPseudoGrowth = false;
         bool groupedObservation = false;
@@ -129,6 +131,28 @@ namespace DNDS::Cauchy
                     state.pseudoCFL = report.pseudoCFL;
                 }
             }
+        }
+
+        /// Re-test the same reduced observation after steering. The reference
+        /// norms and the algebraic-rate maxima stay at this iteration.
+        void ClassifyObservation()
+        {
+            report.residualTargetRatio = std::max(convergence.TargetRatio(), constraintRatio);
+            localConverged =
+                currentIteration >= std::min(settings.minIterations, limit) &&
+                (problem.reconstructionTolerance <= 0 ||
+                 (report.reconstructionUpdateMeasured &&
+                  report.reconstructionRelativeUpdate <= problem.reconstructionTolerance)) &&
+                convergence.Accepted() && constraintRatio <= 1;
+            localTerminal = localConverged || currentIteration >= limit;
+        }
+
+        void SampleHistory()
+        {
+            if (problem.control.measureStateBounds)
+                report.stateBounds = problem.control.measureStateBounds(currentIteration, localTerminal);
+            if (problem.control.measureBoundaryFluxes)
+                report.boundaryFluxes = problem.control.measureBoundaryFluxes(currentIteration, localTerminal);
         }
 
         void PublishState(NonlinearSolveState &state, bool terminal) const
@@ -284,8 +308,7 @@ namespace DNDS::Cauchy
                 data.convergence.Observe(data.report.residual, preceding.empty() ? nullptr : OptionalRef<const std::vector<real>>(preceding));
                 data.report.initialResidual = data.convergence.Initial();
                 data.report.referenceResidual = data.convergence.Reference();
-                data.report.residualTargetRatio = data.convergence.TargetRatio();
-                real constraintRatio = 0;
+                data.constraintRatio = 0;
                 if (data.problem.algebraicRateRMS)
                 {
                     data.report.algebraicRateRMS = data.problem.algebraicRateRMS();
@@ -294,30 +317,17 @@ namespace DNDS::Cauchy
                         const auto rms = data.report.algebraicRateRMS[slot];
                         auto &reference = data.report.algebraicRateMaxima[slot];
                         reference = std::max(reference, rms);
-                        constraintRatio = std::max(constraintRatio, data.settings.AlgebraicRateRatio(rms, reference));
+                        data.constraintRatio = std::max(data.constraintRatio, data.settings.AlgebraicRateRatio(rms, reference));
                     }
                 }
-                data.report.residualTargetRatio = std::max(data.report.residualTargetRatio, constraintRatio);
                 data.report.iterations = data.currentIteration;
-                data.localConverged =
-                    data.currentIteration >=
-                        std::min(data.settings.minIterations, data.limit) &&
-                    (data.problem.reconstructionTolerance <= 0 ||
-                     (data.report.reconstructionUpdateMeasured &&
-                      data.report.reconstructionRelativeUpdate <=
-                          data.problem.reconstructionTolerance)) &&
-                    data.convergence.Accepted() && constraintRatio <= 1;
-                data.localTerminal =
-                    data.localConverged || data.currentIteration >= data.limit;
+                data.ClassifyObservation();
                 if (!data.localTerminal && ObservationBeforeUpdate())
                     data.held = false;
             }
         }
         // History samples the observed means after the domain convergence decision.
-        if (data.problem.control.measureStateBounds)
-            data.report.stateBounds = data.problem.control.measureStateBounds(data.currentIteration, data.localTerminal);
-        if (data.problem.control.measureBoundaryFluxes)
-            data.report.boundaryFluxes = data.problem.control.measureBoundaryFluxes(data.currentIteration, data.localTerminal);
+        data.SampleHistory();
         data.phase = ObservationBeforeUpdate() && !data.localTerminal
                          ? Data::Phase::ReadyForUpdate
                          : Data::Phase::AwaitFinish;
@@ -446,24 +456,33 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_data, "empty nonlinear session");
         auto &data = *_data;
-        data.settings.iterations = settings.iterations;
-        data.settings.minIterations = settings.minIterations;
-        data.settings.pseudoCFL = settings.pseudoCFL;
-        data.settings.maxPseudoCFL = settings.maxPseudoCFL;
-        data.settings.pseudoGrowth = settings.pseudoGrowth;
-        data.settings.pseudoGrowthStart = settings.pseudoGrowthStart;
-        data.settings.relaxation = settings.relaxation;
-        data.settings.ransRelaxation = settings.ransRelaxation;
-        data.settings.relativeTolerance = settings.relativeTolerance;
-        data.settings.absoluteTolerance = settings.absoluteTolerance;
+        const bool changedCriteria = data.settings.minIterations != settings.minIterations ||
+                                     data.settings.relativeTolerance != settings.relativeTolerance ||
+                                     data.settings.absoluteTolerance != settings.absoluteTolerance;
+        CopyLiveImplicitControls(data.settings, settings);
         if (data.problem.control.correctionLimit < 0)
             data.limit = data.settings.iterations;
+        // A before-update residual describes the preceding state. The ordinary
+        // policy must still observe the result of its last correction. DITR
+        // already has that observation, so reuse it without another stage.
+        if (data.phase == Data::Phase::AwaitFinish && !ObservationBeforeUpdate())
+        {
+            if (changedCriteria)
+            {
+                data.consecutiveReady = 0;
+                data.convergence.Recheck(data.report.residual);
+            }
+            const bool wasTerminal = data.localTerminal;
+            data.ClassifyObservation();
+            if (wasTerminal != data.localTerminal)
+                data.SampleHistory();
+        }
         if (updatePseudoCFL)
         {
             data.report.pseudoCFL = data.settings.pseudoCFL;
             data.skipNextPseudoGrowth = true;
         }
-        data.report.pseudoCFL = std::min(data.report.pseudoCFL, data.settings.maxPseudoCFL);
+        data.report.pseudoCFL = std::clamp(data.report.pseudoCFL, data.settings.pseudoCFL, data.settings.maxPseudoCFL);
         if (data.problem.control.state)
             data.problem.control.state->pseudoCFL = data.report.pseudoCFL;
     }
@@ -623,7 +642,8 @@ namespace DNDS::Cauchy
             MPI::LocalStage(MPIInfo(communication->Communicator()), observe, "a peer rejected the residual observation");
         else
             observe();
-        if (_measureHistory)
+        // DITR can still change its terminal history sample at the live poll.
+        if (_measureHistory && !spatial->DITR())
             CombineHistory();
     }
 
@@ -759,12 +779,23 @@ namespace DNDS::Cauchy
         FinishInterfaces();
     }
 
-    bool NonlinearSolveGroup::PublishIteration(bool terminal)
+    bool NonlinearSolveGroup::PollAfterCorrection(bool terminal)
     {
         if (projectPressure)
             projectPressure();
-        if (!terminal && stopAfterCorrection)
-            _interrupted = stopAfterCorrection();
+        if (terminal || !stopAfterCorrection)
+            return false;
+        const auto before = controlRevision ? *controlRevision : 0;
+        _interrupted = stopAfterCorrection();
+        return !controlRevision || *controlRevision != before;
+    }
+
+    bool NonlinearSolveGroup::CommitIteration(bool terminal)
+    {
+        if (_measureHistory && spatial->DITR())
+            CombineHistory();
+        if (terminal)
+            _interrupted = false;
         for (auto reference : domains)
             reference.get().FinishIteration(terminal);
         if (afterPublication)
@@ -774,6 +805,12 @@ namespace DNDS::Cauchy
         return terminal || _interrupted;
     }
 
+    bool NonlinearSolveGroup::PublishIteration(bool terminal)
+    {
+        PollAfterCorrection(terminal);
+        return CommitIteration(terminal);
+    }
+
     bool NonlinearSolveGroup::FinishIteration()
     {
         return PublishIteration(AgreeTerminal());
@@ -781,32 +818,40 @@ namespace DNDS::Cauchy
 
     bool NonlinearSolveGroup::FinishDITRIteration()
     {
-        if (!ditrConfirmations)
-            return FinishIteration();
-        // A domain can be terminal because of the cap alone. Such a
-        // domain must never count as a successful interface confirmation.
-        // Use the same collective on ranks with no participating domains.
-        index flags[]{std::numeric_limits<index>::max(), 1, 1};
-        for (NonlinearSession &session : domains)
+        // Do not consume a confirmation until the live controls are final.
+        // Idle ranks follow the same vote using the simulation revision.
+        index ready = 0;
+        const auto agree = [&]
         {
-            const auto &s = *session._data;
-            flags[0] = std::min(flags[0], s.localConverged ? s.consecutiveReady + 1 : index(0));
-            flags[1] = std::min(flags[1], index(s.localTerminal));
-            flags[2] = std::min(flags[2], index(s.currentIteration < s.limit));
-        }
-        if (communication)
-            (reductions ? *reductions : NumericalReductions(communication->Communicator()))
-                .Reduce<Runtime::Reduction::Min>(SpanView<index>{flags, 3});
-        const bool confirmed = flags[0] > ditrConfirmations;
-        const bool terminal = confirmed || (flags[1] && !flags[2]);
-        for (NonlinearSession &session : domains)
-        {
-            auto &s = *session._data;
-            s.consecutiveReady = flags[0];
-            if (terminal && !confirmed)
-                s.localConverged = false;
-        }
-        return PublishIteration(terminal);
+            if (!ditrConfirmations)
+                return AgreeTerminal();
+            // Termination at the cap alone is not a convergence confirmation.
+            index flags[]{std::numeric_limits<index>::max(), 1, 1};
+            for (NonlinearSession &session : domains)
+            {
+                const auto &s = *session._data;
+                flags[0] = std::min(flags[0], s.localConverged ? s.consecutiveReady + 1 : index(0));
+                flags[1] = std::min(flags[1], index(s.localTerminal));
+                flags[2] = std::min(flags[2], index(s.currentIteration < s.limit));
+            }
+            if (communication)
+                (reductions ? *reductions : NumericalReductions(communication->Communicator()))
+                    .Reduce<Runtime::Reduction::Min>(SpanView<index>{flags, 3});
+            ready = flags[0];
+            return ready > ditrConfirmations || (flags[1] && !flags[2]);
+        };
+        bool terminal = agree();
+        if (PollAfterCorrection(terminal))
+            terminal = agree();
+        if (ditrConfirmations)
+            for (NonlinearSession &session : domains)
+            {
+                auto &s = *session._data;
+                s.consecutiveReady = ready;
+                if (terminal && ready <= ditrConfirmations)
+                    s.localConverged = false;
+            }
+        return CommitIteration(terminal);
     }
 
     void NonlinearSolveGroup::RefreshInterfaces(int coupledStage,

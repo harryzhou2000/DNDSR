@@ -27,6 +27,9 @@ namespace DNDS::Cauchy
         : _control(std::move(control)), _transfers(_control->WithPreflight(config.CheckTransferBatches())), _rank(rank), _domains(placement.LocalDomains()), _slotCount(config.Domains().size()),
           _ditr(!config.Time().steady && config.Time().method == "ditr")
     {
+        for (const auto id : _domains)
+            if (config.Domains()[id].settings.interfaceDonor)
+                _donors.push_back(id);
         const bool implicit = config.Time().steady || config.Time().method != "ssprk3";
         DNDS_check_throw_info(components.size() == config.Domains().size(), "missing domain shapes");
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{components.data(), components.size()},

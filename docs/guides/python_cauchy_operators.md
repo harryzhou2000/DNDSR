@@ -351,7 +351,9 @@ observes before a correction. The domain retains its method history, time
 equations, reconstruction warm starts, CFL schedule and restart cursor. On
 numerical rejection the controller discards the trial and returns the reason.
 After acceptance it publishes the step. Call on all ranks of the domain.
-Connected domains require simulation-wide coordination of interface refreshes.
+Every domain borrowed from a `Simulation` rejects independent stepping,
+including SSPRK3 and domains with no interface. Call `simulation.advance(dt)`
+on all control ranks, including participants with no local domain.
 
 ## Registered multidomain iteration policies
 
@@ -361,8 +363,8 @@ an implicit DIRK stage, or `pythonDITRSequential2Stage` for DITR. Then call
 `simulation.advance(dt)` on all control ranks. Each Python loop posts the
 configured interface refresh, advances the domains on its rank, finishes
 the publication, and agrees termination across domains. DITR does this for
-the midpoint before it samples the endpoint. Stage-frozen packets follow the
-existing stage cadence. The native FV operators still import the publication
+the midpoint before it samples the endpoint. Both policies require fresh
+interface values on each update. The native FV operators import the publication
 event at their first dependent operation.
 
 The group handle expires when the policy returns and can be used only by its

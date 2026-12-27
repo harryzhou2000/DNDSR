@@ -15,10 +15,26 @@ import time
 import pytest
 
 from DNDSR.Cauchy.monitor import RunCatalog, create_app, find_available_port
+from DNDSR.Cauchy.monitor.history_service import HistoryIndex
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CAUCHY_EXE = REPO_ROOT / "build" / "app" / "cauchy.exe"
 STATIC_DIR = REPO_ROOT / "python" / "DNDSR" / "Cauchy" / "monitor" / "static"
+
+
+def test_observation_clock_upgrade_preserves_legacy_rows(tmp_path: Path):
+    history = tmp_path / "history.csv"
+    history.write_text("step,time\n1,.1\n")
+    (tmp_path / "history_1.csv").write_text(
+        "step,time,observation_time,residual_time,coupled_time_0,coupled_time_1\n"
+        "2,.2,.15,.15,,\n")
+    index = HistoryIndex()
+    rows = index.query(history, {})["rows"]
+    assert rows[0]["observation_time"] is None
+    assert rows[1]["observation_time"] == .15
+    (tmp_path / "history_2.csv").write_text("step,time,unrelated\n3,.3,1\n")
+    with pytest.raises(ValueError, match="schema changed"):
+        index.query(history, {})
 
 
 def _write_fake_finished_run(base_dir: Path, name: str = "demo") -> Path:

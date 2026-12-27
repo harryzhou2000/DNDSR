@@ -52,10 +52,14 @@ in the same `Simulation` collective call sequence.
 
 Surface interfaces are directed point-interpolation connections. Use two
 entries for a two-way connection. The donor and receiver zone numbers need
-not be equal. All entries must select the same `refreshCadence`. The default
-`stageFrozen` retains the stage packets. Set `nonlinearIteration` on every
-connection to resample during each implicit round and permit a rank-local
-correction on compatible stationary patches.
+not be equal. All entries must select the same `refreshCadence`. Omit this
+setting or use `nonlinearIteration` for implicit integration, including
+steady solves. This applies to both `perDomain` and `rankLocal`. Each
+directed donor prepares its traces even if it receives no interface data.
+An unrelated domain keeps its original reconstruction schedule.
+Explicit SSPRK3 also accepts `stageFrozen`. A checkpoint from a frozen
+implicit solve can initialize a new run via the means-only option.
+Full continuation of those old equations is unsupported.
 Connected domains must agree on the equation, material properties and code-unit
 scales. ACM resolves pressure references on the active-cell graph. A pressure
 outlet or pressure-fixing farfield must reach every island in its connected
@@ -127,10 +131,13 @@ Static CUDA runs support initial assembly and resident updates. A manual
 reassembly request on CUDA is rejected before accepted fields are read.
 
 Old active means are copied on equal cells and volume-weighted on complete
-coarsening pieces. Strict children and activations sample the old accepted
-polynomial using `treeOverset.transferOrder` (default 2). Use a positive
-interior rule. Setting `reconstruct=false` requests piecewise constants.
-For Cartesian degree two or three use order 2 or higher. Each contribution
+coarsening pieces. Activations sample the old accepted polynomial at the
+certified `treeOverset.transferOrder` sites (default 2). Inherited Cartesian
+children have a known source parent. For reconstructed P2 or P3 they use
+at least order 2, giving two Gauss points per axis even when activation uses
+the midpoint. The latest update exposes both `transferOrder` and
+`prolongationOrder` in `GetOversetDiagnostics()`. Setting `reconstruct=false`
+requests piecewise constants. Each contribution
 must pass the receiver's physical admissibility policy. The final means
 must pass too. On failure, `allowConstantFallback` retries the whole transfer
 at constant order to preserve complete sibling averages. Missing donors and
@@ -221,12 +228,18 @@ k-epsilon. Fitted RANS requires the FG no-slip subset separately when it
 differs from the competition walls. The two fields follow native migration.
 At assembly the BG takes the minimum supported P1 interpolant at each
 center, volume quadrature point and face sample using the posed material
-overlay, including inactive collars. The cell-mean distance uses the center
-and the normal halo fills ghost cells. No wall facets are sent to the BG.
+overlay, including inactive collars. With `cellCenterWallDistanceForQuadrature`,
+the center halo supplies the cell quadrature and both active parents of
+each interior face. All face points use their arithmetic mean. One-sided
+faces use the sole active center. Any missing required center leaves the
+sample uncovered. A first-layer override only changes the cell mean in
+this mode. No wall facets are sent to the BG.
 The solver reports global uncovered counts at setup and whenever they
 change. Uncovered sites use the finite far-wall limit and contribute no
 holing votes. There is no distance extension through the BG or back to a
 wall-free FG. These numerical distances stay fixed over the interval.
+Replay uses the same interval-origin pose for this field, while interface
+routes and wall velocities use the current physical time.
 Choose the interval with wall travel in mind.
 When DES dissipation is selected, enable it on both sides. The receiver uses
 the donor cell's shielding value at the same query as the flow packet.

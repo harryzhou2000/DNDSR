@@ -57,10 +57,14 @@ namespace DNDS::Cauchy
         _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
     }
 
+    bool Domain::ChangesTransportInitial() const
+    {
+        return _sourceStrang || _problem.finiteVolume.HasRANSWallFunctionTargets();
+    }
     void Domain::BeginTrial(real dt)
     {
         InvalidateAcceptedObservation();
-        _state.separateInitial = _sourceStrang || _problem.finiteVolume.HasRANSWallFunctionTargets();
+        _state.separateInitial = ChangesTransportInitial();
         // Owned read scopes may coexist with a retained accepted-state reader.
         // Observe the admitted compute prefix and queue both copies on that lane.
         // Trial initialization is an explicit publication boundary before the
@@ -124,6 +128,7 @@ namespace DNDS::Cauchy
     }
     void Domain::InheritAcceptedControls(const Domain &source)
     {
+        _simulationManaged = source._simulationManaged;
         _state.epoch = _state.trialEpoch = source._state.epoch;
         _state.time = _state.trialTime = source._state.time;
         _state.nextTrial = source._state.nextTrial;

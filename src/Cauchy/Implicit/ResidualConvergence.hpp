@@ -67,6 +67,13 @@ namespace DNDS::Cauchy
                 for (index j = 0; j < index(residual.size()); ++j)
                     _reference[j] = std::max(_reference[j], residual[j]);
             _started = true;
+            Recheck(residual);
+        }
+        /// Apply current tolerances to an already observed sample without
+        /// advancing the initial or running maximum references.
+        void Recheck(const Norms &residual)
+        {
+            DNDS_check_throw_info(_started && residual.size() == _reference.size(), "missing residual observation");
             _accepted = true;
             _ratio = _relativeRatio = 0;
             // A condition is the intersection of its component tests. Fold

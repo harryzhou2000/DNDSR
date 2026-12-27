@@ -184,7 +184,7 @@ namespace DNDS::Cauchy
                         const auto &live = input.domain._implicitControls;
                         built[2 * i + 1]->UpdateImplicitSettings(live);
                         if (hierarchy)
-                            hierarchy->UpdateLinearLimits(live);
+                            hierarchy->UpdateSmootherControls(live);
                     }
                     midpoints[i].emplace(DomainCoupledStageOperator{
                         middle[i]->state.PhysicalField(0).Owned().SharedStorage(),
@@ -231,12 +231,12 @@ namespace DNDS::Cauchy
         if (_execution.implicit)
             _execution.implicit->UpdateImplicitSettings(_implicitControls);
         if (_execution.multigrid)
-            _execution.multigrid->UpdateLinearLimits(_implicitControls);
+            _execution.multigrid->UpdateSmootherControls(_implicitControls);
         if (_coupledMiddle)
         {
             _coupledMiddle->solver->UpdateImplicitSettings(_implicitControls);
             if (_coupledMiddle->multigrid)
-                _coupledMiddle->multigrid->UpdateLinearLimits(_implicitControls);
+                _coupledMiddle->multigrid->UpdateSmootherControls(_implicitControls);
         }
     }
 
@@ -252,8 +252,17 @@ namespace DNDS::Cauchy
             for (int j = 0; j < 4; ++j)
                 write.View()(i, j) = read.View()(i, j);
     }
+    NonlinearObservationClock Domain::InternalObservationClock() const
+    {
+        DNDS_check_throw_info(_state.stageGroup && _state.stageGroup->implicit, "missing implicit observation group");
+        const auto &group = *_state.stageGroup;
+        if (group.coupledStages == 2)
+            return {group.stage, group.times[1], group.times[0]};
+        return {group.stage, group.times[0], std::nullopt};
+    }
     bool Domain::RecordImplicitStage(NonlinearIterationReport report)
     {
+        report.observation = InternalObservationClock();
         _lastAlphaCells += report.incrementLimited;
         _lastAlpha = std::min(_lastAlpha, report.minimumIncrementAlpha);
         const bool converged = report.converged;
@@ -346,7 +355,7 @@ namespace DNDS::Cauchy
         if (!alternate)
             solver->UpdateImplicitSettings(domain._implicitControls);
         if (hierarchy)
-            hierarchy->UpdateLinearLimits(domain._implicitControls);
+            hierarchy->UpdateSmootherControls(domain._implicitControls);
         return DomainCoupledStageOperator{middle.PhysicalField(0).Owned().SharedStorage(),
                                           hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
                                           std::move(reconstruction), std::move(solver), std::move(hierarchy)};

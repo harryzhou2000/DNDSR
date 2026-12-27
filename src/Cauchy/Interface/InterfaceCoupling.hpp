@@ -8,7 +8,7 @@
 
 namespace DNDS::Cauchy
 {
-    /// Optional managed donor publication. Nonmembers leave values empty; all
+    /// Nonmembers and receiver-only domains can omit donor values. All
     /// coupling ranks still enter the same matching schedule. Reconstruction
     /// representation and physical-field grouping remain private to FV and the
     /// coupling adapter instead of leaking into Simulation orchestration.
@@ -57,7 +57,9 @@ namespace DNDS::Cauchy
         {
             struct State;
             std::shared_ptr<State> _state;
-            void Finish(bool wait);
+            void ValidateStaging();
+            void PublishStaging();
+            void Retire();
             explicit RefreshOperation(std::shared_ptr<State> state)
                 : _state(std::move(state)) {}
             friend class InterfaceCoupling;
@@ -71,8 +73,8 @@ namespace DNDS::Cauchy
             ~RefreshOperation();
             Runtime::StreamEvent CompletionEvent() const;
             void Complete();
-            /// Publish only after CompletionEvent ordered this callback. No
-            /// host wait is introduced; early use is rejected.
+            /// Local consumer callback, ordered after CompletionEvent.
+            /// Checked admission always uses Complete on the controller.
             void PublishReady();
             /// Packet handles published by this operation, not whichever round
             /// the coordinator currently exposes. Call only after publication;

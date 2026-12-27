@@ -54,6 +54,18 @@ namespace DNDS::Cauchy
     }
     Json NormalizeCheckpointConfiguration(Json root)
     {
+        // Older steady checkpoints rewrote the method to BDF1 while
+        // retaining inactive DITR settings, including positive confirmations.
+        // Normalize only that saved steady combination before policy matching.
+        if (root.contains("time"))
+        {
+            auto &time = root["time"];
+            if (time.value("steady", false) && time.value("method", "") == "bdf1" && time.contains("ditr"))
+            {
+                time.at("ditr").get<DITRTimeSettings>().Validate();
+                time["ditr"] = DITRTimeSettings{};
+            }
+        }
         if (root.is_object() && root.contains("domains") && root["domains"].is_array())
             for (auto &domain : root["domains"])
             {
@@ -137,7 +149,14 @@ namespace DNDS::Cauchy
             if (selected.contains(section))
                 input[section] = selected.at(section);
         for (const auto &domain : selected.at("domains"))
+        {
+            // Re-expanding a default as a domain override would pin the
+            // logical depth before the saved Cartesian root has been read.
+            const auto key = "/domains/" + std::to_string(input["domains"].size()) + "/settings/mesh/cartesian/maximumLevel";
             input["domains"].push_back({{"name", domain.at("name")}, {"ranks", domain.at("ranks")}, {"overrides", domain.at("settings")}});
+            if (Provenance().at(key) == "schema default")
+                input["domains"].back()["overrides"]["mesh"]["cartesian"].erase("maximumLevel");
+        }
         auto selectedConfig = Resolve(input, simulationSize);
         for (const auto &domain : Domains())
             if (const auto &trajectory = domain.settings.motion.trajectory; trajectory && domain.settings.motion.exprtk.exprs.empty())

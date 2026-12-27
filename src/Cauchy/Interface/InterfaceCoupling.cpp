@@ -768,10 +768,14 @@ namespace DNDS::Cauchy
                 for(size_t k=0;k<local.size();++k)
                     if(const auto &fv=data.discrete[k])
                     {
-                        const auto &values=*state.donors[k];
+                        // Only outgoing domains need to describe a numerical
+                        // publication. Receiver schemas belong to the FV plan.
+                        const auto &values=state.donors[k];
                         const MPIInfo member(fv->Metrics().Communicator());
                         local[k]={member.size,member.rank==0,
-                            SchemaJson::array({DescribeSchema(values.Schema()),DescribeSchema(fv->Equation().Schema()),Describe(values)}).dump()};
+                            SchemaJson::array({values ? DescribeSchema(values->Schema()) : std::string{},
+                                               DescribeSchema(fv->Equation().Schema()),
+                                               values ? Describe(*values) : std::vector<index>{}}).dump()};
                     } }, "a rank failed to describe its interface fields");
             const auto canonical = MPI::PublishGroupDescriptions(data.mpi, local, MPI::GroupAudience::Control);
             MPI::LocalStage(data.mpi, [&]
@@ -1111,6 +1115,8 @@ namespace DNDS::Cauchy
                 // A shield is a cell diagnostic. Sample its donor mean using
                 // the identical route, never extrapolate it as a flow DOF.
                 auto &lane = *data.valueLane;
+                DNDS_check_throw_info(!publication || !publication->_prepared || publication->_turbulence,
+                                      "prepared interface packet lacks its donor DES shield");
                 Data::SampleShield(lane, route, publication && publication->_turbulence ? OptionalRef<const R::Array<real>>(*publication->_turbulence) : nullptr);
             }
         }
@@ -1129,7 +1135,8 @@ namespace DNDS::Cauchy
             for (index iDomain = 0; iDomain < index(domains.size()); ++iDomain)
             {
                 const auto &input = domains[iDomain];
-                DNDS_check_throw_info(bool(input.values) == bool(data.discrete[iDomain]),
+                const auto &local = data.discrete[iDomain];
+                DNDS_check_throw_info(input.values ? bool(local) : !local || !local->Settings().interfaceDonor,
                                       "interface refresh has incomplete or changed domain participation");
                 if (input.values)
                 {
@@ -1322,65 +1329,92 @@ namespace DNDS::Cauchy
     }
     void InterfaceCoupling::RefreshOperation::Complete()
     {
-        Finish(true);
+        DNDS_check_throw_info(_state && !_state->finished, "interface refresh operation is not active");
+        try
+        {
+            // The controller admits the complete batch before any rank swaps
+            // packets. A consumer callback must never initiate this vote.
+            _state->data->control->LocalStage([&]
+                                              {
+                _state->completion.WaitHost();
+                ValidateStaging(); }, "another rank rejected interface publication");
+        }
+        catch (...)
+        {
+            _state->published.reset();
+            Retire();
+            throw;
+        }
+        PublishStaging();
     }
     std::optional<BoundaryInputs>
     InterfaceCoupling::RefreshOperation::PendingInputs(index domain) const
     {
-        DNDS_check_throw_info(_state && domain >= 0 && domain < index(_state->pending.size()),
+        DNDS_check_throw_info(_state && !_state->finished && domain >= 0 && domain < index(_state->pending.size()),
                               "invalid pending interface receiver domain");
         return _state->pending[size_t(domain)];
     }
     void InterfaceCoupling::RefreshOperation::PublishReady()
     {
-        Finish(false);
-    }
-    void InterfaceCoupling::RefreshOperation::Finish(bool wait)
-    {
-        DNDS_check_throw_info(_state && !_state->finished,
-                              "interface refresh operation is not active");
-        auto &state = *_state;
-        if (wait)
-            state.completion.WaitHost();
-        else
-            DNDS_check_throw_info(state.completion.Ready(),
-                                  "interface refresh publication preceded its completion event");
-        auto &data = *state.data;
-        data.retirements += state.launches;
+        DNDS_check_throw_info(_state && !_state->finished && _state->completion.Ready(),
+                              "interface refresh publication preceded its completion event");
+        DNDS_check_throw_info(!_state->data->control->ChecksCollectivePreflight(),
+                              "checked interface publication requires controller admission");
         try
         {
-            for (index iDomain = 0; iDomain < index(data.discrete.size()); ++iDomain)
-                if (data.staging[iDomain])
-                    data.discrete[iDomain]->PublishBoundaryInputs(
-                        *data.staging[iDomain], state.time, state.epoch,
-                        std::move(state.sources[size_t(iDomain)]),
-                        // The recorded packet prefix is complete. A host
-                        // publication can run on that same lane and must
-                        // never wait on its own still-executing callback.
-                        data.participants->UsesCUDA() ? std::optional<R::ExecutionStream>(data.valueLane->compute) : std::nullopt);
+            ValidateStaging();
         }
         catch (...)
         {
-            // All transfers are retired. Keep the last valid publication
-            // and report the original numerical error to the controller.
-            state.finished = true;
-            state.operation.Release();
+            _state->published.reset();
+            Retire();
             throw;
         }
+        PublishStaging();
+    }
+    void InterfaceCoupling::RefreshOperation::ValidateStaging()
+    {
+        auto &state = *_state;
+        auto &data = *state.data;
+        // Pending handles may already have escaped to a queued consumer.
+        // Validate into private metadata slots so even the locally successful
+        // receivers stay unpublished until the complete batch is admitted.
+        state.published = data.staging;
+        for (index iDomain = 0; iDomain < index(data.discrete.size()); ++iDomain)
+            if (auto &candidate = (*state.published)[iDomain])
+            {
+                candidate->_publication = std::make_shared<BoundaryInputs::PublicationSlot>();
+                data.discrete[iDomain]->PublishBoundaryInputs(
+                    *candidate, state.time, state.epoch,
+                    std::move(state.sources[size_t(iDomain)]),
+                    // The recorded packet prefix is complete. A host
+                    // publication can run on that same lane and must
+                    // never wait on its own still-executing callback.
+                    data.participants->UsesCUDA() ? std::optional<R::ExecutionStream>(data.valueLane->compute) : std::nullopt);
+            }
+    }
+    void InterfaceCoupling::RefreshOperation::PublishStaging()
+    {
+        auto &data = *_state->data;
+        for (size_t i = 0; i < data.staging.size(); ++i)
+            if (auto &staged = data.staging[i])
+                std::atomic_store(&staged->_publication->value, (*_state->published)[i]->Published());
         data.incoming.swap(data.staging);
         data.useAccepted = false;
-        state.published = data.incoming;
-        state.finished = true;
-        state.operation.Release();
+        Retire();
+    }
+    void InterfaceCoupling::RefreshOperation::Retire()
+    {
+        _state->data->retirements += _state->launches;
+        _state->finished = true;
+        _state->operation.Release();
     }
     void InterfaceCoupling::RefreshOperation::Discard()
     {
         DNDS_check_throw_info(_state && !_state->finished,
                               "interface refresh operation is not active");
         _state->completion.WaitHost();
-        _state->data->retirements += _state->launches;
-        _state->finished = true;
-        _state->operation.Release();
+        Retire();
     }
     void InterfaceCoupling::Refresh(
         const std::vector<InterfaceDomainInput> &domains, real time,

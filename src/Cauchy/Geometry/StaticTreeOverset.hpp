@@ -52,6 +52,8 @@ namespace DNDS::Cauchy
         index owned = 0, active = 0, receivers = 0, solidSamples = 0;
         bool repartitioned = false;
         uint64_t epoch = 0, copies = 0, restrictions = 0, prolongations = 0;
+        /// Certified activation order and effective inherited BG child order.
+        int transferOrder = 0, prolongationOrder = 0;
         uint64_t foregroundGains = 0, backgroundGains = 0, backgroundGainPieces = 0;
         uint64_t remoteSamples = 0, samples = 0, deferredForeground = 0;
         /// Local rows of the accepted publication. Domain indices use the

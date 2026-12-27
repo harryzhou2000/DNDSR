@@ -104,6 +104,9 @@ namespace DNDS::Cauchy
         std::shared_ptr<Runtime::CommunicationContext> _transfers;
         RankExecution &_rank;
         std::vector<index> _domains;
+        /// Ordered subset of local domain slots that publish sampling data.
+        /// Slot numbers remain global in the packed sweep reductions.
+        std::vector<index> _donors;
         size_t _slotCount = 1;
         int _sweeps = 0, _orders = 0;
         int _limiterLayers = -1;
@@ -139,7 +142,7 @@ namespace DNDS::Cauchy
         static void Run(Admission checks, Runtime::EagerEngine &engine,
                         const Runtime::ExecutionStream &compute, const Runtime::ExecutionStream &communication,
                         const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly,
-                        OptionalRef<SpatialBatch> batch = {}, bool asynchronous = false, OptionalRef<const std::vector<index>> explicitSlots = {});
+                        OptionalRef<SpatialBatch> batch = {}, bool asynchronous = false, OptionalRef<const std::vector<index>> explicitSlots = {}, bool seed = false);
 
     public:
         /// Sampling refreshes the means and finalized coefficients without
@@ -162,6 +165,7 @@ namespace DNDS::Cauchy
         SpatialBatch(RankExecution &, const FiniteVolume &, index components, const TimeSettings &);
         size_t SlotCount() const { return _slotCount; }
         const std::vector<index> &LocalSlots() const { return _domains; }
+        const std::vector<index> &DonorSlots() const { return _donors; }
         MPI_Comm ControlCommunicator() const { return _control->Communicator(); }
         /// A policy-selected phase boundary for the entire simulation.
         /// Include ranks without a slot. The body may only prepare local

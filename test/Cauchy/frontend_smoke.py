@@ -66,7 +66,8 @@ def check_moving_cases(run, source, folder):
             "foreground": [{"domain": "patch", "farZones": [102],
                             "motionRadius": 0.72, "displacement": 0.0003}]},
         "time": {"method": "ditr", "dt": 0.002, "steps": 2},
-        "output": {"prefix": str(folder / "moving"), "historyInterval": 1},
+        "output": {"prefix": str(folder / "moving"), "historyInterval": 1,
+                   "implicit": {"historyInterval": 1}},
     }))
     run(patch, "--no-control")
     summary = json.loads((folder / "moving-summary.json").read_text())
@@ -78,6 +79,109 @@ def check_moving_cases(run, source, folder):
         assert all(int(row["rank_linear_solves"]) > 0 for row in steps)
         assert all(0 < int(row["mesh_active"]) < int(row["mesh_owned"]) for row in steps)
         assert (folder / f"moving-D{domain}-final.vtkhdf").is_file()
+        with (folder / f"moving-D{domain}-history.csv").open() as stream:
+            observations = [row for row in csv.DictReader(stream)
+                            if row["step"] == "1" and row["status"] in {"0", "1"}]
+        assert {row["status"] for row in observations} == {"0", "1"}
+        for row in observations:
+            assert row["stage"] == "0" and row["coupled_stage"] == "1"
+            assert math.isclose(float(row["coupled_time_0"]), 0.55 * 0.002)
+            assert row["coupled_time_1"] == row["observation_time"] == row["time"]
+            assert not row["residual_time"]  # The stopping residual spans both slots.
+
+    # The final target and scheduled files lie just outside the admitted
+    # interval. Even the within-tolerance case needs a reassembly first.
+    target = 0.0020000000001
+    run(patch, "--no-control", "-k", "/time/tEnd", "-v", str(target),
+        "-k", "/output/checkpointTimeInterval", "-v", str(target),
+        "-k", "/output/visualizationTimeInterval", "-v", str(target),
+        "-k", "/output/prefix", "-v", json.dumps(str(folder / "motion-limit")),
+        "-k", "/output/finalSnapshot", "-v", "false")
+    summary = json.loads((folder / "motion-limit-summary.json").read_text())
+    assert summary["steps"] == 2 and summary["time"] == target
+    manifest, = folder.glob("motion-limit-T*-manifest.json")
+    published = json.loads(manifest.read_text())
+    assert published["step"] == 2 and published["time"] == target
+    assert {item["kind"] for item in published["artifacts"]} == {
+        "checkpoint", "volume", "boundary"}
+    for domain in range(2):
+        with (folder / f"motion-limit-D{domain}-history.csv").open() as stream:
+            epochs = [int(row["overset_epoch"]) for row in csv.DictReader(stream)
+                      if row["status"] == "2" and row["step"] != "0"]
+        assert epochs == [0, 1]
+
+
+def check_output_continuation(run, source_config, folder):
+    """Use the CLI writer and reader on matching and rotated output bundles."""
+    case = json.loads(source_config.read_text())
+    case["defaults"]["mesh"]["file"] = "data/mesh/IV10_10.cgns"
+    case["defaults"]["initialProfile"]["strength"] = 5
+    case["defaults"]["numerics"].update({
+        "reconstruction": "constant", "flux": "Roe", "faceFallback": False,
+        "reconstructionIterations": 320, "reconstructionTolerance": 1e-11,
+        "cfv": {"maxOrder": 1, "intOrder": 2}})
+    config = folder / "clock.json"
+    case["time"].update({"dt": .03, "steps": 11})
+    case["output"] = {"prefix": str(folder / "clock"), "finalSnapshot": False,
+                      "checkpointTimeInterval": .03, "visualizationTimeInterval": .03}
+    config.write_text(json.dumps(case))
+    run(config, "--no-control")
+    events = [json.loads(path.read_text()) for path in folder.glob("clock-T*-manifest.json")]
+    last = max(events, key=lambda event: event["step"])
+    assert len(events) == last["step"] == 11 and last["time"] == 11 * .03
+    checkpoint, = (item["path"] for item in last["artifacts"] if item["kind"] == "checkpoint")
+    run(config, "--no-control", "--restart", checkpoint, "-k", "/time/steps", "-v", "1")
+    continued = json.loads((folder / "clock-summary.json").read_text())
+    assert continued["steps"] == 12 and continued["time"] == 12 * .03
+
+    case["time"].update({"dt": .02, "steps": 20, "steadyMinSteps": 1, "steadyTolerance": .75})
+    case["output"] = {"prefix": str(folder / "continuous"), "finalSnapshot": False,
+                      "historyInterval": 1, "checkpointInterval": 4, "visualizationInterval": 0}
+    config.write_text(json.dumps(case))
+    run(config, "--no-control")
+    reference = json.loads((folder / "continuous-summary.json").read_text())
+    assert reference["status"] == "steady-converged" and reference["steps"] == 9
+    with (folder / "continuous-D0-history.csv").open() as stream:
+        continuous = list(csv.DictReader(stream))
+    assert math.isclose(float(continuous[1]["residual_l2"]), 6.2607644140)
+    # Hitting the step cap before the tolerance is intentionally a nonzero exit.
+    run(config, "--no-control", "-k", "/time/steps", "-v", "4",
+        "-k", "/output/prefix", "-v", json.dumps(str(folder / "split")), success=False)
+    assert json.loads((folder / "split-summary.json").read_text())["status"] == "step-capped"
+    checkpoint = folder / "split-D0-S4.h5"
+    for name in ("split", "rotated", "means"):
+        run(config, "--no-control", "--restart", checkpoint,
+            "--restart-mode", "meansOnly" if name == "means" else "resume",
+            "-k", "/output/prefix", "-v", json.dumps(str(folder / name)))
+        resumed = json.loads((folder / f"{name}-summary.json").read_text())
+        assert resumed["status"] == "steady-converged"
+        if name == "means":
+            assert resumed["steps"] > reference["steps"]
+        else:
+            assert resumed["steps"] == reference["steps"]
+            assert resumed["time"] == reference["time"]
+            with (folder / f"{name}-D0-history.csv").open() as stream:
+                continuation = [row for row in csv.DictReader(stream) if int(row["step"]) > 4]
+            assert [row["residual_l2"] for row in continuation] == [
+                row["residual_l2"] for row in continuous[5:]]
+
+    # ESDIRK has an explicit initial stage. Its first implicit stage is
+    # stage 1, even in the terminal report, and uses its own observation time.
+    case["time"] = {"method": "esdirk2", "dt": .02, "steps": 1}
+    case["defaults"]["implicit"] = {"iterations": 3, "minIterations": 3,
+                                     "rejectUnconvergedStages": False}
+    case["output"] = {"prefix": str(folder / "esdirk"), "finalSnapshot": False,
+                      "visualizationSnapshots": [{"step": 1, "stage": 1, "iteration": 1}]}
+    config.write_text(json.dumps(case))
+    run(config, "--no-control")
+    manifest = json.loads((folder / "esdirk-D0-S1_1_1-manifest.json").read_text())
+    assert math.isclose(manifest["time"], .02 * (2 - math.sqrt(2)))
+    with (folder / "esdirk-D0-history.csv").open() as stream:
+        observed = [row for row in csv.DictReader(stream) if row["stage"] == "1"]
+    assert {row["status"] for row in observed} == {"0", "1"}
+    assert all(float(row["time"]) == .02 and row["coupled_stage"] == "-1" and
+               math.isclose(float(row["observation_time"]), manifest["time"]) and
+               row["observation_time"] == row["residual_time"] for row in observed)
 
 
 def main():
@@ -122,6 +226,7 @@ def main():
                        "historyInterval": 1, "historySegmentRows": 2},
         }))
         if args.np == 1:
+            check_output_continuation(run, config, folder)
             resolved = json.loads(run(config, "--check-config", "-k", "/time/dt", "-v", "2e-5",
                                       "-k", "/domains/0/settings/execution/overlap", "-v", "false"))
             assert resolved["time"]["dt"] == 2e-5
@@ -204,7 +309,7 @@ def main():
         internal = sorted(folder.glob("exact-D0-S1_0_*.h5"))
         assert internal
         for path in internal:
-            iteration = int(path.stem.rsplit("_", 1)[1])
+            iteration = int(path.stem.removesuffix("-terminal").rsplit("_", 1)[1])
             announcement = f"Writing checkpoint and visualization {path.stem.removeprefix('exact-')}"
             before_write, found, _ = exact_stdout.partition(announcement)
             assert found
@@ -212,13 +317,15 @@ def main():
                 rf"Internal === Step \[\s*1,\s*0,\s*{iteration}\]", before_write)
         assert all(path.with_name(path.stem + "-manifest.json").is_file()
                    for path in internal)
-        run(exact_config, "--restart", internal[0], "-k", "/output/prefix", "-v",
-            json.dumps(str(folder / "exact_resumed")))
-        exact_resumed = json.loads(
-            (folder / "exact_resumed-summary.json").read_text())
-        assert exact_resumed["steps"] == 1 and math.isclose(
-            exact_resumed["time"], 1e-5)
-        assert exact_resumed["status"] == "target-reached"
+        terminal, = (path for path in internal if path.stem.endswith("-terminal"))
+        correction = terminal.with_name(terminal.stem.removesuffix("-terminal") + ".h5")
+        assert correction in internal
+        for name, image in (("exact_resumed", correction), ("terminal_resumed", terminal)):
+            run(exact_config, "--restart", image, "-k", "/output/prefix", "-v",
+                json.dumps(str(folder / name)))
+            exact_resumed = json.loads((folder / f"{name}-summary.json").read_text())
+            assert exact_resumed["steps"] == 1 and math.isclose(exact_resumed["time"], 1e-5)
+            assert exact_resumed["status"] == "target-reached"
         selected = json.loads(exact_config.read_text())
         selected["defaults"]["implicit"] = {
             "minIterations": 3, "iterations": 3}

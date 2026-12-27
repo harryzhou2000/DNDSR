@@ -171,8 +171,6 @@ namespace DNDS::CFV
             const auto &mesh = metric.mesh;
             const auto topology = metric.NumericalTopology();
             const auto &numbering = plan.CartesianNumbering();
-            const auto materialRead = plan.MeshOwnerFacade().AcquireRead();
-            const auto material = materialRead.HostView();
             const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
             member.owned.emplace(R::RowLayout::Dense(mesh.ownedCells, nc + 1));
             const auto sample = [&](index leaf, const auto &x, int kind, bool count)
@@ -229,14 +227,26 @@ namespace DNDS::CFV
                 }
                 for (index q = 0; q < nc; ++q)
                 {
+                    if (options.centerQuadratureSamples)
+                    {
+                        // Column zero can carry the first-layer mean override.
+                        // Keep the floored center itself in the quadrature halo.
+                        out.View()(i, q + 1) = center;
+                        counts.total[1] += active;
+                        counts.uncovered[1] += active && center == veryLargeReal;
+                        continue;
+                    }
                     const auto r = std::get<0>(cellRule.GetQuadraturePointInfo(int(q)));
                     Geom::Cartesian::Point<dim> xi;
                     std::copy_n(r.data(), dim, xi.begin());
                     const real d = active ? sample(leaf, mesh.CellPoint(i, xi), 1, true) : veryLargeReal;
-                    out.View()(i, q + 1) = options.centerQuadratureSamples ? center : firstLayer[i] && options.replaceFirstLayerSamples ? first
-                                                                                                                                        : d;
+                    out.View()(i, q + 1) = firstLayer[i] && options.replaceFirstLayerSamples ? first : d;
                 }
             }
+            if (options.centerQuadratureSamples)
+                return; // Faces need both numerical parents after the center halo.
+            const auto materialRead = plan.MeshOwnerFacade().AcquireRead();
+            const auto material = materialRead.HostView();
             auto faces = data.faces.Write();
             for (index face = 0; face < mesh.localFaces; ++face)
             {
@@ -285,6 +295,43 @@ namespace DNDS::CFV
                 means.View()(i, 0) = row[0];
                 for (index q = 0; q < nc; ++q)
                     cells.View()(i * nc + q, 0) = row[1 + q];
+            }
+            if (options.centerQuadratureSamples)
+            {
+                auto faces = data->faces.Write();
+                const auto layout = data->faceLayout.UniformView();
+                const auto center = [&](index cell)
+                { return cell < n ? self.View()(cell, 1) : remote.View()(cell - n, 1); };
+                const auto read = plan.AcquireRead();
+                read.VisitTyped([&](const auto &metric)
+                                {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                    {
+                        const auto topology = metric.NumericalTopology();
+                        for (index face = 0; face < metric.mesh.localFaces; ++face)
+                        {
+                            const auto parents = topology.FaceCells(face);
+                            const auto slot = topology.ActiveParentSlot(face);
+                            real value = 0;
+                            if (slot >= 0)
+                            {
+                                value = center(parents[slot]);
+                                if (parents[1 - slot] != UnInitIndex)
+                                {
+                                    const real other = center(parents[1 - slot]);
+                                    value = value == veryLargeReal || other == veryLargeReal ? veryLargeReal : .5 * (value + other);
+                                }
+                                if (face < metric.mesh.ownedFaces)
+                                {
+                                    coverage.total[2] += layout.RowSize(face);
+                                    if (value == veryLargeReal)
+                                        coverage.uncovered[2] += layout.RowSize(face);
+                                }
+                            }
+                            for (index q = layout.Begin(face); q < layout.End(face); ++q)
+                                faces.View()(q, 0) = value;
+                        }
+                    } });
             }
             if (options.retainFirstLayer)
             {

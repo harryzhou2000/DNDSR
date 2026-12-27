@@ -223,6 +223,10 @@ namespace DNDS::Cauchy
                                   std::isfinite(result.relativeTolerance) && result.relativeTolerance >= 0 &&
                                   std::isfinite(result.absoluteTolerance) && result.absoluteTolerance >= 0,
                               "DITR overrides conflict with the common implicit iteration/tolerance controls");
+        // An overridden budget can be smaller than a prepared FAS smoothing
+        // count, even when the common implicit controls passed validation.
+        if (iterations && result.multigrid.levels)
+            result.ValidateLiveControls();
         return result;
     }
     void PhysicalTimePositivitySettings::Validate() const

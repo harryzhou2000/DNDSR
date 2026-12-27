@@ -629,6 +629,52 @@ TEST_CASE("Accepted manifest reports separate boundary observations even on a no
     MPI_Barrier(mpi.comm);
 }
 
+TEST_CASE("Setup and progress share control-rank filenames on a reversed communicator")
+{
+    if (mpi.size < 2)
+        return;
+    const auto directory = Path("cauchy-reversed-output-");
+    MPI_Comm reversed = MPI_COMM_NULL;
+    // World rank zero drives a separate singleton. On np4 the larger
+    // communicator has a control-only root and a nonzero domain writer.
+    MPI_Comm_split(mpi.comm, int(mpi.rank > 0), mpi.size - mpi.rank, &reversed);
+    {
+        const DNDS::MPIInfo local(reversed);
+        const auto prefix = directory + (mpi.rank == 0 ? "/singleton" : "/reversed");
+        const int writer = local.size > 1 ? 1 : 0;
+        const C::Json input{
+            {"domains", C::Json::array({{{"name", "fluid"}, {"ranks", {writer}}}})},
+            {"defaults", {{"mesh", {{"dimension", 2}}}}},
+            {"time", {{"method", "ssprk3"}, {"dt", .001}, {"steps", 1}}},
+            {"output", {{"prefix", prefix}, {"eventLog", true}, {"consoleInterval", 1}, {"finalSnapshot", false}}}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, reversed);
+        C::Simulation simulation(config, reversed, [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
+                                 { return CauchyTest::PeriodicQuads(group, 4); });
+        {
+            C::OutputCoordinator output(simulation, config, local, MPI_Wtime());
+            output.BeginAttempt(.001, 0, .001);
+            REQUIRE(simulation.Advance(.001).accepted);
+            output.CompleteAcceptedStep(.001, 0, {}, false, true);
+            CHECK(output.Finalize(C::RunStop::None, true) == 0);
+        }
+        MPI_Barrier(reversed);
+        C::Json manifest;
+        std::ifstream(prefix + "-run-manifest.json") >> manifest;
+        CHECK(manifest.at("controlToWorldRanks").at(local.rank) == mpi.rank);
+        const auto events = prefix + "-events-rank" + std::to_string(writer) + ".log";
+        CHECK(manifest.at("domains").at(0).at("eventLog") == events);
+        std::ifstream log(events);
+        const std::string text((std::istreambuf_iterator<char>(log)), {});
+        CHECK(text.find("=== Setup") != std::string::npos);
+        CHECK(text.find("=== Step [") != std::string::npos);
+    }
+    MPI_Comm_free(&reversed);
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+        std::filesystem::remove_all(directory);
+    MPI_Barrier(mpi.comm);
+}
+
 TEST_CASE("Internal visualization observes published groups across redistribution")
 {
     // At np2 the groups are disjoint. At np4 rank zero has no domain and
@@ -695,6 +741,12 @@ TEST_CASE("Internal visualization observes published groups across redistributio
             CHECK(manifest.at("stage") == 0);
             CHECK(manifest.at("iteration") == 1);
             CHECK(manifest.at("restartScope") == "visualization_only");
+            if (run.method == "ditr")
+            {
+                CHECK(manifest.at("coupledStage") == 1);
+                CHECK(manifest.at("coupledTimes").at(0).get<double>() == doctest::Approx(.001 * config.Time().ditr.fraction));
+                CHECK(manifest.at("coupledTimes").at(1) == manifest.at("time"));
+            }
             const auto &artifacts = manifest.at("artifacts");
             REQUIRE(artifacts.size() == 2);
             CHECK(std::filesystem::exists(artifacts.at(0).at("path").get<std::string>()));
@@ -742,9 +794,11 @@ TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation a
     const std::string token = "-S1";
     C::AsyncOutput output(source);
     const C::Json marker{{"schema", "test.completed-output"}, {"step", 1}};
-    REQUIRE(domain.PrepareStep(.001).accepted);
-    REQUIRE(domain.VisualizationFluxOrigin(true));
-    domain.DiscardStep();
+    // A simulation-owned step cannot be claimed by an output consumer.
+    // The accepted endpoint is already prepared for boundary statistics.
+    CHECK_THROWS((void)domain.PrepareStep(.001));
+    REQUIRE(domain.VisualizationFluxOrigin(false));
+    CHECK(domain.VisualizationFluxOrigin(false)->evaluationTime == source.Time());
     output.Submit(source, config, plan, token, true, true, {}, marker);
     {
         auto write = domain.Dofs().WriteOwned();
@@ -2200,6 +2254,66 @@ TEST_CASE("Internal checkpoint scope selects current stage means or exact restar
             REQUIRE(target.Advance(.002).accepted);
             Remove({path});
         }
+}
+
+TEST_CASE("Before-update retries publish distinct exact correction and terminal checkpoints")
+{
+    int provided = MPI_THREAD_SINGLE;
+    MPI_Query_thread(&provided);
+    for (bool async : {false, true})
+    {
+        if (async && provided != MPI_THREAD_MULTIPLE)
+            continue;
+        const auto directory = Path("cauchy-published-epochs-");
+        const C::Json input{
+            {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "gradient"}}}, {"implicit", {{"iterations", 1}, {"minIterations", 1}, {"relativeTolerance", 1e-14}, {"absoluteTolerance", 1e-14}, {"rejectUnconvergedStages", true}}}}},
+            {"time", {{"method", "bdf1"}, {"dt", .002}, {"steps", 1}}},
+            {"output", {{"prefix", directory + "/run"}, {"asynchronous", async}, {"finalSnapshot", false}, {"implicit", {{"exactCheckpoint", true}, {"checkpointInterval", 1}, {"visualizationInterval", 0}}}}}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        const C::OutputPlan plan(config.Output(), 1);
+        {
+            C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
+                                     { return CauchyTest::PeriodicQuads(group, 4); });
+            Initialize(simulation.GetDomain(0));
+            C::OutputCoordinator output(simulation, config, mpi, MPI_Wtime());
+            for (int retry = 0; retry < 2; ++retry)
+            {
+                const double dt = retry ? .001 : .002;
+                output.BeginAttempt(dt, retry, dt);
+                CHECK_FALSE(simulation.Advance(dt).accepted);
+                output.FlushPending();
+                CHECK(simulation.Step() == 0);
+            }
+        }
+        MPI_Barrier(mpi.comm);
+        for (int retry = 0; retry < 2; ++retry)
+            for (bool terminal : {false, true})
+            {
+                const auto token = C::OutputPlan::InternalToken(1, 0, 1) + (retry ? "-retry1-T2" : "") + (terminal ? "-terminal" : "");
+                C::Json manifest;
+                std::ifstream(plan.InternalSnapshotManifestPath(0, token)) >> manifest;
+                CHECK(manifest.at("retry") == retry);
+                CHECK(manifest.at("trial") == retry + 1);
+                CHECK(manifest.at("terminal") == terminal);
+                const auto path = manifest.at("artifacts").at(0).at("path").get<std::string>();
+                REQUIRE(path == plan.InternalCheckpointPath(0, token));
+                DNDS::Serializer::SerializerH5 file(mpi);
+                file.OpenFile(path, true);
+                std::string encoded, controller;
+                file.ReadString("metadata_json", encoded);
+                file.ReadString("output_controller_json", controller);
+                file.CloseFile();
+                const auto image = C::Json::parse(encoded);
+                CHECK(C::Json::parse(controller).at("internal_retry") == retry);
+                CHECK(image.at("trial_epoch").at("trial") == manifest.at("trial"));
+                CHECK(image.at("nonlinear_state").at("terminal") == terminal);
+                CHECK(image.at("nonlinear_state").at("iteration") == manifest.at("observedIteration"));
+            }
+        MPI_Barrier(mpi.comm);
+        if (mpi.rank == 0)
+            std::filesystem::remove_all(directory);
+        MPI_Barrier(mpi.comm);
+    }
 }
 
 TEST_CASE("Live iteration limits follow internal and accepted checkpoint images")

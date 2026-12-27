@@ -56,8 +56,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(!fv.PreparedGeometry().Immersed(), "immersed wall motion must advance through Simulation");
         DNDS_check_throw_info(!fv.HasInterfaces(), "interface domains must advance through their Simulation");
         const auto &settings = fv.Settings();
-        DNDS_check_throw_info(!settings.coordinatedLinear && !settings.rankLocalLinear,
-                              "managed implicit domains must advance through their Simulation");
+        DNDS_check_throw_info(!domain._simulationManaged && !settings.coordinatedLinear && !settings.rankLocalLinear,
+                              "managed implicit and explicit domains must advance through their Simulation");
     }
 
     StageCoordinator::StageCoordinator(Domain &d)
@@ -133,21 +133,28 @@ namespace DNDS::Cauchy
         return group;
     }
 
-    StepResult StageCoordinator::Begin(real dt)
+    StageCoordinator::Trial StageCoordinator::PrepareTrial(real dt)
     {
+        // Agree on reuse in the timestep vote. Never decide to exchange
+        // from the local domain list alone, even on an empty control rank.
+        int admission[]{1, 1};
+        Visit([&](size_t, Domain &d)
+              {
+            admission[0] = std::min(admission[0], d.StepAdmission(dt));
+            if (Spatial().DITR() && !d._state.internalResume && !d._immersed &&
+                d.Discretization().Settings().interfaceDonor && d.ChangesTransportInitial())
+                admission[1] = 0; });
+        _control.Reduce<R::Reduction::Min>(SpanView<int>{admission, 2});
+        const int valid = admission[0];
+        DNDS_check_throw_info(valid != -2, "accepted Cauchy mean is inadmissible");
+        DNDS_check_throw_info(valid >= 0, "statistics require a fixed mesh and hole mask");
+        DNDS_check_throw_info(valid, "invalid Cauchy physical timestep or internal resume");
         if (_single)
         {
             real limits[]{dt, -dt};
             _control.Reduce<R::Reduction::Min>(SpanView<real>{limits, 2});
             DNDS_check_throw_info(limits[0] == -limits[1], "Cauchy timestep differs between domain ranks");
         }
-        int valid = 1;
-        Visit([&](size_t, Domain &d)
-              { valid = std::min(valid, d.StepAdmission(dt)); });
-        valid = _control.Value<R::Reduction::Min>(valid);
-        DNDS_check_throw_info(valid != -2, "accepted Cauchy mean is inadmissible");
-        DNDS_check_throw_info(valid >= 0, "statistics require a fixed mesh and hole mask");
-        DNDS_check_throw_info(valid, "invalid Cauchy physical timestep or internal resume");
         Rates rates(Size());
         // Exact rollback can restore a warm guess on just a subset of
         // domains. Only the controller can agree the result on all ranks.
@@ -155,6 +162,17 @@ namespace DNDS::Cauchy
                              { Visit([&](size_t i, Domain &d)
                                      { rates[i] = d.BeginTrialState(dt); }); },
                              "another rank could not prepare its trial");
+        return {std::move(rates), !admission[1]};
+    }
+
+    StepResult StageCoordinator::Begin(real dt)
+    {
+        DNDS_check_throw_info(_single, "standalone stage controller required");
+        return PublishInitialRates(PrepareTrial(dt).rates);
+    }
+
+    StepResult StageCoordinator::PublishInitialRates(const Rates &rates)
+    {
         if (!Spatial().DITR())
             return {};
         EvaluateRates(rates, true);
@@ -347,7 +365,7 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_single, "expected standalone stage controller");
         uint64_t trial = 0;
-        return Run(dt, trial, [](const DomainStageGroup &) {}, [&](auto &sessions, const DomainStageGroup &)
+        return Run(dt, trial, [] {}, [](const DomainStageGroup &) {}, [&](auto &sessions, const DomainStageGroup &)
                    {
                        NonlinearSolveGroup group;
                        group.spatial.Emplace(Spatial());

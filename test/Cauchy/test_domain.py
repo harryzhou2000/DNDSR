@@ -314,6 +314,44 @@ def test_spatial_expression_uses_physical_state_units_and_conservative_output():
 
 
 @pytest.mark.mpi
+def test_borrowed_ssprk3_domain_preserves_coordinated_clock():
+    world = MPI.COMM_WORLD
+    if world.size < 2:
+        pytest.skip("requires disjoint domain owners")
+    # At three or more ranks leave control rank 0 outside both domains.
+    owners = (1, 2) if world.size >= 3 else (0, 1)
+    meshes = [None, None]
+    local_zones = set()
+    if world.rank in owners:
+        path = Path(__file__).resolve().parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
+        mesh = Geom.with_native_topology(Geom.read_native_cgns(
+            DNDS.MPIInfo(MPI.COMM_SELF.handle), str(path), 2))
+        meshes[owners.index(world.rank)] = mesh
+        with mesh.acquire_read(faces=True) as read:
+            local_zones = {int(read.boundary_info(i).zone)
+                           for i in range(mesh.NumBnd())}
+    zones = set().union(*world.allgather(local_zones))
+    config = {"domains": [{"name": name, "ranks": [rank]}
+                          for name, rank in zip(("A", "B"), owners)],
+              "defaults": {"numerics": {"reconstruction": "constant"},
+                           "boundaries": {str(zone): {"kind": "farfield"} for zone in zones}},
+              "time": {"method": "ssprk3"}}
+    simulation = Simulation(meshes, DNDS.MPIInfo(world.handle), json.dumps(config))
+    assert simulation.advance(.001).accepted
+    if simulation.local(0):
+        domain = simulation.domain(0)
+        for attempt in (domain.advance, domain.prepare_step, lambda dt: advance_domain(domain, dt)):
+            with pytest.raises(RuntimeError, match="managed"):
+                attempt(.001)
+        with pytest.raises(RuntimeError, match="managed"):
+            domain.commit_step()
+        assert domain.time == simulation.time == .001
+    assert simulation.advance(.001).accepted
+    assert simulation.time == .002
+    assert simulation.step == 2
+
+
+@pytest.mark.mpi
 @pytest.mark.parametrize("split", [False, True])
 def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_path):
     import gc
@@ -340,6 +378,13 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
               "defaults": {"numerics": {"reconstruction": "constant"},
                            "boundaries": {str(zone): {"kind": "farfield"} for zone in zones}},
               "time": {"method": "bdf2"}}
+    if not split and world.size > 1:
+        # The slot membership is correct. Common C++ geometry admission
+        # must still reject an MPI_SIMILAR communicator on every rank.
+        bad_order = json.loads(json.dumps(config))
+        bad_order["domains"][0]["ranks"].reverse()
+        with pytest.raises(RuntimeError, match="factory geometry communicator"):
+            Simulation(meshes, control, json.dumps(bad_order))
     simulation = Simulation(meshes, control, json.dumps(config))
     selected, reports = simulation.select_physical_step()
     assert selected > 0 and len(reports) == len(meshes)
@@ -387,6 +432,8 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
     simulation.read_checkpoint(archive)
     assert simulation.step == domain.step == 2
     assert simulation.time == domain.time == .002
+    with pytest.raises(RuntimeError, match="managed"):
+        domain.advance(.001)
     # Restoring preserves the original Domain/accepted allocation, including
     # handles retained across read. The C++ test uses nonconstant BDF states.
     np.testing.assert_array_equal(

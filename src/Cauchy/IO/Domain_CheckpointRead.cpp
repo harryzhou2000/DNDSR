@@ -240,7 +240,7 @@ namespace DNDS::Cauchy
             const bool latestIterate = metadata.is_object() && metadata.value("restart_scope", std::string{}) == "latest_iterate";
             freshMeans = meansOnly || initialMeansOnly || latestIterate;
             const bool exactInternal = !meansOnly && entries.count("cauchy_internal_format");
-            const bool configured = !storedConfig.is_discarded() && ConfigurationSelected(storedConfig, resolved, exactInternal);
+            const bool configured = !storedConfig.is_discarded() && ConfigurationSelected(storedConfig, resolved, exactInternal, mode);
             int valid = name == problem.name && configured && std::isfinite(time) && time >= 0 && step >= 0 &&
                         (stateArchive ? stateArchive->Compatible(state.trial) && stateArchive->fields[0].RowCount() == ids.RowCount()
                                       : flow && state.trial.ComponentNumber() == 5 && state.trial.PhysicalFieldNumber() == 1 &&

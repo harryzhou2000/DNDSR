@@ -47,6 +47,13 @@ namespace DNDS::Cauchy
         /// A method-owned rate exists only on participating slots requiring
         /// evaluation. Its storage remains pinned by the current trial.
         using Rates = std::vector<OptionalRef<EquationDofs>>;
+        struct Trial
+        {
+            Rates rates;
+            bool refreshInitial = false;
+        };
+        Trial PrepareTrial(real dt);
+        StepResult PublishInitialRates(const Rates &rates);
         void EvaluateRates(const Rates &rates, bool initial);
         enum class RatePoint
         {
@@ -79,18 +86,21 @@ namespace DNDS::Cauchy
         StepResult Explicit();
         StepResult Complete(bool implicit);
 
-        /// Both hooks belong to the outer simulation. They receive the
-        /// entire ready group. No domain can invoke a network operation
-        /// by returning an operand or registering an implicit callback.
-        template <class PrimeInterfaces, class SolveGroup>
-        StepResult Run(real dt, uint64_t &trial, PrimeInterfaces prime, SolveGroup solve)
+        /// The outer controller primes traces after initialization changes
+        /// the transport state and before DITR captures its immutable rate.
+        /// All hooks operate on the entire group, including idle ranks.
+        template <class PrimeInitial, class PrimeInterfaces, class SolveGroup>
+        StepResult Run(real dt, uint64_t &trial, PrimeInitial initial, PrimeInterfaces prime, SolveGroup solve)
         {
-            if (auto result = Begin(dt); !result)
-                return result;
+            const auto prepared = PrepareTrial(dt);
             if (auto first = At(0))
                 trial = first->TrialIdentifier();
             if (!_single)
                 MPI_Bcast(&trial, 1, MPI_UINT64_T, _root, _comm);
+            if (prepared.refreshInitial)
+                initial();
+            if (auto result = PublishInitialRates(prepared.rates); !result)
+                return result;
             while (Pending())
             {
                 const auto description = PrepareGroup();

@@ -187,14 +187,6 @@ namespace DNDS::Cauchy
         const auto widths = FieldWidths(_domains, _placement);
         const bool acm = _config.Domains().front().settings.equation.system == "incompressibleACM";
         const auto width = std::accumulate(widths.front().begin(), widths.front().end(), index(0));
-        const auto &group = *_config.TreeOverset();
-        const auto &bg = std::find_if(_config.Domains().begin(), _config.Domains().end(),
-                                      [&](const auto &d)
-                                      { return d.placement.name == group.background; })
-                             ->settings.numerics;
-        DNDS_check_throw_info(!request.size || !request.reconstruct || group.transferOrder >= 2 ||
-                                  bg.reconstruction != "variational" || bg.cfv.maxOrder < 2,
-                              "Cartesian polynomial refinement needs at least two Gauss points per direction");
         int validSource = 1;
         _placement.ControlContext()->LocalStage([&]
                                                 {

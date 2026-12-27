@@ -22,7 +22,14 @@ static void CheckDyadic(D::SfcOrdering order)
     const auto space = [&](int level)
     {
         const auto tree = Tree::Uniform(context, D::DyadicTopology<dim>::MaxHeight, level, order);
-        return C::CartesianCellSpace<dim>::Build(C::CartesianTreeMesh<dim>::Build(tree, {}));
+        C::CartesianRoot<dim> frame;
+        if (order == D::SfcOrdering::Hilbert)
+        {
+            frame.axes[0][0] = frame.axes[1][1] = .8;
+            frame.axes[0][1] = -.6;
+            frame.axes[1][0] = .6;
+        }
+        return C::CartesianCellSpace<dim>::Build(C::CartesianTreeMesh<dim>::Build(tree, frame));
     };
     const auto a = space(0), b = space(2);
     const auto values = [&](const auto &mesh)
@@ -64,30 +71,48 @@ static void CheckDyadic(D::SfcOrdering order)
     compare(routed->front(), children);
     const auto merge = Plan::Prepare(C::CartesianTransition<dim>(b, a));
     compare(merge.Apply({fine.front()}, 1).front(), parent);
-    // Independent box average of sum_j (j+1) x_j^3. A point at the
-    // child center misses the x_j h^2/4 term and breaks sibling closure.
-    const auto cubic = [](const G::tPoint &p, double h)
+    // Orthogonal rotations preserve the isotropic central second moment
+    // h^2/12 and odd central moments vanish. Test individual child means,
+    // then their restriction to the original parent on its original owner.
+    for (int degree : {2, 3})
     {
-        double mean = 1;
-        for (int j = 0; j < dim; ++j)
-            mean += (j + 1) * p[j] * (p[j] * p[j] + h * h / 4);
-        return mean;
-    };
-    const auto cellMeans = [&](const auto &mesh, double h)
-    {
-        const auto &tree = mesh.Mesh().Topology();
-        const C::RootQueryGeometry<dim> root(mesh.Mesh().Root(), tree.Topology().Height());
-        return R::BuildArrayRows<double>(tree.OwnedCount(), [](size_t)
-                                         { return 1; }, [&](size_t i, auto row)
-                                         { row[0] = cubic(root.Sample(tree.OwnedNode(i), 1u << dim), h); }, 1);
-    };
-    const auto coarseCubic = cellMeans(a, 1.);
-    const auto fineCubic = split.Apply({coarseCubic}, 1, [&](size_t, const auto &route)
-                                       { return R::BuildArrayRows<double>(route.Size(), [](size_t)
-                                                                          { return 1; }, [&](size_t i, auto row)
-                                                                          { row[0] = cubic(route.Get(i).donorPoint, 0); }, 1); });
-    compare(fineCubic.front(), cellMeans(b, .25));
-    compare(merge.Apply({fineCubic.front()}, 1).front(), coarseCubic);
+        const auto moment = [degree](const G::tPoint &p, double h)
+        {
+            double mean = 1;
+            for (int j = 0; j < dim; ++j)
+                mean += (j + 1) * (degree == 2 ? p[j] * p[j] + h * h / 12 : p[j] * (p[j] * p[j] + h * h / 4));
+            return mean;
+        };
+        const auto cellMeans = [&](const auto &mesh, double h)
+        {
+            const auto &tree = mesh.Mesh().Topology();
+            const C::RootQueryGeometry<dim> root(mesh.Mesh().Root(), tree.Topology().Height());
+            return R::BuildArrayRows<double>(tree.OwnedCount(), [](size_t)
+                                             { return 1; }, [&](size_t i, auto row)
+                                             { row[0] = moment(root.Sample(tree.OwnedNode(i), 1u << dim), h); }, 1);
+        };
+        const auto coarse = cellMeans(a, 1.);
+        const auto evaluate = [&](size_t, const auto &route)
+        { return R::BuildArrayRows<double>(route.Size(), [](size_t)
+                                           { return 1; }, [&](size_t i, auto row)
+                                           { row[0] = moment(route.Get(i).donorPoint, 0); }, 1); };
+        const auto inherited = Plan::Prepare(C::CartesianTransition<dim>(a, b), 1, degree);
+        CHECK(inherited.Counters().transferOrder == 1);
+        CHECK(inherited.Counters().prolongationOrder == 2);
+        const auto result = inherited.Apply({coarse}, 1, evaluate);
+        compare(result.front(), cellMeans(b, .25));
+        compare(merge.Apply({result.front()}, 1).front(), coarse);
+        if (degree == 2)
+        {
+            // Negative control. Declaring only P1 permits the old midpoint rule.
+            const auto midpoint = Plan::Prepare(C::CartesianTransition<dim>(a, b), 1, 1);
+            const auto under = midpoint.Apply({coarse}, 1, evaluate);
+            const auto reduced = merge.Apply({under.front()}, 1);
+            const auto got = reduced.front().Read(), want = coarse.Read();
+            for (Row i = 0; i < coarse.RowCount(); ++i)
+                CHECK(want.View()(i, 0) - got.View()(i, 0) == doctest::Approx(dim * (dim + 1) / (2. * 16 * 12)).epsilon(1e-12));
+        }
+    }
 
     // A rejected individual site is invisible to a check of the mean.
     // Only one rank injects it, and every rank must discard the trial.
@@ -275,7 +300,7 @@ TEST_CASE("Compact Cartesian transfer keeps geometry and numeric rows distinct")
     const auto old = C::CartesianCellNumbering::Build(space.Cells(), active);
     const auto next = C::CartesianCellNumbering::Build(space.Cells(), support);
     const C::CartesianTransition<2> transition(space, space, &mask, &mask);
-    const auto plan = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, &old, &next);
+    const auto plan = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, std::cref(old), std::cref(next));
     CHECK_FALSE(plan.SameSupports());
     const auto means = R::BuildArrayRows<double>(old.Cells().NumOwned(), [](size_t)
                                                  { return 1; }, [&](size_t row, auto out)
@@ -294,7 +319,7 @@ TEST_CASE("Compact Cartesian transfer keeps geometry and numeric rows distinct")
         CHECK(read.View()(row, 0) == (active[leaf] ? 100. + leaf : 0.));
         CHECK(labelRead.View()(row, 0) == (active[leaf] ? (Row(1) << 54) + leaf : -1));
     }
-    const auto identity = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, &old, &old);
+    const auto identity = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, std::cref(old), std::cref(old));
     CHECK(identity.SameSupports());
     const auto warm = identity.CopyCompatible(0, means, 1);
     const auto warmRead = warm.Read();

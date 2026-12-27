@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -25,6 +27,9 @@ namespace DNDS::Cauchy
                  {"next_checkpoint_time", nextCheckpointTime},
                  {"next_visualization_time", nextVisualizationTime},
                  {"history", std::move(positions)}};
+        auto &references = out["steady_references"] = Json::array();
+        for (const auto &reference : steadyReferences)
+            references.push_back(reference ? Json(*reference) : Json(nullptr));
         if (!boundaryHistory.empty())
         {
             Json bndArr = Json::array();
@@ -52,6 +57,26 @@ namespace DNDS::Cauchy
         state.nextVisualizationTime = value.at("next_visualization_time").get<uint64_t>();
         for (const auto &cursor : value.at("history"))
             state.history.push_back({cursor.at("block").get<int>(), cursor.at("rows").get<int64_t>()});
+        if (state.schemaVersion == 2)
+        {
+            const auto &references = value.at("steady_references");
+            DNDS_check_throw_info(references.is_array() && references.size() == state.history.size(),
+                                  "checkpoint stopping reference count differs");
+            for (const auto &entry : references)
+            {
+                if (entry.is_null())
+                    state.steadyReferences.emplace_back();
+                else
+                {
+                    const auto reference = entry.get<real>();
+                    DNDS_check_throw_info(std::isfinite(reference) && reference > 0,
+                                          "checkpoint stopping reference is invalid");
+                    state.steadyReferences.emplace_back(reference);
+                }
+            }
+        }
+        else
+            state.steadyReferences.resize(state.history.size());
         if (value.contains("boundary_history") && value.at("boundary_history").is_array())
         {
             for (const auto &domObj : value.at("boundary_history"))
@@ -63,7 +88,7 @@ namespace DNDS::Cauchy
                 state.boundaryHistory.push_back(std::move(domMap));
             }
         }
-        DNDS_check_throw_info(state.schemaVersion == 1 && !state.prefix.empty() &&
+        DNDS_check_throw_info((state.schemaVersion == 1 || state.schemaVersion == 2) && !state.prefix.empty() &&
                                   state.checkpointInterval >= 0 && state.visualizationInterval >= 0 &&
                                   std::isfinite(state.checkpointTimeInterval) && state.checkpointTimeInterval >= 0 &&
                                   std::isfinite(state.visualizationTimeInterval) && state.visualizationTimeInterval >= 0,
@@ -120,15 +145,21 @@ namespace DNDS::Cauchy
         state.nextCheckpointTime = NextTimeOrdinal(time, state.checkpointTimeInterval);
         state.nextVisualizationTime = NextTimeOrdinal(time, state.visualizationTimeInterval);
         state.history.resize(size_t(_domains));
+        state.steadyReferences.resize(size_t(_domains));
         return state;
     }
     OutputControllerState OutputPlan::RestoreState(const Json &value, real time) const
     {
         auto state = OutputControllerState::FromJson(value);
-        if (state.prefix != _settings.prefix)
-            return InitialState(time);
         DNDS_check_throw_info(state.history.size() == size_t(_domains),
                               "checkpoint output domain count differs");
+        auto selected = InitialState(time);
+        // Changing the file bundle has no effect on the stopping test.
+        if (state.prefix != _settings.prefix)
+        {
+            selected.steadyReferences = std::move(state.steadyReferences);
+            return selected;
+        }
         DNDS_check_throw_info(state.nextCheckpointTime == NextTimeOrdinal(time, state.checkpointTimeInterval) &&
                                   state.nextVisualizationTime == NextTimeOrdinal(time, state.visualizationTimeInterval),
                               "checkpoint output-time cursor differs from its accepted clock");
@@ -138,7 +169,7 @@ namespace DNDS::Cauchy
         // Configuration selection precedes setup. Keep the existing CSV cursor,
         // but schedule future dumps using the selected cadence; old scheduling
         // metadata must not override fromConfig after restart validation.
-        const auto selected = InitialState(time);
+        state.schemaVersion = selected.schemaVersion;
         state.checkpointInterval = selected.checkpointInterval;
         state.visualizationInterval = selected.visualizationInterval;
         state.checkpointTimeInterval = selected.checkpointTimeInterval;
@@ -191,29 +222,49 @@ namespace DNDS::Cauchy
         text << "-T" << std::setprecision(std::numeric_limits<real>::max_digits10) << time;
         return text.str();
     }
+    void OutputPlan::PublishManifest(const std::string &path, const Json &manifest)
+    {
+        const auto temporary = path + ".tmp";
+        std::ofstream file(temporary);
+        file << manifest.dump(2) << '\n';
+        file.close();
+        DNDS_check_throw_info(bool(file), "cannot write Cauchy snapshot manifest: " + path);
+        std::filesystem::rename(temporary, path);
+    }
     uint64_t OutputPlan::NextTimeOrdinal(real time, real interval)
     {
-        if (!(interval > 0))
-            return 0;
-        DNDS_check_throw_info(std::isfinite(time) && time >= 0 && std::isfinite(interval),
+        DNDS_check_throw_info(std::isfinite(time) && time >= 0 && std::isfinite(interval) && interval >= 0,
                               "invalid output-time cursor");
-        const auto completed = std::floor(time / interval);
-        DNDS_check_throw_info(completed >= 0 && completed < real(std::numeric_limits<uint64_t>::max() - 1),
-                              "Cauchy output-time ordinal overflow");
-        return uint64_t(completed) + 1;
+        if (interval == 0)
+            return 0;
+        // The quotient may round across an integer in either direction.
+        // Only represented schedule times determine which events have passed.
+        const auto estimate = std::floor(time / interval);
+        DNDS_check_throw_info(estimate < std::ldexp(real(1), std::numeric_limits<real>::digits),
+                              "Cauchy output-time ordinal exceeds clock precision");
+        auto completed = uint64_t(estimate);
+        if (completed && TimeAt(completed, interval) > time)
+            --completed;
+        if (TimeAt(completed + 1, interval) <= time)
+            ++completed;
+        DNDS_check_throw_info(TimeAt(completed, interval) <= time && TimeAt(completed + 1, interval) > time,
+                              "Cauchy output-time cursor cannot advance");
+        return completed + 1;
     }
     real OutputPlan::TimeAt(uint64_t ordinal, real interval)
     {
         DNDS_check_throw_info(std::isfinite(interval) && interval > 0, "invalid output-time interval");
         const real result = real(ordinal) * interval;
         DNDS_check_throw_info(std::isfinite(result), "Cauchy output time overflow");
+        DNDS_check_throw_info(!ordinal || result > real(ordinal - 1) * interval,
+                              "Cauchy output-time interval cannot advance the clock");
         return result;
     }
     OutputPlan::StepTarget OutputPlan::SnapStep(real time, real proposedDt, real tEnd,
-                                                uint64_t checkpointOrdinal, uint64_t visualizationOrdinal) const
+                                                uint64_t checkpointOrdinal, uint64_t visualizationOrdinal, real hardDt) const
     {
         DNDS_check_throw_info(std::isfinite(time) && std::isfinite(proposedDt) && proposedDt > 0 &&
-                                  std::isfinite(tEnd) && tEnd >= 0,
+                                  proposedDt <= hardDt && std::isfinite(tEnd) && tEnd >= 0,
                               "invalid physical time or proposed timestep");
         real target = std::numeric_limits<real>::infinity();
         if (tEnd > 0)
@@ -224,7 +275,7 @@ namespace DNDS::Cauchy
             target = std::min(target, TimeAt(visualizationOrdinal, _visualizationTimeInterval));
         const real remaining = target - time;
         const real tolerance = _settings.endpointSnapRelativeTolerance * proposedDt;
-        if (std::isfinite(target) && remaining > 0 && remaining <= proposedDt + tolerance)
+        if (std::isfinite(target) && remaining > 0 && remaining <= hardDt && remaining <= proposedDt + tolerance)
             return {remaining, target};
         DNDS_check_throw_info(time + proposedDt > time,
                               "Cauchy physical clock cannot represent the proposed forward step");

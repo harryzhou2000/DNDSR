@@ -215,21 +215,23 @@ namespace DNDS::CFV
 
     template <int dim>
     CellAverageTransferPlan<dim> CellAverageTransferPlan<dim>::Build(
-        const Geom::Cartesian::CartesianTransition<dim> &change, const O::OversetTransition<dim> *overset,
-        int order, const std::optional<Geom::EntitySpace> *background, bool compact,
-        const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
-        const Geom::Cartesian::CartesianCellNumbering *newNumbering,
-        const std::optional<Geom::EntitySpace> *nextBackground)
+        const Geom::Cartesian::CartesianTransition<dim> &change, OptionalRef<const O::OversetTransition<dim>> overset,
+        int order, int degree, OptionalRef<const std::optional<Geom::EntitySpace>> background, bool compact,
+        OptionalRef<const Geom::Cartesian::CartesianCellNumbering> oldNumbering,
+        OptionalRef<const Geom::Cartesian::CartesianCellNumbering> newNumbering,
+        OptionalRef<const std::optional<Geom::EntitySpace>> nextBackground)
     {
         const auto &old = change.Source(), &next = change.Destination();
         const auto &mesh = next.Mesh();
         const auto &forward = change.Forward();
         const auto context = forward.Route().Context();
         const size_t bg = overset ? overset->Foreground().size() : 0;
-        Geom::Setup::AgreeControl(context, std::array<uint64_t, 5>{bg, uint64_t(order), bool(background), bool(overset), compact});
+        Geom::Setup::AgreeControl(context, std::array<uint64_t, 6>{bg, uint64_t(order), uint64_t(degree), bool(background), bool(overset), compact});
         auto data = std::make_shared<Data>();
         auto &domains = data->domains;
         auto &counts = data->counters;
+        counts.transferOrder = order;
+        counts.prolongationOrder = degree >= 2 ? std::max(order, 2) : order;
         std::vector<O::VolumeQuery> queries;
         std::vector<Contribution> pending;
         const auto query = [&](size_t target, index row, G::GeometryPoint point, real weight)
@@ -250,6 +252,7 @@ namespace DNDS::CFV
         context->LocalStage([&]
                             {
             DNDS_check_throw_info(order >= 1 && order <= E::INT_ORDER_MAX, "invalid mean transfer quadrature order");
+            DNDS_check_throw_info(degree >= 0 && degree <= 3, "unsupported Cartesian prolongation degree");
             domains.reserve(bg + 1);
             for (size_t b = 0; b < bg; ++b)
             {
@@ -295,7 +298,12 @@ namespace DNDS::CFV
             for (const auto &pair : change.Inverse().Pairs())
                 out.source.at(pair.destination) = pair.destinationActive;
             const Geom::Cartesian::RootQueryGeometry<dim> root(mesh.Root(), mesh.Topology().Topology().Height());
-            const E::Quadrature rule(E::Element{dim == 2 ? E::Quad4 : E::Hex8}, order);
+            const E::Element box{dim == 2 ? E::Quad4 : E::Hex8};
+            const E::Quadrature activation(box, order), prolongation(box, counts.prolongationOrder);
+            // For affine children, two Gauss points per axis integrate both
+            // quadratic and cubic polynomials, including on rotated roots.
+            DNDS_check_throw_info(degree < 2 || prolongation.GetNumPoints() >= (1 << dim),
+                                  "insufficient Cartesian prolongation quadrature");
             for (index row = 0; row < next.Cells().NumOwned(); ++row)
             {
                 const auto begin = forward.Offsets()[row], end = forward.Offsets()[row + 1];
@@ -336,6 +344,7 @@ namespace DNDS::CFV
                     else
                         ++counts.prolongations;
                     const auto piece = pair.levelChange > 0 ? key : pair.source.key;
+                    const auto &rule = pair.Gained() ? activation : prolongation;
                     for (int q = 0; q < rule.GetNumPoints(); ++q)
                     {
                         const auto point = root.InteriorPoint(piece, std::get<0>(rule.GetQuadraturePointInfo(q)));
@@ -512,8 +521,9 @@ namespace DNDS::CFV
                 }
                 DNDS_check_throw_info((cells ? cells->NumOwned() : 0) == domain.route.SourceRows(),
                                       "projected transfer source has the wrong local extent");
+            const uint64_t ruleId = uint64_t(order) | (uint64_t(counts.prolongationOrder) << 32);
             inputs.push_back({std::move(cells), std::move(domain.matches), std::move(pin), std::move(validate),
-                std::move(id), {d, epochId, timeId, uint64_t(order)}});
+                std::move(id), {d, epochId, timeId, ruleId}});
         } });
         auto routes = Geom::DistributedDonorPointRoute::PrepareBatch(context, std::move(inputs));
         for (size_t d = 0; d < domains.size(); ++d)

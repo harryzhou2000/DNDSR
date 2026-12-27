@@ -1,6 +1,8 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "CartesianFixture.hpp"
 
 // Deliberately fatal subprocess fixtures. The CTest wrapper requires both the
 // expected diagnostic and a nonzero, non-timeout exit; abort is not test success
@@ -24,6 +26,28 @@ int main(int argc, char **argv)
                 if (mpi.rank == 0) throw std::runtime_error("injected domain factory failure");
                 MPI_Barrier(mpi.comm);
                 throw std::runtime_error("factory peer escaped unexpectedly"); });
+        }
+        else if (mode == "sampling-binding")
+        {
+            namespace C = DNDS::Cauchy;
+            const DNDS::MPI::SolverFailureScope solverFailures(mpi.comm);
+            C::DomainSettings settings;
+            settings.numerics.reconstruction = "constant";
+            settings.numerics.cfv.maxOrder = 1;
+            settings.implicit.collectiveChecks = false;
+            settings.execution.haloFreshnessChecks = false;
+            settings.execution.transferPreflight = "abortOnFailure";
+            const auto equation = C::EquationSystem::Resolve(settings.equation);
+            C::FiniteVolume fv(CauchyTest::PeriodicQuads(mpi, 4), settings, equation);
+            auto first = C::EquationDofs::Coupled(equation.Schema(), fv.Metrics().BuildField(5));
+            auto second = C::EquationDofs::Coupled(equation.Schema(), fv.Metrics().BuildField(5));
+            // A bad binding on one producer must fail before posting its halo,
+            // even when collective admission and freshness probes are disabled.
+            auto rec = fv.BuildReconstructionState(mpi.rank == 0 ? first : second);
+            auto work = fv.BuildWorkspace(second);
+            DNDS::Runtime::EagerEngine engine;
+            const auto compute = engine.CreateCPUStream(), exchange = engine.CreateCPUStream();
+            fv.RefreshSamplingInputs(second, *rec, *work, engine, compute, exchange);
         }
         else if (mode == "transfer")
         {

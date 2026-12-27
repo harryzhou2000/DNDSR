@@ -3,22 +3,26 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "DNDS/IO/CsvLog.hpp"
 
+#include <limits>
 #include <optional>
 
 namespace DNDS::Cauchy
 {
     /// Versioned frontend state stored with a checkpoint. It contains only
-    /// output scheduling and append cursors; numerical payloads remain in the
-    /// checkpoint's ordinary HDF arrays.
+    /// scheduling, append cursors and the outer stopping references.
+    /// Numerical fields remain in the checkpoint's ordinary HDF arrays.
     struct OutputControllerState
     {
-        int schemaVersion = 1;
+        int schemaVersion = 2;
         std::string prefix;
         index checkpointInterval = 0, visualizationInterval = 0;
         real checkpointTimeInterval = 0, visualizationTimeInterval = 0;
         uint64_t nextCheckpointTime = 0, nextVisualizationTime = 0;
         std::vector<CsvLogPosition> history;
         std::vector<std::map<std::string, CsvLogPosition>> boundaryHistory;
+        /// First finite outer residual per domain. A missing reference
+        /// explicitly denotes an uninitialized stopping test.
+        std::vector<std::optional<real>> steadyReferences;
 
         Json ToJson() const;
         static OutputControllerState FromJson(const Json &value);
@@ -73,9 +77,13 @@ namespace DNDS::Cauchy
         static std::string StepToken(uint64_t step);
         static std::string InternalToken(uint64_t step, index stage, index iteration);
         static std::string TimeToken(real time);
+        /// Publish the completion marker with one rename after every
+        /// payload has closed. Readers never observe partial JSON.
+        static void PublishManifest(const std::string &path, const Json &manifest);
         static uint64_t NextTimeOrdinal(real time, real interval);
         static real TimeAt(uint64_t ordinal, real interval);
         StepTarget SnapStep(real time, real proposedDt, real tEnd,
-                            uint64_t checkpointOrdinal, uint64_t visualizationOrdinal) const;
+                            uint64_t checkpointOrdinal, uint64_t visualizationOrdinal,
+                            real hardDt = std::numeric_limits<real>::infinity()) const;
     };
 }
