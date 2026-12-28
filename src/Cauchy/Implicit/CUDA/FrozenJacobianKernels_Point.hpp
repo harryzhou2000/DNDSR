@@ -2,7 +2,7 @@
 
 #include "Cauchy/Implicit/CUDA/FrozenJacobianKernels.hpp"
 #include "Cauchy/Physics/PhysicalFlux.hpp"
-#include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
+#include "Cauchy/Implicit/RoeAction.hpp"
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
@@ -59,31 +59,14 @@ namespace DNDS::Cauchy::CUDA::Detail
         // No derivative of the former isotropic 2*rho*k/3 stress or energy work.
         const real lambda = convection + diffusion;
         FlowState dissipation{};
-        for (int j = 0; j < 5; ++j)
-            dissipation[j] = lambda * delta[j];
-        if constexpr (N == 5)
-            if (p.roe)
-            {
-                const auto basis = TryPerfectGasCharacteristics(p.gas, left, flow, point.normal);
-                if (!basis)
-                    return basis.status.At(iCell, point.sample);
-                if (basis.value.componentwiseFallback)
-                    return NumericalStatus{NumericalError::InvalidState, 1, iCell, point.sample};
-                FlowState characteristic{};
-                for (int i = 0; i < 5; ++i)
-                {
-                    for (int j = 0; j < 5; ++j)
-                        characteristic[i] += basis.value.forward[i + 5 * j] * delta[j];
-                    characteristic[i] *= magnitudes[i < 3 ? 0 : i - 2];
-                }
-                for (int i = 0; i < 5; ++i)
-                {
-                    dissipation[i] = 0;
-                    for (int j = 0; j < 5; ++j)
-                        dissipation[i] += basis.value.inverse[i + 5 * j] * characteristic[j];
-                    dissipation[i] += diffusion * delta[i];
-                }
-            }
+        if (N == 5 && p.roe)
+        {
+            if (!ApplyRoeAction(p.gas, left, flow, point.normal, delta, magnitudes, diffusion, dissipation))
+                return NumericalStatus{NumericalError::InvalidState, 1, iCell, point.sample};
+        }
+        else
+            for (int j = 0; j < 5; ++j)
+                dissipation[j] = lambda * delta[j];
         real speed = 0, deltaSpeed = 0;
         if constexpr (N > 5)
             for (int d = 0; d < 3; ++d)

@@ -44,7 +44,7 @@ namespace DNDS::Cauchy
         state.RequireCompatible(residual);
         EquationDofOperations::RequireDistinct(state, residual);
         std::optional<FinalizedReconstruction> finalized;
-        if (_data->reconstruction)
+        if (_data->reconstruction && !reconstruction->packedWarm)
         {
             finalized.emplace(AcquireFinalizedReconstruction(*reconstruction));
             EquationDofOperations::RequireDistinct(reconstruction->WarmValues(), residual);

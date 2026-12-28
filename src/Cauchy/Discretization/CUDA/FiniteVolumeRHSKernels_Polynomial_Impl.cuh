@@ -36,6 +36,37 @@ namespace DNDS::Cauchy::CUDA::Detail
         index *fallback = points + int(blockDim.x);
         const auto &geometry = publication(0, 0);
         const auto &physics = parameters(0, 0);
+        const auto stageWord = [&](real &out, index cell, int column)
+        {
+            if constexpr (Modes > 0)
+            {
+                if (fields.usesPacked && cell != UnInitIndex && column >= Components)
+                {
+                    const int j = column - Components;
+                    if (j < prepared.shape.reconstruction)
+                    {
+                        out = fields.packed.Load(cell, j, false);
+                        return;
+                    }
+                    if (!controls.primitiveGradient && j < prepared.shape.reconstruction + prepared.shape.viscous)
+                    {
+                        out = fields.packed.Load(cell, j - prepared.shape.reconstruction, true);
+                        return;
+                    }
+                }
+            }
+            const real *source = FaceStageSource(fields, controls, prepared.shape, cell, column);
+            if (!source)
+                out = 0;
+            else
+            {
+#if __CUDA_ARCH__ >= 800
+                __pipeline_memcpy_async(&out, source, sizeof(real));
+#else
+                out = *source;
+#endif
+            }
+        };
         const auto stage = [&](RHSFacePackage package, SpanView<real, false> bank)
         {
             if constexpr (Dimension == 3 && (Modes == 9 || (Components == 5 && Modes == 19)))
@@ -51,17 +82,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                         const int side = word / prepared.shape.width;
                         const int column = word % prepared.shape.width;
                         const index iWord = index(slot) * 2 * prepared.shape.width + word;
-                        const real *source = FaceStageSource(fields, controls, prepared.shape, parents[side], column);
-                        if (source)
-                        {
-#if __CUDA_ARCH__ >= 800
-                            __pipeline_memcpy_async(&bank[iWord], source, sizeof(real));
-#else
-                            bank[iWord] = *source;
-#endif
-                        }
-                        else
-                            bank[iWord] = 0;
+                        stageWord(bank[iWord], parents[side], column);
                     }
                 }
             }
@@ -77,18 +98,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                     // Staging needs only canonical parent IDs, not a quadrature
                     // sample's metric, boundary or periodic point data.
                     const auto parents = geometry.stencil.topology.FaceCells(geometry.stencil.stencilFaces(face.auxiliaryFace, 0));
-                    const real *source = FaceStageSource(fields, controls, prepared.shape,
-                                                         parents[side], column);
-                    if (source)
-                    {
-#if __CUDA_ARCH__ >= 800
-                        __pipeline_memcpy_async(&bank[iWord], source, sizeof(real));
-#else
-                        bank[iWord] = *source;
-#endif
-                    }
-                    else
-                        bank[iWord] = 0;
+                    stageWord(bank[iWord], parents[side], column);
                 }
             }
 #if __CUDA_ARCH__ >= 800
@@ -323,8 +333,11 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         else
         {
-            fields.coefficients = source(input.reconstruction);
-            if (controls.distinctViscous && !controls.primitiveGradient)
+            if (input.usesPacked)
+                fields.packedThread = &input.packed;
+            else
+                fields.coefficients = source(input.reconstruction);
+            if (!input.usesPacked && controls.distinctViscous && !controls.primitiveGradient)
                 fields.viscousCoefficients = source(input.viscous.coefficients);
         }
         if (controls.primitiveGradient)

@@ -28,6 +28,23 @@ namespace DNDS::CFV::Detail
         return true;
     }
 
+    // Same physical-to-root projection as CartesianGradientConversionRow.
+    template <int dim>
+    DNDS_HD_INLINE real CartesianTarget(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                        Runtime::ArrayView<const real> target, index cell, index column,
+                                        index modes, index components)
+    {
+        if (target.Width() == modes * components)
+            return target(cell, column);
+        const int axis = int(column % modes);
+        if (axis >= dim)
+            return 0;
+        real value = 0;
+        for (int k = 0; k < dim; ++k)
+            value += mesh.root.axes[k][axis] * target(cell, column / modes * dim + k);
+        return (.5 * mesh.CellSide(cell)) * value;
+    }
+
     /// Borrow fixed tables from the placed descriptor and current fields from
     /// the launch. These references are created where the sweep executes and
     /// never cross the host/device boundary. CPU execution borrows both sets
@@ -62,6 +79,11 @@ namespace DNDS::CFV::Detail
               count(fields.count), coreCount(fixed.coreCount), relaxation(fields.relaxation), all(fields.all),
               resetStatus(fields.resetStatus), coreFirst(fields.coreFirst), core(fields.core), limited(fields.limited),
               quantizedSweepMaps(fields.quantizedSweepMaps) {}
+
+        DNDS_HD_INLINE real Target(index cell, index column) const
+        {
+            return CartesianTarget(geometry.mesh, target, cell, column, bank.modes, components);
+        }
 
         DNDS_HD_INLINE index Position(index cell) const
         {
@@ -108,7 +130,7 @@ namespace DNDS::CFV::Detail
                     {
                         real value = (1 - relaxation) * coefficients(cell, column);
                         if (penalty > 0)
-                            value += relaxation * penalty * target(cell, column);
+                            value += relaxation * penalty * Target(cell, column);
                         if (!std::isfinite(value))
                             return false;
                         output(cell, column) = value;
@@ -217,7 +239,7 @@ namespace DNDS::CFV::Detail
                                          (DNDS::Math::ScalarCast<Compute>(1) - r) * DNDS::Math::ScalarCast<Compute>(coefficients(cell, bank.modes * component + i));
                         if constexpr (Limited)
                             if (penalty > 0)
-                                result += r * p * DNDS::Math::ScalarCast<Compute>(target(cell, bank.modes * component + i));
+                                result += r * p * DNDS::Math::ScalarCast<Compute>(Target(cell, bank.modes * component + i));
                         value = DNDS::Math::ScalarCast<real>(result);
                     }
                     else
@@ -225,7 +247,7 @@ namespace DNDS::CFV::Detail
                         value = scale * DNDS::Math::ScalarCast<real>(correction) + (1 - relaxation) * coefficients(cell, bank.modes * component + i);
                         if constexpr (Limited)
                             if (penalty > 0)
-                                value += relaxation * penalty * target(cell, bank.modes * component + i);
+                                value += relaxation * penalty * Target(cell, bank.modes * component + i);
                     }
                     if (!std::isfinite(value))
                         return false;

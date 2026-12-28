@@ -316,7 +316,7 @@ namespace DNDS::CFV::Detail
                 real value = scale * z[c][i] + (1 - k.relaxation) * k.coefficients(cell, j);
                 if constexpr (Limited)
                     if (penalty > 0)
-                        value += k.relaxation * penalty * k.target(cell, j);
+                        value += k.relaxation * penalty * k.Target(cell, j);
                 if (!std::isfinite(value))
                     return false;
                 k.output(cell, j) = value;

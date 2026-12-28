@@ -2,6 +2,7 @@
 #include "DNDS/Algebra/BlockIndex.hpp"
 #include "Cauchy/Implicit/CUDA/FiniteVolumeJacobianKernels.hpp"
 #include "Cauchy/Implicit/CUDA/FrozenJacobianKernels_Point.hpp"
+#include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
 #include "Cauchy/Boundary/BoundaryJacobian.hpp"
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"

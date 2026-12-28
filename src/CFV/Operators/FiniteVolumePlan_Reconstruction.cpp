@@ -62,7 +62,7 @@ namespace DNDS::CFV
             DNDS_check_throw_info(bool(target) == bool(alpha), "limited reconstruction requires both target and alpha");
             if (target)
             {
-                data.metrics.ValidateField(*target, data.n * work.components);
+                data.metrics.ValidateField(*target, target->Width() == data.metrics.Dimension() * work.components ? target->Width() : data.n * work.components);
                 CheckArray(*alpha, data.metrics.NumCell(), 1);
                 for (const R::Array<real> &source : {std::cref(target->Owned()), std::cref(target->Ghost()), std::cref(*alpha)})
                     DNDS_check_throw_info(!Algebra::Detail::Overlaps(source.Storage(), work.temporary.Owned().Storage()),
@@ -284,6 +284,8 @@ namespace DNDS::CFV
             {
                 targetSlot = add(target->Owned());
                 alphaSlot = add(*alpha);
+                if (target->Width() != input.Width())
+                    add(data->metrics.CellScales());
                 view.limited = true;
             }
             // Split SOR consumes core results already written to this output.
@@ -328,6 +330,8 @@ namespace DNDS::CFV
                                     {
                                         view.target = inputs[targetSlot];
                                         view.penalty = inputs[alphaSlot];
+                                        if (view.target.Width() != view.current.Width())
+                                            view.targetScale = inputs[alphaSlot + 1];
                                     }
                                     const auto status = CPU::ReconstructionSweep(view, retained->selection);
                                     DNDS_check_throw_info(status, "reconstruction penalty alpha must be finite and in [0,1]"); };
@@ -745,7 +749,7 @@ namespace DNDS::CFV
                                         work, region, false);
         auto view = retained.Sweep(work.components);
         auto meanOwned = mean.Owned().Read(), recOwned = input.Owned().Read(), boundaryRead = boundary.values.Read();
-        std::optional<R::Array<real>::ReadLease> meanGhost, recGhost, targetRead, alphaRead;
+        std::optional<R::Array<real>::ReadLease> meanGhost, recGhost, targetRead, alphaRead, scaleRead;
         if (region != ReconstructionRegion::Core)
         {
             meanGhost.emplace(mean.Ghost().Read());
@@ -761,6 +765,11 @@ namespace DNDS::CFV
             alphaRead.emplace(alpha->Read());
             view.target = targetRead->View<R::UniformTableRows>();
             view.penalty = alphaRead->View<R::UniformTableRows>();
+            if (target->Width() != input.Width())
+            {
+                scaleRead.emplace(_data->metrics.CellScales().Read());
+                view.targetScale = scaleRead->View<R::UniformTableRows>();
+            }
             view.limited = true;
         }
         // A failed input lease is a rejected launch, so acquire the output

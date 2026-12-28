@@ -1,3 +1,4 @@
+#include "Cauchy/Implicit/RoeAction.hpp"
 #include "Cauchy/Implicit/CPU/FiniteVolumeJacobianKernels.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
@@ -91,23 +92,17 @@ namespace DNDS::Cauchy::CPU
             dp = (gas.gamma - 1) * (dp + .5 * speedSquared * direction[0]);
             const auto derivative = PrepareCompressibleFluxDerivative(right, direction, gas.Pressure(right), dp,
                                                                       point.normal, snapshot.frame.GridVelocity(point.location));
-            const Eigen::Map<const Eigen::Matrix<real, 5, 1>> delta(direction.data());
-            Eigen::Matrix<real, 5, 1> dissipation = (snapshot.radius(point.auxiliary, 0) + snapshot.radius(point.auxiliary, 1)) * delta;
+            FlowState dissipation{};
             if (snapshot.roe)
             {
-                const auto checked = TryPerfectGasCharacteristics(gas, FiniteVolumeDetail::Load(snapshot.means, iRow), right, point.normal);
-                // The producer validated this immutable linearization. A broken
-                // snapshot is fatal here; block actions cannot recover by
-                // throwing or silently substituting a new eigensystem.
-                DNDS_assert(bool(checked));
-                const auto &basis = checked.value;
-                auto characteristic = (Eigen::Map<const Matrix>(basis.forward.data()) * delta).eval();
-                const auto signal = snapshot.magnitudes[point.sample];
-                for (int j = 0; j < 5; ++j)
-                    characteristic[j] *= signal[j < 3 ? 0 : j - 2];
-                dissipation.noalias() = Eigen::Map<const Matrix>(basis.inverse.data()) * characteristic;
-                dissipation += snapshot.radius(point.auxiliary, 1) * delta;
+                const auto speeds = snapshot.magnitudes[point.sample];
+                const bool ok = ApplyRoeAction(gas, FiniteVolumeDetail::Load(snapshot.means, iRow), right, point.normal,
+                                               direction, {speeds[0], speeds[1], speeds[2]}, snapshot.radius(point.auxiliary, 1), dissipation);
+                DNDS_assert(ok);
             }
+            else
+                for (int j = 0; j < 5; ++j)
+                    dissipation[j] = (snapshot.radius(point.auxiliary, 0) + snapshot.radius(point.auxiliary, 1)) * direction[j];
             const real factor = .5 * snapshot.scale * point.weight;
             for (int j = 0; j < 5; ++j)
                 if (snapshot.active[j])

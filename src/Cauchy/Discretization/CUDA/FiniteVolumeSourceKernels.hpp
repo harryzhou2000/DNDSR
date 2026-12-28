@@ -1,4 +1,6 @@
 #pragma once
+
+#include "Cauchy/Discretization/CUDA/ModalStorageView.hpp"
 #include "CFV/Plans/QuadratureLayout.hpp"
 #include "Cauchy/Discretization/VolumeSourceBasis.hpp"
 
@@ -47,7 +49,8 @@ namespace DNDS::Cauchy::CUDA
     {
         Runtime::ArrayView<const PerfectGasSpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> parameters;
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
-        SourceInput means, samples, coefficients;
+        SourceInput means, samples;
+        ModalStorageView<false> coefficients;
         VolumeSourceBasis basis;
         std::array<SourceGradient, 3> gradients;
         SourceIndices offsets;
@@ -85,7 +88,8 @@ namespace DNDS::Cauchy::CUDA
         {
             decltype(SourceRequest::parameters) parameters;
             decltype(SourceRequest::acm) acm;
-            SourceInput means, samples, coefficients;
+            SourceInput means, samples;
+            ModalStorageView<false> coefficients;
             std::array<SourceGradient, 3> gradients;
             SourceScalar wallMean;
             CFV::SampledScalarRows<const real> wallPoints;

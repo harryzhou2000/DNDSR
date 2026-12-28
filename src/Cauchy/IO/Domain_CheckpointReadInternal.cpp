@@ -125,7 +125,7 @@ namespace DNDS::Cauchy
             std::optional<EquationDofs> field;
             MPI::LocalStage(mpi, [&]
                             {
-                field.emplace(EquationDofOperations::NewVector(_problem.finiteVolume.ReconstructionGuess(*_state.reconstruction)));
+                field.emplace(_problem.finiteVolume.NewReconstructionBuffer(*_state.reconstruction));
                 DNDS_check_throw_info(archive.Compatible(*field), "internal reconstruction payload differs"); });
             archive.Restore(*field, route, context, _execution.ComputeStream().Context());
             return std::move(*field);

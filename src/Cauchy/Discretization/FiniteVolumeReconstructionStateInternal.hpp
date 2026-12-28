@@ -25,6 +25,19 @@ namespace DNDS::Cauchy
         /// Empty for direct P0/P1 and unfiltered VR. DITR stages need independent
         /// copies while serially sharing all temporary workspace allocation.
         std::optional<EquationDofs> fluxCoefficients;
+        // The CUDA V2 route owns exactly one coupled float field per
+        // polynomial. No EquationDofs mirror is kept for these fields.
+        using FloatField = Algebra::DofField<float>;
+        std::optional<FloatField> packedWarm, packedFlux;
+        const FloatField &PackedFinal() const { return distinctFinalized ? *packedFlux : *packedWarm; }
+        struct PackedVersion
+        {
+            std::weak_ptr<const R::ArrayStorage> storage;
+            uint64_t version;
+            explicit PackedVersion(const R::Array<float> &a) : storage(a.SharedStorage()), version(a.Version()) {}
+            bool Current(const R::Array<float> &a) const { return storage.lock() == a.SharedStorage() && version == a.Version(); }
+        };
+        std::optional<PackedVersion> warmVersion, fluxVersion;
         /// Provenance of the finalized owned polynomial. Limiter/PP profiles
         /// require an Evaluate/PrepareReconstruction after the warm guess
         /// changes; unfiltered profiles can republish by a direct owned copy.

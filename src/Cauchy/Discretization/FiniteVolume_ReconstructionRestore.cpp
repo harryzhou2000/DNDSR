@@ -6,6 +6,7 @@
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
 #ifdef DNDS_USE_CUDA
 #    include "Cauchy/State/CUDA/FieldKernels.hpp"
+#    include "Cauchy/Discretization/CUDA/FiniteVolumeReconstructionKernels.hpp"
 #endif
 #include <cmath>
 
@@ -82,6 +83,22 @@ namespace DNDS::Cauchy
                 if (values.Width() == 3)
                     Check({values, 2, 1}, true, {settings.weakAlphaMax, 0});
             }
+            void CheckPacked(R::ArrayView<const real> input) const
+            {
+#ifdef DNDS_USE_CUDA
+                R::Array<int> invalid(R::RowLayout::Dense(1, 1), execution.context.device);
+                {
+                    auto write = invalid.Write(execution.context);
+                    execution.Run([input, status = write.DynamicView()](auto ctx)
+                                  { CUDA::CheckModalRange(ctx, input, status); });
+                    write.Complete(execution.Completed());
+                }
+                const auto host = invalid.To(R::Device::Host(), execution.context);
+                DNDS_check_throw_info(!host.Read().View()(0, 0), "restored coefficient exceeds FP32 range");
+#else
+                DNDS_check_throw_info(false, "FP32 modal storage requires CUDA");
+#endif
+            }
             void Check(EquationBlockArrayView<const real> values, bool capped = false, std::array<real, 2> caps = {})
             {
                 values.ValidateDevice(execution.context.device);
@@ -144,6 +161,8 @@ namespace DNDS::Cauchy
         if (_data->settings.numerics.limiter == "WBAP" || _data->limitedVRGeometry ||
             _data->settings.numerics.positivity)
         {
+            state.warmVersion.reset();
+            state.fluxVersion.reset();
             state.finalizedFrom.reset();
             state.finalizedPublication.reset();
         }
@@ -163,6 +182,25 @@ namespace DNDS::Cauchy
                               "reconstruction state copy requires distinct states from this finite-volume plan");
         DNDS_check_throw_info(source.FinalizedCurrent(),
                               "source reconstruction has no current finalized polynomial");
+        if (source.packedWarm)
+        {
+            const auto copy = [&]
+            {
+                RestoreExecution execution(stream, Device(), !collectiveChecks);
+                const auto lease = destination.session.Acquire();
+                destination.packedWarm->Owned().CopyFrom(source.packedWarm->Owned(), execution.context).Wait();
+                if (source.packedFlux)
+                    destination.packedFlux->Owned().CopyFrom(source.packedFlux->Owned(), execution.context).Wait();
+                if (source.limitedVRHistory)
+                    destination.limitedVRHistory->CopyFrom(*source.limitedVRHistory, execution.context).Wait();
+                destination.PublishFinalized();
+            };
+            if (collectiveChecks)
+                Metrics().Communication()->LocalStage(copy);
+            else
+                copy();
+            return;
+        }
         const auto history = source.limitedVRHistory
                                  ? OptionalRef<const R::Array<real>>(*source.limitedVRHistory)
                                  : OptionalRef<const R::Array<real>>{};
@@ -175,12 +213,19 @@ namespace DNDS::Cauchy
                                                         const EquationDofs &finalized, OptionalRef<const Runtime::Array<real>> history,
                                                         const R::ExecutionStream &stream) const
     {
-        DNDS_check_throw_info(state.owner == _data && state.coefficients && bool(history) == bool(state.limitedVRHistory),
+        DNDS_check_throw_info(state.owner == _data && (state.coefficients || state.packedWarm) && bool(history) == bool(state.limitedVRHistory),
                               "exact reconstruction storage differs from the active plan");
         RestoreExecution run(stream, Device(), true);
         RestoreValidation validation(run, Metrics().NumCell(), std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(run.context)));
         const auto check = [&](const EquationDofs &values)
         {
+            if (state.packedWarm)
+            {
+                DNDS_check_throw_info(values.Space().Same(state.packedWarm->Space()) && values.CoupledField().Width() == state.packedWarm->Width(),
+                                      "packed restoration shape differs");
+                validation.CheckPacked(values.CoupledField().Owned().Read(run.context).DynamicView());
+                return;
+            }
             state.WarmValues().RequireCompatible(values);
             const auto read = values.ReadOwned(run.context);
             for (index i = 0; i < values.BlockNumber(); ++i)
@@ -257,6 +302,7 @@ namespace DNDS::Cauchy
             R::SessionAccess::Lease session;
             std::optional<EquationDofs::ReadScope> source, fluxSource;
             std::optional<EquationDofs::WriteScope> destination, fluxDestination;
+            std::optional<R::Array<float>::WriteLease> packed, packedFlux;
             std::optional<R::Array<real>::ReadLease> historySource;
             std::optional<R::Array<real>::WriteLease> historyDestination;
             R::MetadataBuffer<EquationBlockArrayView<const real>> input, fluxInput;
@@ -264,6 +310,10 @@ namespace DNDS::Cauchy
             bool started = false;
             ~Reservation()
             {
+                if (!started && packed)
+                    packed->CancelUnmodified();
+                if (!started && packedFlux)
+                    packedFlux->CancelUnmodified();
                 if (!started && destination)
                     destination->CancelUnmodified();
                 if (!started && fluxDestination)
@@ -290,22 +340,49 @@ namespace DNDS::Cauchy
                 // write access; means and physical gradients are separate data.
                 DNDS_check_throw_info(_data->reconstruction,
                                       "direct P0/P1 has no modal reconstruction to restore");
-                state.WarmValues().RequireCompatible(guess);
-                if (context.device != R::Device::Host())
-                {
-                    (void)state.WarmValues().CoupledField();
-                    (void)guess.CoupledField();
-                    if (finalized) (void)finalized->CoupledField();
-                }
-                EquationDofOperations::RequireDistinct(state.WarmValues(), guess);
                 const auto &finalInput = state.distinctFinalized && finalized ? *finalized : guess;
-                if (state.distinctFinalized)
+                if (state.packedWarm)
                 {
-                    state.MutableFinalized().RequireCompatible(guess);
-                    EquationDofOperations::RequireDistinct(state.MutableFinalized(), guess);
-                    state.MutableFinalized().RequireCompatible(finalInput);
-                    EquationDofOperations::RequireDistinct(state.WarmValues(), finalInput);
-                    EquationDofOperations::RequireDistinct(state.MutableFinalized(), finalInput);
+                    const auto &warm = *state.packedWarm;
+                    const auto &mean = state.binding.snapshot;
+                    DNDS_check_throw_info(guess.Space().Same(warm.Space()) && guess.Device() == warm.Device() &&
+                                              guess.CoupledField().Width() == warm.Width() && guess.BlockNumber() == mean.BlockNumber(),
+                                          "packed restore shape or placement differs");
+                    for (index b = 0; b < mean.BlockNumber(); ++b)
+                    {
+                        const auto src = guess.LocateBlock(b), base = mean.LocateBlock(b);
+                        DNDS_check_throw_info(src.firstComponent == base.firstComponent * _data->reconstruction->NRecDOF() &&
+                                                  src.componentNumber == base.componentNumber * _data->reconstruction->NRecDOF() &&
+                                                  guess.Schema().blocks[b].name == mean.Schema().blocks[b].name,
+                                              "packed restore component mapping differs");
+                    }
+                    guess.RequireCompatible(finalInput);
+                    for (const auto *input : {&guess, &finalInput})
+                    {
+                        const auto storage = input->CoupledField().Owned().Storage();
+                        DNDS_check_throw_info(!storage.Overlaps(warm.Owned().Storage()) &&
+                                                  !storage.Overlaps(state.PackedFinal().Owned().Storage()),
+                                              "packed restoration aliases an input");
+                    }
+                }
+                else
+                {
+                    state.WarmValues().RequireCompatible(guess);
+                    if (context.device != R::Device::Host())
+                    {
+                        (void)state.WarmValues().CoupledField();
+                        (void)guess.CoupledField();
+                        if (finalized) (void)finalized->CoupledField();
+                    }
+                    EquationDofOperations::RequireDistinct(state.WarmValues(), guess);
+                    if (state.distinctFinalized)
+                    {
+                        state.MutableFinalized().RequireCompatible(guess);
+                        EquationDofOperations::RequireDistinct(state.MutableFinalized(), guess);
+                        state.MutableFinalized().RequireCompatible(finalInput);
+                        EquationDofOperations::RequireDistinct(state.WarmValues(), finalInput);
+                        EquationDofOperations::RequireDistinct(state.MutableFinalized(), finalInput);
+                    }
                 }
                 DNDS_check_throw_info(state.limitedVRHistory || !historyInput,
                                       "LVR history requires an active matching reconstruction state");
@@ -316,7 +393,11 @@ namespace DNDS::Cauchy
                                               historyInput->RowCount() == Metrics().NumCell() &&
                                               historyInput->Layout().Width() == state.limitedVRHistory->Layout().Width(),
                                           "LVR history shape or placement differs");
-                    for (index iField = 0; iField < guess.PhysicalFieldNumber(); ++iField)
+                    if (state.packedWarm)
+                        DNDS_check_throw_info(!historyInput->Storage().Overlaps(state.packedWarm->Owned().Storage()) &&
+                                                  !historyInput->Storage().Overlaps(state.PackedFinal().Owned().Storage()),
+                                              "LVR history aliases packed polynomial output");
+                    for (index iField = 0; state.coefficients && iField < guess.PhysicalFieldNumber(); ++iField)
                     {
                         DNDS_check_throw_info(!Algebra::Detail::Overlaps(historyInput->Storage(),
                                                                          state.WarmValues().PhysicalField(iField).Owned().Storage()),
@@ -348,14 +429,26 @@ namespace DNDS::Cauchy
                         fluxInputRows.push_back(fluxInput.owned);
                     }
                 }
-                reservation->destination.emplace(state.WarmValues().WriteOwned(context));
-                if (state.distinctFinalized)
-                    reservation->fluxDestination.emplace(state.MutableFinalized().WriteOwned(context));
-                for (index iBlock = 0; iBlock < guess.BlockNumber(); ++iBlock)
+                if (state.packedWarm)
                 {
-                    outputRows.push_back(reservation->destination->Block(iBlock));
+                    validation.CheckPacked(inputRows.front().parent.DynamicView());
+                    if (state.packedFlux && finalized)
+                        validation.CheckPacked(fluxInputRows.front().parent.DynamicView());
+                    reservation->packed.emplace(state.packedWarm->Owned().Write(context));
+                    if (state.packedFlux)
+                        reservation->packedFlux.emplace(state.packedFlux->Owned().Write(context));
+                }
+                else
+                {
+                    reservation->destination.emplace(state.WarmValues().WriteOwned(context));
                     if (state.distinctFinalized)
-                        fluxOutputRows.push_back(reservation->fluxDestination->Block(iBlock));
+                        reservation->fluxDestination.emplace(state.MutableFinalized().WriteOwned(context));
+                    for (index iBlock = 0; iBlock < guess.BlockNumber(); ++iBlock)
+                    {
+                        outputRows.push_back(reservation->destination->Block(iBlock));
+                        if (state.distinctFinalized)
+                            fluxOutputRows.push_back(reservation->fluxDestination->Block(iBlock));
+                    }
                 }
                 reservation->input = R::MetadataBuffer<EquationBlockArrayView<const real>>(inputRows);
                 reservation->fluxInput = R::MetadataBuffer<EquationBlockArrayView<const real>>(fluxInputRows);
@@ -382,6 +475,14 @@ namespace DNDS::Cauchy
                                                 reservation->fluxOutput[iBlock].ComponentNumber());
                           }
                       }
+#ifdef DNDS_USE_CUDA
+                      else if (reservation->packed)
+                      {
+                          CUDA::ConvertModal(context, reservation->input[0].parent.DynamicView(), reservation->packed->DynamicView());
+                          if (reservation->packedFlux)
+                              CUDA::ConvertModal(context, reservation->fluxInput[0].parent.DynamicView(), reservation->packedFlux->DynamicView());
+                      }
+#endif
                       else
                       {
                           // Combined device fields preserve all modal/variable
@@ -403,7 +504,9 @@ namespace DNDS::Cauchy
                   });
                   const auto complete = reservation->execution->Completed();
                   reservation->source->Complete(complete);
-                  reservation->destination->Complete(complete);
+                  if (reservation->destination) reservation->destination->Complete(complete);
+                  if (reservation->packed) reservation->packed->Complete(complete);
+                  if (reservation->packedFlux) reservation->packedFlux->Complete(complete);
                   if (reservation->fluxSource) reservation->fluxSource->Complete(complete);
                   if (reservation->fluxDestination) reservation->fluxDestination->Complete(complete);
                   if (reservation->historySource) reservation->historySource->Complete(complete);
@@ -417,19 +520,28 @@ namespace DNDS::Cauchy
         auto stateSession = state.session.Acquire();
         auto session = work.session.Acquire();
         DNDS_check_throw_info(state.owner == _data && work.owner == _data, "foreign equation reconstruction state or workspace");
-        if (context.device != R::Device::Host() && _data->reconstruction)
+        if (context.device != R::Device::Host() && state.coefficients)
             (void)state.WarmValues().CoupledField();
         // Reserve every destination before changing any value. In particular,
         // a retained LVR history reader must not allow coefficients to be
         // cleared first and only then report the conflict.
         std::optional<EquationDofs::WriteScope> coefficients, fluxCoefficients;
         std::vector<R::Array<real>::WriteLease> temporary;
+        std::vector<R::Array<float>::WriteLease> packed;
         std::optional<R::Array<real>::WriteLease> previous, alpha;
         try
         {
-            if (_data->reconstruction)
+            if (state.packedWarm)
+            {
+                packed.reserve(3);
+                packed.emplace_back(state.packedWarm->Owned().Write(context));
+                if (state.packedFlux)
+                    packed.emplace_back(state.packedFlux->Owned().Write(context));
+                packed.emplace_back(work.fields.front().packedVR->next.Write(context));
+            }
+            if (state.coefficients)
                 coefficients.emplace(state.WarmValues().WriteOwned(context));
-            if (state.distinctFinalized)
+            if (state.fluxCoefficients)
                 fluxCoefficients.emplace(state.MutableFinalized().WriteOwned(context));
             temporary.reserve(work.fields.size());
             for (auto &field : work.fields)
@@ -447,6 +559,8 @@ namespace DNDS::Cauchy
                 coefficients->CancelUnmodified();
             if (fluxCoefficients)
                 fluxCoefficients->CancelUnmodified();
+            for (auto &write : packed)
+                write.CancelUnmodified();
             for (auto &write : temporary)
                 write.CancelUnmodified();
             if (previous)
@@ -470,6 +584,8 @@ namespace DNDS::Cauchy
                     Algebra::ApplyRowViews(where, Algebra::PointwiseOperation::Fill, scope->Block(0).parent.DynamicView(), {}, {}, 0);
             };
             fillState(coefficients); fillState(fluxCoefficients);
+            for (auto &write : packed)
+                Algebra::ApplyRowViews(where, Algebra::PointwiseOperation::Fill, write.DynamicView(), {}, {}, 0);
             for (auto &write : temporary)
                 Algebra::ApplyRowViews(where, Algebra::PointwiseOperation::Fill, write.DynamicView(), {}, {}, 0);
             if (previous) Algebra::ApplyRowViews(where, Algebra::PointwiseOperation::Fill, previous->DynamicView(), {}, {}, 0);
@@ -479,6 +595,8 @@ namespace DNDS::Cauchy
             coefficients->Complete(completed);
         if (fluxCoefficients)
             fluxCoefficients->Complete(completed);
+        for (auto &write : packed)
+            write.Complete(completed);
         for (auto &write : temporary)
             write.Complete(completed);
         if (previous)
@@ -488,8 +606,11 @@ namespace DNDS::Cauchy
         work.rhsState.reset();
         work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false;
         work.lastSpatialResidual.reset();
+        work.rhsPacked.reset();
         work.rhsCoefficients.reset();
         work.rhsUnlimitedViscousCoefficients.reset();
+        state.warmVersion.reset();
+        state.fluxVersion.reset();
         state.finalizedFrom.reset();
         state.finalizedPublication.reset();
     }

@@ -6,6 +6,14 @@
 
 namespace DNDS::Cauchy::CUDA
 {
+    /// Explicit legacy checkpoint interchange. Neither launch is part of VR sweeps.
+    void ConvertModal(Runtime::ExecutionContext, Runtime::ArrayView<const float>, Runtime::ArrayView<real>);
+    void ConvertModal(Runtime::ExecutionContext, Runtime::ArrayView<const real>, Runtime::ArrayView<float>);
+    void CheckModalRange(Runtime::ExecutionContext, Runtime::ArrayView<const real>, Runtime::ArrayView<int>);
+    void SetPackedLinear(Runtime::ExecutionContext,
+                         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>,
+                         Runtime::ArrayView<const real>, Runtime::ArrayView<float>, int dim, index modes,
+                         index first, index count);
     /** @brief Enqueue the owned-field reconstruction update norm.
      * @details The result is [sum((next-current)^2), sum(next^2)], with a fixed
      * row traversal and tree reduction. Scratch has width two and
@@ -14,10 +22,10 @@ namespace DNDS::Cauchy::CUDA
      * host wait or MPI; the controller observes norms and decides stopping
      * only at its explicit convergence boundary.
      */
-    template <class Cells>
+    template <class Cells, class Scalar>
     void ReconstructionUpdateNorm(Runtime::ExecutionContext, Cells,
-                                  Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> current,
-                                  Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> next,
+                                  Runtime::ArrayView<const Scalar, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> current,
+                                  Runtime::ArrayView<const Scalar, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> next,
                                   Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> partial,
                                   Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> result);
     void ReconstructionUpdateNorm(Runtime::ExecutionContext,

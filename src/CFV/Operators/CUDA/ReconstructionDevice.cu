@@ -23,7 +23,8 @@ namespace DNDS::CFV::Detail
     // Stream-ordered after the update: never read and write status in the same
     // grid. Check only selected results, allowing unused FP64 inputs/rows to
     // exceed the narrower compute range. Commit remains guarded by this status.
-    __global__ void ValidateJacobiResult(LocalRowSelection selection, R::ArrayView<const real> output, R::ArrayView<int> status)
+    template <class T>
+    __global__ void ValidateJacobiResult(LocalRowSelection selection, R::ArrayView<const T> output, R::ArrayView<int> status)
     {
         for (index iWork = blockIdx.x; iWork < selection.RowCount(); iWork += gridDim.x)
             for (index i = threadIdx.x; i < output.width; i += blockDim.x)
@@ -188,7 +189,8 @@ namespace DNDS::CFV::Detail
     // must preserve this device-status guard without a host status observation.
     // Physical memcpy is only equivalent for matching complete layouts/bytes;
     // it cannot blindly replace this conditional copy (plan 56, E3).
-    __global__ void Commit(R::ArrayView<const real> input, R::ArrayView<real> output, R::ArrayView<const int> status)
+    template <class T>
+    __global__ void Commit(R::ArrayView<const T> input, R::ArrayView<T> output, R::ArrayView<const int> status)
     {
         if (status(0, 0))
             return;
@@ -253,7 +255,7 @@ namespace DNDS::CFV::Detail
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA limited Jacobi requires a CUDA context");
         R::ValidateViewDevices(context.device, plan, selection, blocks, mean, input, boundary, target, alpha, output, status);
-        DNDS_check_throw_info(target.rows == output.rows && target.width == output.width && alpha.rows == output.rows && alpha.width == 1,
+        DNDS_check_throw_info(target.rows == output.rows && plan.ValidTarget(target.width, mean.owned.Width()) && alpha.rows == output.rows && alpha.width == 1,
                               "CUDA limited Jacobi penalty/target shape mismatch");
         R::CheckKernelArgumentBudget<RawReconstructionSweepView, decltype(selection), decltype(blocks), decltype(mean), decltype(input),
                                      decltype(boundary), decltype(output), decltype(status), decltype(target), decltype(alpha)>();
@@ -290,7 +292,23 @@ namespace DNDS::CFV::Detail
             WBAP<<<unsigned(blocksCount), 128, 0, stream>>>(WBAPView(plan), selection, blocks, input, output, scratch, transform, indicator, status, begin, modes, threshold, std::pow(verySmallReal, .25));
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA WBAP launch failed");
     }
-    void LaunchCommit(R::ExecutionContext context, R::ArrayView<const real> input, R::ArrayView<real> output, R::ArrayView<const int> status)
+    void LaunchPackedSweep(const PackedSweepArguments &a, ReconstructionSweepArithmetic arithmetic, R::ArrayView<int> status)
+    {
+        a.options.Validate();
+        ValidateSweepArguments(a, a.limited);
+        DNDS_check_throw_info(a.plan.raw && a.plan.packedRawB && a.plan.faceCoupling && a.plan.packedInverse &&
+                                  !a.plan.inverseTriangle && a.plan.n >= 5 && a.status.data == status.data,
+                              "packed sweep requires FP32 face B, full FP32 inverse and matching status");
+        const auto stream = R::CUDAStream(a.context);
+        if (a.limited && a.alpha.rows)
+            ValidatePenalty<<<unsigned(std::min<index>(256, (a.alpha.rows + 127) / 128)), 128, 0, stream>>>(a.alpha, status);
+        DispatchV2(a, arithmetic);
+        if (a.selection.RowCount())
+            ValidateJacobiResult<<<unsigned(std::min<index>(256, a.selection.RowCount())), 128, 0, stream>>>(a.selection, a.output.ConstView(), status);
+        DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "packed VR validation failed");
+    }
+    template <class T>
+    static void CommitRows(R::ExecutionContext context, R::ArrayView<const T> input, R::ArrayView<T> output, R::ArrayView<const int> status)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA commit requires a CUDA context");
         R::ValidateViewDevices(context.device, input, output, status);
@@ -301,5 +319,13 @@ namespace DNDS::CFV::Detail
             return;
         Commit<<<unsigned(std::min<index>(256, (output.rows * output.width + 255) / 256)), 256, 0, ::DNDS::Runtime::CUDAStream(context)>>>(input, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA reconstruction commit launch failed");
+    }
+    void LaunchCommit(R::ExecutionContext context, R::ArrayView<const real> input, R::ArrayView<real> output, R::ArrayView<const int> status)
+    {
+        CommitRows(context, input, output, status);
+    }
+    void LaunchPackedCommit(R::ExecutionContext context, R::ArrayView<const float> input, R::ArrayView<float> output, R::ArrayView<const int> status)
+    {
+        CommitRows(context, input, output, status);
     }
 }

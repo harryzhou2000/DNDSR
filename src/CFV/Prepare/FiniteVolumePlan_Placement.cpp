@@ -4,7 +4,7 @@
 #include "CFV/Detail/CellRegionRows.hpp"
 #include "DNDS/Runtime/Execution/KernelViews.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
-#include "CFV/Detail/ReconstructionDeviceKernels.hpp"
+#include "CFV/Detail/ReconstructionSweepArguments.hpp"
 #include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -171,7 +171,8 @@ namespace DNDS::CFV
     }
     namespace
     {
-        void ValidateDeviceField(const VariationalReconstructionPlan &plan, const FVField &field, index width)
+        template <class T>
+        void ValidateDeviceField(const VariationalReconstructionPlan &plan, const Algebra::DofField<T> &field, index width)
         {
             field.Validate();
             DNDS_check_throw_info(field.Device() == plan.Device() && index(field.Width()) == width, "device FV field width/placement mismatch");
@@ -419,6 +420,11 @@ namespace DNDS::CFV
                                                    host.cachedDerivatives < requiredBasis.DerivativeNumber(options.basisDerivativeOrder));
         result->metrics.emplace(sharedMetrics ? *sharedMetrics : host.metrics.PlacedReconstructionGeometry(device, context, options.metrics, directBasis, options.basis && Settings().cacheDiffBase, host.capabilities.wbap));
         view.offsets = result->Borrow(result->metrics->CellFaceOffsets(), context);
+        view.dimension = Metrics().Dimension();
+        if (options.sweeps && view.n > view.dimension)
+            view.cellScales = sharedMetrics || options.metrics || directBasis
+                                  ? result->Borrow(result->metrics->CellScales(), context)
+                                  : result->Add("cellScales", host.metrics.CellScales(), context);
         std::optional<R::Array<index>> sharedNeighbors;
         if (sharedMetrics)
         {
@@ -822,6 +828,118 @@ namespace DNDS::CFV
             return A::FP64;
         }
     }
+    PackedReconstructionWorkspace VariationalReconstructionPlan::BuildPackedWorkspace(index components, const std::vector<index> &vectors) const
+    {
+        Validate();
+        DNDS_check_throw_info(_device && _device->capabilities.sweeps && !_device->settings.SORInstead &&
+                                  _device->view.packedRawB && _device->view.packedInverse && _device->view.faceCoupling &&
+                                  !_device->view.inverseTriangle && _device->view.n >= 5 && components >= 4 && components <= 7,
+                              "packed Jacobi requires unstructured CUDA V2, P2/P3, C4..7, FP32 raw face B and full FP32 inverse");
+        Detail::ValidateVectorBlocks(components, vectors);
+        R::Array<index> host(R::RowLayout::Dense(vectors.size(), 1));
+        {
+            auto write = host.Write();
+            for (index i = 0; i < index(vectors.size()); ++i)
+                write.View()(i, 0) = vectors[i];
+        }
+        auto starts = host.To(Device());
+        R::Array<int> status(R::RowLayout::Dense(1, 1));
+        status.Write().View()(0, 0) = 0;
+        return {R::Array<float>(R::RowLayout::Dense(_device->view.owned, components * _device->view.n), Device()),
+                starts, status.To(Device()), _device, starts.Version()};
+    }
+
+    void VariationalReconstructionPlan::SubmitPackedSweep(
+        R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &mean, const Algebra::DofField<float> &current,
+        PackedReconstructionWorkspace &work,
+        const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
+        ReconstructionDeviceKernel kernel, OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha) const
+    {
+#ifdef DNDS_USE_CUDA
+        ValidateDeviceStream(*this, stream);
+        DNDS_check_throw_info(_device && work.plan == _device && IsV2Sweep(kernel) && SupportsKernel(kernel) &&
+                                  work.vectorStarts.Version() == work.vectorVersion && work.next.RowCount() == _device->view.owned &&
+                                  work.next.Layout().Width() == current.Width() && boundary.plan == _identity && bool(target) == bool(alpha),
+                              "incompatible packed sweep operands");
+        const auto components = index(mean.Width());
+        ValidateDeviceField(*this, mean, components);
+        ValidateDeviceField(*this, current, components * _device->view.n);
+        ValidateArray(boundary.values, Device(), NumBoundaryQuadrature(), components);
+        DNDS_check_throw_info(mean.Space().Same(*_device->dofs) && current.Space().Same(*_device->dofs),
+                              "packed VR field space mismatch");
+        if (target)
+        {
+            ValidateDeviceField(*this, *target, target->Width());
+            DNDS_check_throw_info(target->Space().Same(*_device->dofs) && _device->view.ValidTarget(target->Width(), components),
+                                  "invalid packed VR penalty target");
+            ValidateArray(*alpha, Device(), _device->view.owned, 1);
+        }
+        DNDS_check_throw_info(!work.next.Storage().Overlaps(current.Owned().Storage()) &&
+                                  !work.next.Storage().Overlaps(current.Ghost().Storage()),
+                              "packed Jacobi requires distinct input and output");
+        const auto launch = [pin = _device, selection = Selection(*_device, region), kernel, limited = bool(target)](R::ExecutionContext context, auto mo, auto ro, auto bc, auto output, auto blocks,
+                                                                                                                     auto status, auto mg, auto rg, auto wanted, auto penalty)
+        {
+            Detail::LaunchPackedSweep({context, pin->view, selection, {blocks}, {mo, mg}, {ro, rg}, bc, output, status.ConstView(), pin->settings.cudaSweep, true, wanted, penalty, limited},
+                                      SweepArithmetic(kernel), status);
+        };
+        const auto submit = [&](auto... ghosts)
+        {
+            const auto enqueue = [&](auto... penalty)
+            {
+                R::SubmitArrays(engine, stream, [launch](R::ExecutionContext context, auto mo, auto ro, auto bc, auto output, auto blocks, auto status, auto... extra)
+                                {
+                    const auto views = std::make_tuple(extra...);
+                    R::ArrayView<const real> mg{}, wanted{}, alpha{};
+                    R::ArrayView<const float> rg{};
+                    if constexpr (sizeof...(ghosts))
+                    {
+                        mg = std::get<0>(views);
+                        rg = std::get<1>(views);
+                    }
+                    if constexpr (sizeof...(penalty))
+                    {
+                        wanted = std::get<sizeof...(ghosts)>(views);
+                        alpha = std::get<sizeof...(ghosts) + 1>(views);
+                    }
+                    launch(context, mo, ro, bc, output, blocks, status, mg, rg, wanted, alpha); }, R::Read(mean.Owned()), R::Read(current.Owned()), R::Read(boundary.values), R::ReadWrite(work.next), R::Read(work.vectorStarts), R::ReadWrite(work.status), ghosts..., penalty...);
+            };
+            if (target)
+                enqueue(R::Read(target->Owned()), R::Read(*alpha));
+            else
+                enqueue();
+        };
+        if (region == ReconstructionRegion::Core)
+            submit();
+        else
+            submit(R::Read(mean.Ghost()), R::Read(current.Ghost()));
+#else
+        DNDS_check_throw_info(false, "CUDA VR is not built");
+#endif
+    }
+
+    void VariationalReconstructionPlan::SubmitPackedCommit(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                           Algebra::DofField<float> &current, const PackedReconstructionWorkspace &work) const
+    {
+#ifdef DNDS_USE_CUDA
+        ValidateDeviceStream(*this, stream);
+        DNDS_check_throw_info(_device && work.plan == _device && current.Space().Same(*_device->dofs) &&
+                                  current.Width() == work.next.Layout().Width() && work.next.RowCount() == _device->view.owned,
+                              "incompatible packed VR commit");
+        R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto source, auto dest, auto status)
+                        { Detail::LaunchPackedCommit(context, source, dest, status); }, R::Read(work.next), R::ReadWrite(current.Owned()), R::Read(work.status));
+#else
+        DNDS_check_throw_info(false, "CUDA VR is not built");
+#endif
+    }
+
+    void VariationalReconstructionPlan::CheckPackedStatus(const PackedReconstructionWorkspace &work) const
+    {
+        DNDS_check_throw_info(_device && work.plan == _device, "packed sweep plan mismatch");
+        const auto status = work.status.To(R::Device::Host());
+        DNDS_check_throw_info(!status.Read().View()(0, 0), "invalid LVR penalty or nonfinite FP32 iterate");
+    }
+
     void VariationalReconstructionPlan::SubmitDeviceReconstructionIterTo(
         R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &mean,
         const FVField &input, ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
@@ -907,7 +1025,8 @@ namespace DNDS::CFV
                                   "forced V2 limited sweep requires 4..7 components and M >= 5; use FP64V2 or FP64 for general shapes");
         ValidateDeviceField(*this, mean, work.components);
         ValidateDeviceField(*this, input, work.components * _device->view.n);
-        ValidateDeviceField(*this, target, work.components * _device->view.n);
+        ValidateDeviceField(*this, target, target.Width());
+        DNDS_check_throw_info(_device->view.ValidTarget(target.Width(), work.components), "expected modal LVR target or P1 gradient with resident scales");
         DNDS_check_throw_info(mean.Space().Same(input.Space()) && input.Space().Same(target.Space()) &&
                                   input.Space().Same(work.temporary.Space()),
                               "limited Jacobi field spaces differ");

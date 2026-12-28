@@ -247,7 +247,7 @@ namespace DNDS::CFV::Detail
             R::PairReadView<real, R::AccessBoundsChecks, FieldPolicy<Components * N>> input;
             Table<real, FieldPolicy<Components>> boundary;
             R::ArrayView<real, R::AccessBoundsChecks, FieldPolicy<Components * N>> output;
-            Table<real, FieldPolicy<Components * N>> target;
+            SweepTarget target;
             Table<real, R::FixedRows<1>> alpha;
         };
         template <class Scalar, class Input, class Target>
@@ -506,7 +506,7 @@ namespace DNDS::CFV::Detail
                                       R::ProjectKernelPair<FieldPolicy<Components * N>>(input),
                                       R::ProjectKernelView<FieldPolicy<Components>>(boundary),
                                       R::ProjectKernelView<FieldPolicy<Components * N>>(output),
-                                      R::ProjectKernelView<FieldPolicy<Components * N>>(target),
+                                      plan.Target(target, mean.owned.Width()),
                                       R::ProjectKernelView<R::FixedRows<1>>(alpha)},
                 status, int(teamWords));
             return resource;

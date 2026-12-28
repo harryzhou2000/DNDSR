@@ -21,6 +21,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         using Pair = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Width, Width>>;
         Pair<C> mean;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<C, C>> incoming;
+        PackedFaceRows packed;
         Pair<C *(M ? M : D)> reconstruction, viscousData;
         CellCenterViscosityView centerViscosity;
         RHSInput boundaryData;
@@ -421,7 +422,8 @@ namespace DNDS::Cauchy::CUDA::Detail
             fields.incoming = Runtime::ProjectKernelView<State>(launch.fields.incoming.DynamicView());
         fields.centerViscosity = launch.fields.centerViscosity;
         fields.boundaryData = launch.fields.boundaryData;
-        if (modal || (!controls.firstOrder && controls.linear))
+        fields.packed = launch.fields.packed;
+        if (!fields.packed.width && (modal || (!controls.firstOrder && controls.linear)))
         {
             fields.reconstruction = ProjectRHSField<Coefficients>(launch.fields.reconstruction);
             if (controls.distinctViscous)

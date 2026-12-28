@@ -655,6 +655,17 @@ namespace DNDS::CFV
         std::shared_ptr<const Detail::ReconstructionPlacementData> devicePlan;
     };
 
+    /// Compact V2 Jacobi iterate. Only owned outputs are written. The
+    /// caller supplies halo-current inputs and publishes after both regions.
+    struct PackedReconstructionWorkspace
+    {
+        Runtime::Array<float> next;
+        Runtime::Array<index> vectorStarts;
+        Runtime::Array<int> status;
+        std::shared_ptr<const Detail::ReconstructionPlacementData> plan;
+        uint64_t vectorVersion;
+    };
+
     /// Borrowed cache pointers for owned-cell face stencils. All derivatives
     /// are in the selected parent's reference frame. Retain the read scope.
     struct ReconstructionBasisHostView
@@ -904,6 +915,17 @@ namespace DNDS::CFV
         /// Owned-cell spectrum diagnostics from setup, without refactorization.
         HardEigen::SVDInverseDiagnostics GetCellInverseDiagnostics(index iCell) const;
         void Validate() const;
+        /// Raw face B and full inverse are FP32. Promote when loading,
+        /// accumulate in FP64, round only the completed Jacobi iterate.
+        PackedReconstructionWorkspace BuildPackedWorkspace(index components, const std::vector<index> &vectors) const;
+        void SubmitPackedSweep(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const FVField &mean,
+                               const Algebra::DofField<float> &current,
+                               PackedReconstructionWorkspace &, const ReconstructionBoundaryValues &,
+                               ReconstructionRegion, ReconstructionDeviceKernel, OptionalRef<const FVField> target = {},
+                               OptionalRef<const Runtime::Array<real>> alpha = {}) const;
+        void SubmitPackedCommit(Runtime::EagerEngine &, const Runtime::ExecutionStream &, Algebra::DofField<float> &,
+                                const PackedReconstructionWorkspace &) const;
+        void CheckPackedStatus(const PackedReconstructionWorkspace &) const;
         ReconstructionWorkspace BuildWorkspace(index components, std::vector<index> periodicVectorStarts = {}) const;
         ReconstructionWorkspace BuildWorkspace(index components, Runtime::RowLayout coefficientPrototype,
                                                std::vector<index> periodicVectorStarts = {}) const;
@@ -961,7 +983,10 @@ namespace DNDS::CFV
                                     ReconstructionRegion region = ReconstructionRegion::All) const;
         /// A-weighted LVR penalty: blend the unrelaxed VR row toward target by
         /// alpha, then apply the configured Jacobi/SOR relaxation. Alpha is an
-        /// owned scalar table in [0,1]; target has the same coefficient schema.
+        /// owned scalar table in [0,1]. Target is either a full modal field or,
+        /// for P2+, a physical gradient (dimension values per component).
+        /// In the latter case project onto local axes, scale by cell length,
+        /// and use zero for all higher modes without storing a modal copy.
         /// Freeze both through the reconstruction solve. Alpha0 is unlimited
         /// VR; alpha1 skips neighbor terms. Inputs/target/alpha never alias the
         /// output. Target values must be finite. Only owned target rows are read.

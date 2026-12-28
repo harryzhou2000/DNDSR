@@ -62,7 +62,7 @@ namespace DNDS::Cauchy
             kernels.rhsReduction = "serial";
         if (execution.reconstructionKernel == "auto")
         {
-            execution.reconstructionKernel = a100Polynomial && !numerics.reconstructionSolver.UsesAMG() ? "fp64V2" : "fp64";
+            execution.reconstructionKernel = (a100Polynomial || execution.vrCoefficientStorage == "fp32") && !numerics.reconstructionSolver.UsesAMG() ? "fp64V2" : "fp64";
         }
         if (!kernels.polynomialPPThreads)
             kernels.polynomialPPThreads = measuredFlow5 || measuredSAP2 ? 512 : 128;

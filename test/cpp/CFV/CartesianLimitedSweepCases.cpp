@@ -143,6 +143,39 @@ namespace
                     }
             }
         }
+        if (degree > 1)
+        {
+            auto gradient = metrics.BuildField(3 * components);
+            {
+                const auto read = space.Mesh().AcquireRead();
+                const auto mesh = read.View();
+                auto g = gradient.Owned().Write(), goal = target.Owned().Write();
+                for (I cell = 0; cell < metrics.NumCell(); ++cell)
+                {
+                    const double half = .5 * mesh.CellSide(metrics.CartesianNumbering().CellToLeaf(cell));
+                    for (I j = 0; j < 3 * components; ++j)
+                        g.View()(cell, j) = .03 * (j + 1);
+                    for (I j = 0; j < width; ++j)
+                    {
+                        double value = 0;
+                        if (j % host.NRecDOF() < 3)
+                            for (int k = 0; k < 3; ++k)
+                                value += mesh.root.axes[k][j % host.NRecDOF()] * g.View()(cell, 3 * (j / host.NRecDOF()) + k);
+                        goal.View()(cell, j) = half * value;
+                    }
+                }
+            }
+            auto physical = placedMetrics.BuildField(3 * components);
+            physical.Owned().CopyFrom(gradient.Owned(), context).Wait();
+            const auto penalty = alpha.To(device, context);
+            host.DoReconstructionIterLimitedTo(means, coefficients, referenceWork, boundary, target, alpha);
+            plan.DoReconstructionIterLimitedTo(inputMeans, input, work, inputBoundary, physical, penalty);
+            inspected.Owned().CopyFrom(work.temporary.Owned(), context).Wait();
+            const auto expected = referenceWork.temporary.Owned().Read(), actual = inspected.Owned().Read();
+            for (I cell = 0; cell < metrics.NumCell(); ++cell)
+                for (I j = 0; j < width; ++j)
+                    CHECK(actual.View()(cell, j) == doctest::Approx(expected.View()(cell, j)).epsilon(1e-9).scale(1));
+        }
         if (!adaptive && metrics.NumCell())
         {
             // Exercise a nonzero lane in the last, partial warp of both

@@ -1,4 +1,7 @@
 #include "Cauchy/Discretization/BoundaryFluxInput.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Discretization/CUDA/FiniteVolumeReconstructionKernels.hpp"
+#endif
 #include "Cauchy/Discretization/ViscousReconstruction.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/SpatialPublication.hpp"
@@ -276,7 +279,14 @@ namespace DNDS::Cauchy
                         std::optional<R::ExecutionStream> lane;
                         if (in.plan.Device() != R::Device::Host())
                             lane = _rank.Compute();
-                        restores.push_back(in.plan.ReserveReconstructionRestore(state, in.reconstruction.WarmValues(), {}, false, lane));
+                        if (state->packedWarm)
+                        {
+                            state->packedWarm->Owned().CopyFrom(in.reconstruction.packedWarm->Owned(), lane->Context()).Wait();
+                            if (state->packedFlux)
+                                state->packedFlux->Owned().CopyFrom(in.reconstruction.packedWarm->Owned(), lane->Context()).Wait();
+                        }
+                        else
+                            restores.push_back(in.plan.ReserveReconstructionRestore(state, in.reconstruction.WarmValues(), {}, false, lane));
                         if (guard.positivity)
                             work.positivity = std::make_shared<FiniteVolume::PositivityWorkspace>(in.plan._data, in.state, work.workers, false);
                     }
@@ -407,6 +417,7 @@ namespace DNDS::Cauchy
             gradientWork = separateMeanGradient || bool(work.primitiveGradient);
             work.centerGradientInput.reset();
             work.rhsState.reset();
+            work.rhsPacked.reset();
             work.rhsCoefficients.reset();
             work.rhsUnlimitedViscousCoefficients.reset();
             work.relativeUpdate = !work.meanOnly && _data->settings.numerics.reconstruction == "variational" ? std::numeric_limits<real>::infinity() : 0;
@@ -520,13 +531,27 @@ namespace DNDS::Cauchy
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
             {
                 auto &field = work.fields[iField];
-                DNDS_check_throw_info(_data->reconstruction && field.reconstruction &&
+                DNDS_check_throw_info(_data->reconstruction && (field.reconstruction || field.packedVR) &&
                                           field.reconstructionBoundary,
                                       "VR schedule lacks polynomial workspace");
-                if (work.limitedVR)
+                if (field.packedVR)
+                {
+                    OptionalRef<const CFV::FVField> gradient;
+                    OptionalRef<const R::Array<real>> penalty;
+                    if (work.limitedVR)
+                    {
+                        gradient.Emplace(work.directGradients[iField]);
+                        penalty.Emplace(work.limitedVR->alpha);
+                    }
+                    _data->reconstruction->SubmitPackedSweep(
+                        engine, stream, state.PhysicalField(iField), *reconstruction.packedWarm,
+                        *field.packedVR, *field.reconstructionBoundary, region, _data->reconstructionKernel, gradient, penalty);
+                }
+                else if (work.limitedVR)
                     _data->reconstruction->SubmitReconstructionIterLimitedTo(
                         engine, stream, state.PhysicalField(iField), reconstruction.WarmValues().PhysicalField(iField),
-                        *field.reconstruction, *field.reconstructionBoundary, work.limitedVR->targetCoefficients[iField],
+                        *field.reconstruction, *field.reconstructionBoundary,
+                        work.directGradients[iField],
                         work.limitedVR->alpha, region, _data->reconstructionKernel);
                 else
                     _data->reconstruction->SubmitReconstructionIterTo(
@@ -627,6 +652,8 @@ namespace DNDS::Cauchy
                         _data->gradient.ConvertToCoefficients(engine, stream, *field.gradient, *_data->reconstruction,
                                                               reconstruction.WarmValues().PhysicalField(iField));
                     }
+                    else if (reconstruction.packedWarm)
+                        Algebra::Fill(engine, stream, *reconstruction.packedWarm, 0.f);
                     else if (_data->reconstruction)
                         Algebra::Fill(engine, stream, reconstruction.WarmValues().PhysicalField(iField), 0.);
                 }
@@ -734,7 +761,7 @@ namespace DNDS::Cauchy
             Sweep(_data->reconstructionAMG ? CFV::ReconstructionRegion::All : rest);
             measure = MeasuresSweep(iteration);
             if (measure)
-                work.SubmitReconstructionNorm(engine, stream, reconstruction.WarmValues());
+                work.SubmitReconstructionNorm(engine, stream, reconstruction);
         }
         void CommitSweep(int iteration, const SpanView<const real> sums)
         {
@@ -745,15 +772,27 @@ namespace DNDS::Cauchy
                 converged = work.relativeUpdate <= numerics.reconstructionTolerance;
             }
             for (index iField = 0; iField < index(work.fields.size()); ++iField)
-                _data->reconstruction->SubmitCommitReconstruction(engine, stream,
-                                                                  reconstruction.WarmValues().PhysicalField(iField),
-                                                                  *work.fields[iField].reconstruction);
+            {
+                auto &field = work.fields[iField];
+                if (field.packedVR)
+                    _data->reconstruction->SubmitPackedCommit(engine, stream, *reconstruction.packedWarm, *field.packedVR);
+                else
+                    _data->reconstruction->SubmitCommitReconstruction(engine, stream, reconstruction.WarmValues().PhysicalField(iField), *field.reconstruction);
+            }
 
             work.iterations = iteration + 1;
         }
 
         void PrepareLimiter()
         {
+            if (reconstruction.packedWarm)
+            {
+                if (!frozen && !variational)
+                    Algebra::Fill(engine, stream, *reconstruction.packedWarm, 0.f);
+                if (!frozen && useFluxScratch && !ppRefreshFromWarm)
+                    Algebra::Copy(engine, stream, *reconstruction.packedFlux, *reconstruction.packedWarm);
+                return;
+            }
             if (!variational && !frozen && !directGradientWork && _data->reconstruction)
                 for (index iField = 0; iField < index(work.fields.size()); ++iField)
                     Algebra::Fill(engine, stream, reconstruction.WarmValues().PhysicalField(iField), 0.);
@@ -799,8 +838,11 @@ namespace DNDS::Cauchy
                 // PP performs point-local recovery inside its queued producer.
                 // Only the enclosing reporting drain observes its compact
                 // summary; no host decision interrupts local backtracking.
-                work.positivity->Apply(engine, stream, state, reconstruction.WarmValues(),
-                                       reconstruction.MutableFinalized(), ppRefreshFromWarm);
+                if (reconstruction.packedWarm)
+                    work.positivity->ApplyPacked(engine, stream, state, *reconstruction.packedWarm, *reconstruction.packedFlux);
+                else
+                    work.positivity->Apply(engine, stream, state, reconstruction.WarmValues(),
+                                           reconstruction.MutableFinalized(), ppRefreshFromWarm);
             }
             work.EndQueuedPhase(engine, stream, positivityTiming);
             if (ransP1Overlay && !frozen)
@@ -808,6 +850,20 @@ namespace DNDS::Cauchy
                 const auto block = state.LocateBlock("rans");
                 const auto &meanGradient = work.meanGradients->fields[block.physicalField];
                 const auto &fluxGradient = work.directGradients[block.physicalField];
+#ifdef DNDS_USE_CUDA
+                if (reconstruction.packedWarm)
+                {
+                    const auto force = [&](auto &field, const CFV::FVField &gradient)
+                    {
+                        R::SubmitArrays(engine, stream, [block, dim = _data->metrics.Dimension(), modes = _data->reconstruction->NRecDOF()](R::ExecutionContext ctx, auto scales, auto input, auto output)
+                                        { CUDA::SetPackedLinear(ctx, scales, input, output, dim, modes, block.firstComponent, block.componentNumber); }, R::ReadAs<R::FixedRows<1>>(_data->metrics.CellScales()), R::Read(gradient.Owned()), R::ReadWrite(field.Owned()));
+                    };
+                    force(*reconstruction.packedWarm, separateViscous ? meanGradient : fluxGradient);
+                    if (useFluxScratch)
+                        force(*reconstruction.packedFlux, fluxGradient);
+                    return;
+                }
+#endif
                 const auto force = [&](EquationDofs &coefficients, const CFV::FVField &gradient)
                 {
                     _data->gradient.SetLinearCoefficients(engine, stream, gradient, *_data->reconstruction,
@@ -921,6 +977,8 @@ namespace DNDS::Cauchy
             if (_data->fluxPolicy.UsesDESDissipation() && _data->settings.interfaceDonor)
                 work.rhsTurbulence = auxiliary->cellTurbulentViscosity;
             work.rhsState.emplace(state, boundary, time);
+            if (reconstruction.packedWarm)
+                work.rhsPacked.emplace(reconstruction);
             if (reconstruction.coefficients)
             {
                 work.rhsCoefficients.emplace(reconstruction.FinalizedValues());

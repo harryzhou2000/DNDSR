@@ -6,4 +6,13 @@ namespace DNDS::CFV::Detail::V2
     {
         return Shape<@M@, @C@>(a, mma, threads);
     }
+    ReconstructionSweepResources M@M@C@C@(const PackedSweepArguments &a, bool mma, int threads)
+    {
+#if @M@ > 3
+        return Shape<@M@, @C@>(a, mma, threads);
+#else
+        DNDS_check_throw_info(false, "packed VR requires P2 or P3");
+        return {};
+#endif
+    }
 }

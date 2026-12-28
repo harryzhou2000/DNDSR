@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Cauchy/Discretization/CUDA/ModalStorageView.hpp"
+
 #include "Cauchy/Discretization/ModalPositivity.hpp"
 
 namespace DNDS::Cauchy::CUDA
@@ -33,8 +35,9 @@ namespace DNDS::Cauchy::CUDA
     {
         Geometry geometry;
         ModalPositivityPolicy policy;
-        ModalInput means, initial;
-        ModalOutput coefficients;
+        ModalInput means;
+        ModalStorageView<false> initial;
+        ModalStorageView<true> coefficients;
         // Optional per-cell diagnostics. Empty views omit all decision stores.
         // Inactive output coefficients are held even when refresh is true;
         // no inactive input is inspected and beta/degree are neutral.

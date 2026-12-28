@@ -379,7 +379,7 @@ namespace DNDS::CFV::Detail
             Disjoint(work.temporary.Owned(), array);
         if (target)
         {
-            data->metrics.ValidateField(*target, data->n * work.components);
+            data->metrics.ValidateField(*target, target->Width() == data->metrics.Dimension() * work.components ? target->Width() : data->n * work.components);
             DNDS_check_throw_info(target->Device() == data->metrics.Device(), "Cartesian penalty target device mismatch");
             CheckShape(*alpha, data->metrics.NumCell(), 1, data->metrics.Device());
             for (const R::Array<real> &array : {std::cref(target->Owned()), std::cref(target->Ghost()), std::cref(*alpha)})

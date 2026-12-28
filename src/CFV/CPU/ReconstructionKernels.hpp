@@ -42,7 +42,7 @@ namespace DNDS::CFV::CPU
         R::ArrayView<const real, R::AccessBoundsChecks, R::FixedRows<9>> rotations;
         R::ArrayView<const uint8_t, R::AccessBoundsChecks, R::FixedRows<1>> rotationActive;
         ReconstructionField means;
-        ReconstructionReadRows current, ghost, target, penalty;
+        ReconstructionReadRows current, ghost, target, penalty, targetScale;
         ReconstructionTable boundary;
         ReconstructionWriteRows output;
         index modes = 0, components = 0;

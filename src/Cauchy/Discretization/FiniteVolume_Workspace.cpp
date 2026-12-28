@@ -69,21 +69,32 @@ namespace DNDS::Cauchy
                                                   data.metrics.Device());
             if (data.reconstruction)
             {
-                field.reconstruction.emplace(data.reconstruction->BuildWorkspace(
-                    index(physical.Width()),
-                    FiniteVolumeDetail::FieldLayout(
-                        physical.Owned().Layout(), data.metrics.NumCell(),
-                        index(physical.Width()) * data.reconstruction->NRecDOF()),
-                    vectors));
                 const auto name = "Cauchy/reconstruction/workspace/" + state.Fields().Name(iField);
-                field.reconstruction->temporary.Owned().SetName(name + "/temporary/owned", DNDS_ALLOCATION_SITE());
-                field.reconstruction->temporary.Ghost().SetName(name + "/temporary/ghost", DNDS_ALLOCATION_SITE());
-                field.reconstruction->scratch.SetName(name + "/scratch", DNDS_ALLOCATION_SITE());
+                if (data.settings.execution.vrCoefficientStorage == "fp32")
+                {
+                    DNDS_check_throw_info(!data.reconstructionAMG && data.settings.numerics.limiter != "WBAP" &&
+                                              state.PhysicalFieldNumber() == 1 && CFV::IsV2Sweep(data.reconstructionKernel),
+                                          "packed VR requires coupled CUDA V2 relaxation without modal WBAP");
+                    field.packedVR.emplace(data.reconstruction->BuildPackedWorkspace(physical.Width(), vectors));
+                    field.packedVR->next.SetName(name + "/temporary32/owned", DNDS_ALLOCATION_SITE());
+                }
+                else
+                {
+                    field.reconstruction.emplace(data.reconstruction->BuildWorkspace(
+                        index(physical.Width()),
+                        FiniteVolumeDetail::FieldLayout(
+                            physical.Owned().Layout(), data.metrics.NumCell(),
+                            index(physical.Width()) * data.reconstruction->NRecDOF()),
+                        vectors));
+                    field.reconstruction->temporary.Owned().SetName(name + "/temporary/owned", DNDS_ALLOCATION_SITE());
+                    field.reconstruction->temporary.Ghost().SetName(name + "/temporary/ghost", DNDS_ALLOCATION_SITE());
+                    field.reconstruction->scratch.SetName(name + "/scratch", DNDS_ALLOCATION_SITE());
+                    Algebra::Fill(field.reconstruction->temporary, 0.);
+                }
                 field.reconstructionBoundary.emplace(
                     data.reconstruction->BuildBoundaryValues(index(physical.Width())));
                 field.boundaryValues = field.reconstructionBoundary->values;
                 field.boundaryValues.SetName(name + "/boundaryValues", DNDS_ALLOCATION_SITE());
-                Algebra::Fill(field.reconstruction->temporary, 0.);
                 if (data.reconstructionAMG && !meanOnly)
                     field.reconstructionAMG = data.reconstructionAMG->BuildWorkspace(index(physical.Width()));
             }
@@ -194,7 +205,7 @@ namespace DNDS::Cauchy
             const auto flow = state.LocateBlock("flow");
             DNDS_check_throw_info(!owner->equation.HasMixture() && flow.componentNumber == 5,
                                   "LVR requires a five-component perfect-gas flow block");
-            limitedVR = std::make_unique<LimitedVRWorkspace>(*owner, state);
+            limitedVR = std::make_unique<LimitedVRWorkspace>(*owner);
         }
         const auto &numerics = owner->settings.numerics;
         const auto &p1Limiter = numerics.P1Limiter();

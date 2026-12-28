@@ -21,7 +21,7 @@ namespace DNDS::CFV::Detail
                                   DevicePeriodicBlocks vectors, R::PairReadView<real> mean,
                                   R::PairReadView<real> input, R::ArrayView<const real> boundary,
                                   R::ArrayView<real> output, R::ArrayView<const int> status,
-                                  R::ArrayView<const real> target, R::ArrayView<const real> alpha,
+                                  SweepTarget target, R::ArrayView<const real> alpha,
                                   bool raw, bool limited)
     {
         if (status(0, 0))

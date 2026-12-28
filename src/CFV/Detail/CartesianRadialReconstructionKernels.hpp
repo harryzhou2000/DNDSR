@@ -394,7 +394,7 @@ namespace DNDS::CFV::Detail
                                          (DNDS::Math::ScalarCast<Compute>(1) - r) * DNDS::Math::ScalarCast<Compute>(plan.coefficients(cell, column));
                         if constexpr (Limited)
                             if (penalty > 0)
-                                result += r * p * DNDS::Math::ScalarCast<Compute>(plan.target(cell, column));
+                                result += r * p * DNDS::Math::ScalarCast<Compute>(plan.Target(cell, column));
                         value = DNDS::Math::ScalarCast<real>(result);
                     }
                     else
@@ -402,7 +402,7 @@ namespace DNDS::CFV::Detail
                         value = scale * DNDS::Math::ScalarCast<real>(correction) + (1 - plan.relaxation) * plan.coefficients(cell, column);
                         if constexpr (Limited)
                             if (penalty > 0)
-                                value += plan.relaxation * penalty * plan.target(cell, column);
+                                value += plan.relaxation * penalty * plan.Target(cell, column);
                     }
                     if (!std::isfinite(value))
                         return false;

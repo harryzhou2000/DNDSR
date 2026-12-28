@@ -251,7 +251,8 @@ namespace DNDS::Cauchy
         void SubmitBoundaryValues(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                   const EquationDofs &, OptionalRef<const EquationDofs> coefficients,
                                   Runtime::Array<real> &output, Runtime::Array<NumericalStatus> &status,
-                                  BoundarySubmission, OptionalRef<const Runtime::Array<real>> incoming = {}) const;
+                                  BoundarySubmission, OptionalRef<const Runtime::Array<real>> incoming = {},
+                                  const Algebra::DofField<float> *packed = nullptr) const;
 
     public:
         enum class RHSKernelPolicy
@@ -484,6 +485,11 @@ namespace DNDS::Cauchy
         /// Borrow modal warm coefficients; direct P0/P1 has none and rejects.
         /// Direct means and physical gradients are separate from modal storage.
         const EquationDofs &ReconstructionGuess(const ReconstructionState &state) const;
+        /// Explicit FP64 interchange at the legacy output boundary. Never
+        /// retained by a packed reconstruction or used during a sweep.
+        EquationDofs ExportReconstruction(const ReconstructionState &, bool finalized = false,
+                                          const Runtime::Array<float> *rollback = nullptr) const;
+        EquationDofs NewReconstructionBuffer(const ReconstructionState &) const;
         /// Collective transactional owned warm-guess restore: finite-value and
         /// lease preflight precedes every write. No halo transfer/mean mutation.
         /// Caller joins workspace work and supplies a distinct snapshot.
@@ -1196,6 +1202,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<const FiniteVolume::Data> _owner;
         EquationDofs _means;
         std::optional<EquationDofs> _coefficients;
+        std::optional<Algebra::DofField<float>> _packed;
         std::vector<CFV::FVField> _gradients;
         std::vector<uint64_t> _meanVersions, _reconstructionVersions;
         std::optional<Runtime::Array<real>> _turbulence;

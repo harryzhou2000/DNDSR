@@ -49,7 +49,12 @@ namespace DNDS::Cauchy::CUDA::Detail
         };
         static_assert(std::is_trivially_copyable_v<ViscousInput>);
         Pair<Components> mean;
-        Reconstruction reconstruction;
+        union
+        {
+            Reconstruction reconstruction;
+            PackedFaceRows packed;
+        };
+        RHSShapeFields() : reconstruction{} {}
         ViscousInput viscous;
         Pair<1> waveJump;
         Pair<2> pressureMinimum;
@@ -57,7 +62,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         CellCenterViscosityView centerViscosity;
         RHSInput boundaryData;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Components, Components>> incoming;
-        bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false;
+        bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false, usesPacked = false;
     };
 
     template <int Components, int Modes, int Dimension>
@@ -70,7 +75,10 @@ namespace DNDS::Cauchy::CUDA::Detail
         Fields result;
         result.mean = ProjectRHSField<R>(fields.mean);
         const bool reconstruct = !controls.firstOrder && (!controls.direct || controls.linear);
-        if (reconstruct)
+        result.usesPacked = fields.packed.width != 0;
+        if (result.usesPacked)
+            new (&result.packed) PackedFaceRows(fields.packed);
+        if (reconstruct && !fields.packed.width)
         {
             result.reconstruction = ProjectRHSField<Reconstruction>(fields.reconstruction);
             if (controls.viscous && controls.distinctViscous && !controls.primitiveGradient)

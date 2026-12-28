@@ -67,6 +67,11 @@ namespace DNDS::Cauchy
             _state.pressureGauge = std::make_shared<real>(*source._state.pressureGauge);
         *_state.coupledNonlinear = *source._state.coupledNonlinear;
         _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
+        if (source._state.packedBackup)
+        {
+            _state.packedBackup.emplace(source._state.packedBackup->Layout().WithRowCount(_state.accepted.Space().OwnedRows()), _state.accepted.Device());
+            _state.packedBackup->SetName(_problem.name + "/reconstructionBackup32", DNDS_ALLOCATION_SITE());
+        }
         if (source._state.reconstructionBackup)
         {
             _state.reconstructionBackup.emplace(fields.Allocate(*source._state.reconstructionBackup));
@@ -153,6 +158,8 @@ namespace DNDS::Cauchy
                 if (old.pressureComponents)
                     fields->Add(slot, fv, transfer, *state.pressureComponents, *old.pressureComponents,
                                 domain._problem.name + "/pressureComponents");
+                if (old.packedBackup)
+                    fields->Add(slot, fv, transfer, *state.packedBackup, *old.packedBackup, "reconstructionBackup32");
                 if (old.reconstructionBackup)
                     fields->Add(slot, fv, transfer, *state.reconstructionBackup, *old.reconstructionBackup);
                 if (old.limitedVRBackup)

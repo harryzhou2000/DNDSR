@@ -344,13 +344,14 @@ namespace DNDS::Cauchy
                 const auto addReconstruction = [&](const auto &reconstruction, const std::string &role)
                 {
                     const auto prefix = "internal_" + role;
-                    const auto &warm = _problem.finiteVolume.ReconstructionGuess(reconstruction);
-                    const auto &final = _problem.finiteVolume.FluxReconstruction(reconstruction, *_execution.workspace);
+                    const auto warm = _problem.finiteVolume.ExportReconstruction(reconstruction);
+                    const bool distinct = _problem.finiteVolume.InspectReconstructionStorage(reconstruction).distinctFinalized;
                     metadata[role + "warm_storage"] = DescribeEquationStorage(warm);
                     addField(prefix + "warm_field_", warm);
-                    metadata[role + "final_from_warm"] = &warm == &final;
-                    if (&warm != &final)
+                    metadata[role + "final_from_warm"] = !distinct;
+                    if (distinct)
                     {
+                        const auto final = _problem.finiteVolume.ExportReconstruction(reconstruction, true);
                         metadata[role + "final_storage"] = DescribeEquationStorage(final);
                         addField(prefix + "final_field_", final);
                     }

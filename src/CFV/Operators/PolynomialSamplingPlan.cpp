@@ -55,7 +55,7 @@ namespace DNDS::CFV
         Validate();
         const auto meanRead = mean.Owned().Read(), coefficientRead = coefficients.Owned().Read();
         const auto meanGhost = (_needsGhost ? mean.Ghost() : _empty).Read();
-        const auto coefficientGhost = (_needsGhost ? coefficients.Ghost() : _empty).Read();
+        const auto coefficientGhost = (_needsGhost ? coefficients.Ghost() : coefficients.Owned()).Read();
         const auto cells = _cells.Read(), basisRows = _basisRows.Read(), outputRows = _outputRows.Read();
         const auto points = _points.Read(), basis = Unstructured().basis.Read(), moments = Unstructured().moments.Read();
         const auto cellCent = Unstructured().cellCent.Read(), cellScale = Unstructured().cellScale.Read();
@@ -82,6 +82,40 @@ namespace DNDS::CFV
             EvaluateCartesian(engine, stream, mean, coefficients, output, derivative);
             return;
         }
+        SubmitUnstructured(engine, stream, mean, coefficients, output, derivative);
+    }
+    void PolynomialSamplingPlan::Evaluate(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                          const FVField &mean, const Algebra::DofField<float> &coefficients,
+                                          R::Array<real> &output, int derivative) const
+    {
+#ifdef DNDS_USE_CUDA
+        ValidateField(mean, mean.Width());
+        coefficients.Validate();
+        DNDS_check_throw_info(!IsCartesian() && Device().space == R::MemorySpace::CUDA && stream.Context().device == Device() &&
+                                  coefficients.Space().Same(_space) && coefficients.Device() == Device() &&
+                                  coefficients.Width() == mean.Width() * _modes && derivative >= 0 && derivative <= _maximumDerivative &&
+                                  output.GetDevice() == Device() && output.RowCount() == Size() && output.Layout().Width() == index(mean.Width()) &&
+                                  output.Layout().Kind() == R::RowLayoutKind::Table,
+                              "invalid FP32 polynomial sampling operands");
+        const auto check = [&](const auto &a)
+        {
+            DNDS_check_throw_info(a.Layout().Kind() == R::RowLayoutKind::Table && !output.Storage().Overlaps(a.Storage()),
+                                  "FP32 sampling requires AoS inputs distinct from output");
+        };
+        check(mean.Owned());
+        check(mean.Ghost());
+        check(coefficients.Owned());
+        check(coefficients.Ghost());
+        SubmitUnstructured(engine, stream, mean, coefficients, output, derivative);
+#else
+        DNDS_check_throw_info(false, "FP32 sampling requires CUDA");
+#endif
+    }
+    template <class T>
+    void PolynomialSamplingPlan::SubmitUnstructured(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                    const FVField &mean, const Algebra::DofField<T> &coefficients,
+                                                    R::Array<real> &output, int derivative) const
+    {
         auto geometryGuard = std::make_shared<Geom::MeshReadAccess>(Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()));
         Validate();
         // SubmitArrays' retirement record retains the captured geometry guard,
@@ -91,15 +125,16 @@ namespace DNDS::CFV
         R::SubmitArrays(engine, stream, [geometryGuard, polynomial, derivative, cachedDerivatives = _cachedDerivatives](R::ExecutionContext context, auto cells, auto basisRows, auto outputRows, auto points, auto basis, auto moments, auto cellCent, auto cellScale, auto meanOwned, auto meanGhost, auto coefficientOwned, auto coefficientGhost, auto result)
                         {
                             Detail::PolynomialSamplingView plan{cells, basisRows, outputRows, points, basis, moments, cellCent, cellScale, polynomial, cachedDerivatives};
-                            const Detail::SamplingField mean{meanOwned, meanGhost}, coefficients{coefficientOwned, coefficientGhost};
-                            if (context.device == R::Device::Host())
-                                Detail::EvaluatePolynomialSamples(plan, mean, coefficients, result, derivative);
+                            const Detail::SamplingField mean{meanOwned, meanGhost};
+                            const R::PairReadView<T, R::AccessBoundsChecks, R::UniformTableRows> coefficients{coefficientOwned, coefficientGhost};
+                            if constexpr (std::is_same_v<T, real>)
+                                if (context.device == R::Device::Host())
+                                    return Detail::EvaluatePolynomialSamples(plan, mean, coefficients, result, derivative);
 #ifdef DNDS_USE_CUDA
-                            else
-                                Detail::LaunchPolynomialSamples(context, plan, mean, coefficients, result, derivative);
+                            Detail::LaunchPolynomialSamples(context, plan, mean, coefficients, result, derivative);
 #endif
                         },
-                        R::ReadAs<R::FixedRows<1>>(_cells), R::ReadAs<R::FixedRows<1>>(_basisRows), R::ReadAs<R::FixedRows<1>>(_outputRows), R::ReadAs<R::FixedRows<3>>(_points), R::ReadAs<R::TableRows>(Unstructured().basis), R::ReadAs<R::TableRows>(Unstructured().moments), R::ReadAs<R::FixedRows<3>>(Unstructured().cellCent), R::ReadAs<R::FixedRows<1>>(Unstructured().cellScale), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? mean.Ghost() : _empty), R::ReadAs<R::UniformTableRows>(coefficients.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? coefficients.Ghost() : _empty), R::WriteAs<R::UniformTableRows>(output));
+                        R::ReadAs<R::FixedRows<1>>(_cells), R::ReadAs<R::FixedRows<1>>(_basisRows), R::ReadAs<R::FixedRows<1>>(_outputRows), R::ReadAs<R::FixedRows<3>>(_points), R::ReadAs<R::TableRows>(Unstructured().basis), R::ReadAs<R::TableRows>(Unstructured().moments), R::ReadAs<R::FixedRows<3>>(Unstructured().cellCent), R::ReadAs<R::FixedRows<1>>(Unstructured().cellScale), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? mean.Ghost() : _empty), R::ReadAs<R::UniformTableRows>(coefficients.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? coefficients.Ghost() : coefficients.Owned()), R::WriteAs<R::UniformTableRows>(output));
     }
     void PolynomialSamplingPlan::EvaluateDeviceValueGradient(const FVField &mean, const FVField &coefficients, const PolynomialSampleOutputs &outputs) const
     {

@@ -457,6 +457,51 @@ TEST_CASE("CFV split operators share eager ordering across inline and worker CPU
     }
 }
 
+TEST_CASE("LVR gradient target equals a zero-padded modal target for Jacobi and SOR")
+{
+    auto fixture = G::OverlapTest::BuildNativeFixture(mpi, true);
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(fixture.mesh);
+    for (const bool sor : {false, true})
+    {
+        C::ReconstructionSettings settings;
+        settings.maxOrder = 2;
+        settings.SORInstead = sor;
+        const auto plan = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+        constexpr I c = 5;
+        const I dim = metrics.Dimension(), modes = plan.NRecDOF();
+        auto mean = metrics.BuildField(c), input = plan.BuildCoefficients(c);
+        auto gradient = metrics.BuildField(dim * c), modal = plan.BuildCoefficients(c);
+        Fill(mean, 1.);
+        Fill(input, .013);
+        Fill(gradient, .027);
+        metrics.BindHalo(mean).Begin().Wait();
+        metrics.BindHalo(input).Begin().Wait();
+        auto boundary = plan.BuildBoundaryValues(c);
+        R::Array<double> alpha(R::RowLayout::Dense(metrics.NumCell(), 1));
+        {
+            auto g = gradient.Owned().Read();
+            auto h = metrics.CellScales().Read();
+            auto out = modal.Owned().Write();
+            auto a = alpha.Write();
+            for (I row = 0; row < metrics.NumCell(); ++row)
+            {
+                a.View()(row, 0) = (row % 3) * .5;
+                for (I j = 0; j < c * modes; ++j)
+                    out.View()(row, j) = j % modes < dim ? h.View()(row, 0) * g.View()(row, j / modes * dim + j % modes) : 0.;
+            }
+        }
+        auto expected = plan.BuildWorkspace(c), actual = plan.BuildWorkspace(c);
+        plan.DoReconstructionIterLimitedTo(mean, input, expected, boundary, modal, alpha);
+        plan.DoReconstructionIterLimitedTo(mean, input, actual, boundary, gradient, alpha);
+        Equal(expected.temporary, actual.temporary);
+        R::EagerEngine engine(1);
+        auto stream = engine.CreateCPUStream();
+        plan.SubmitReconstructionIterLimitedTo(engine, stream, mean, input, actual, boundary, gradient, alpha);
+        engine.Synchronize();
+        Equal(expected.temporary, actual.temporary);
+    }
+}
+
 TEST_CASE("Queued CPU reconstruction and WBAP retain operands through chained publications")
 {
     auto fixture = G::OverlapTest::BuildNativeFixture(mpi, true);

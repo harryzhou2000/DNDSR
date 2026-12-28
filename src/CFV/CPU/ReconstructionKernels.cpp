@@ -41,7 +41,7 @@ namespace DNDS::CFV::CPU
         const auto nextMatrices = Algebra::MakeEigenRowMatrices(next, n, nv);
         const auto currentMatrices = Algebra::MakeEigenRowMatrices(current, n, nv);
         std::optional<decltype(Algebra::MakeEigenRowMatrices(current, n, nv))> targetMatrices;
-        if (view.limited)
+        if (view.limited && targetValues.Width() == n * nv)
             targetMatrices.emplace(Algebra::MakeEigenRowMatrices(targetValues, n, nv));
         const R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows> nextRead{
             next.data, next.offsets, next.rows, next.width, next.stride, next.sizes, next.kind, next.device};
@@ -58,7 +58,17 @@ namespace DNDS::CFV::CPU
             const real alphaCell = view.limited ? penalty(iCell, 0) : 0;
             const real scale = relax * (1 - alphaCell);
             if (alphaCell > 0)
-                output.noalias() += (relax * alphaCell) * (*targetMatrices)[iCell];
+            {
+                if (targetMatrices)
+                    output.noalias() += (relax * alphaCell) * (*targetMatrices)[iCell];
+                else
+                {
+                    const index dim = targetValues.Width() / nv;
+                    for (index c = 0; c < nv; ++c)
+                        for (index d = 0; d < dim; ++d)
+                            output(d, c) += (relax * alphaCell) * (targetValues(iCell, c * dim + d) * view.targetScale(iCell, 0));
+                }
+            }
             if (scale == 0)
                 return;
             Math::SmallMatrix rawRight;

@@ -10,7 +10,9 @@ namespace DNDS::CFV::Detail::CartesianFixed
     /// from the same placed publication as the ordinary sweep descriptor.
     struct Operands
     {
-        const real *mean, *ghostMean, *input, *ghostInput, *target, *alpha;
+        const real *mean, *ghostMean, *input, *ghostInput, *alpha;
+        Runtime::ArrayView<const real> target;
+        Geom::Cartesian::CartesianMeshKernelView<3> mesh;
         real *output;
         const real *matrices, *sources;
         const Geom::TreeOverset::ActiveFaceIncidence *faces;
@@ -23,8 +25,8 @@ namespace DNDS::CFV::Detail::CartesianFixed
 
         explicit Operands(const CartesianReconstructionKernelView<3> &v)
             : mean(v.mean.owned.data), ghostMean(v.mean.ghost.data), input(v.coefficients.owned.data),
-              ghostInput(v.coefficients.ghost.data), target(v.limited ? v.target.data : nullptr),
-              alpha(v.limited ? v.alpha.data : nullptr), output(v.output.data), matrices(v.sweep.matrices.data),
+              ghostInput(v.coefficients.ghost.data), alpha(v.limited ? v.alpha.data : nullptr),
+              target(v.target), mesh(v.geometry.mesh), output(v.output.data), matrices(v.sweep.matrices.data),
               sources(v.sweep.sources.data), faces(v.geometry.activeFaces.faces.data),
               offsets(v.geometry.activeFaces.faces.offsets), selection(v.all ? nullptr : v.selected.data),
               routes(v.sweep.routes), uniform(v.regular), owned(v.mean.owned.rows), count(v.count),
@@ -121,7 +123,7 @@ namespace DNDS::CFV::Detail::CartesianFixed
                 real value = MMA ? (1 - a.relaxation) * old + scale * rhs[t]
                                  : scale * rhs[t] + (1 - a.relaxation) * old;
                 if (penalty > 0)
-                    value += a.relaxation * penalty * a.target[pos];
+                    value += a.relaxation * penalty * CartesianTarget(a.mesh, a.target, cell, c * M + i, M, C);
                 if (!isfinite(value))
                     atomicExch(status, 1);
                 a.output[pos] = value;

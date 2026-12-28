@@ -63,14 +63,14 @@ namespace DNDS::Cauchy
         domain._execution.Synchronize();
         std::optional<EquationDofs> reconstruction, previous;
         std::optional<Runtime::Array<real>> limitedVR;
-        if (includeReconstruction && (!domain._state.restoreReconstruction || domain._state.reconstructionBackup) &&
+        if (includeReconstruction && (!domain._state.restoreReconstruction || domain._state.reconstructionBackup || domain._state.packedBackup) &&
             domain._problem.finiteVolume.PolynomialReconstruction())
         {
-            const auto &accepted = domain._state.restoreReconstruction
-                                       ? *domain._state.reconstructionBackup
-                                       : domain._problem.finiteVolume
-                                             .ReconstructionGuess(
-                                                 *domain._state.reconstruction);
+            const auto accepted = domain._state.restoreReconstruction && domain._state.reconstructionBackup
+                                      ? *domain._state.reconstructionBackup
+                                      : domain._problem.finiteVolume
+                                            .ExportReconstruction(*domain._state.reconstruction, false,
+                                                                  domain._state.restoreReconstruction ? &*domain._state.packedBackup : nullptr);
             reconstruction.emplace(accepted.NumericAlias());
             if (domain._state.restoreReconstruction)
             {

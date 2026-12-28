@@ -14,6 +14,16 @@ the allocation base independently. These settings may increase capacity without
 changing the logical block dimensions. Matrix actions must use the matching
 layout-aware view. Compact AoS retains the static CPU map path.
 
+For compressible Jacobi, set `implicit.jacobianAction` to `directEvaluated`,
+`implicit.diagonal` to `block` and `implicit.linear.method` to `jacobi`.
+The thread mapping on CUDA and the CPU row action differentiate the frozen
+face flux along each neighbor increment. The diagonal stays explicit. This
+retains adjacency, means and wave data but allocates no off-diagonal block
+values. For the five-variable Roe option the common wave speed acts on the
+whole increment, with corrections for the two acoustic waves. For coupled
+domains choose `linearCoupling: "perDomain"`. The combined `rankLocal`
+solver and AmgX require assembled blocks.
+
 The single-device AmgX adapter requires native compact row-major AoS diagonal
 and off-diagonal blocks and native int32 CSR indices. The inverse layout is
 independent. Incompatible storage is rejected; DNDS does not repack the matrix.
@@ -47,10 +57,12 @@ blocks directly into registers. The raw inverse consumes the accumulated
 cell right-hand side from shared memory. See the [A100 routing
 table](../dev/cauchy_a100_kernel_defaults.md).
 
-LVR supplies one frozen owned target of width C × M and one coefficient
-`alpha` per cell. The target uses the same modal ordering as the input.
-The sweep blends the unconstrained Jacobi result with this target before
-relaxation. Target preparation can exchange halo values independently.
+Cauchy LVR passes the already limited physical P1 gradient and one coefficient
+`alpha` per cell. Each P2/P3 sweep converts only the linear modes, using the
+cell scale on unstructured meshes or the root axes and half the cell side on
+Cartesian meshes. Higher target modes are zero. CFV also accepts an explicit
+modal target of width C × M. For P1 both widths coincide and the argument
+retains its original modal meaning.
 
 Historical pipelines and precision experiments require
 `DNDS_CFV_CUDA_ENABLE_V1_KERNELS=ON`. Their explicit selectors retain
@@ -79,6 +91,29 @@ and CPU raw update arithmetic remain FP64. The host Cauchy relaxation path
 publishes each selected matrix directly in FP32, without retaining an FP64
 copy. CUDA general FP64 and eligible V2 presets load packed values directly.
 The inverse precision applies to both full and triangular inverse storage.
+
+`execution.vrCoefficientStorage` defaults to `fp64`. For compact CUDA
+P2/P3 unstructured Jacobi, `fp32` selects native float arrays for the
+warm polynomial, the next Jacobi iterate, both owned and ghost coefficients,
+the finalized polynomial and optional exact rollback. Select raw storage,
+`faceCoupling: true`, both matrix precisions `fp32` and `inverseTriangle: false`.
+Use `auto` or a V2 kernel with 4–7 coupled components and LVR or no modal
+limiter. These fields use compact AoS even for a tiled state input.
+
+Both sweeps and their commits read and write FP32 directly. The V2 SIMT
+and MMA kernels accumulate in FP64. Boundary traces, fluxes, polynomial
+donor samples and convergence sums promote values as they read them.
+Positivity checks resample the actual rounded polynomial. A nonfinite
+iterate prevents commit. Means, gradients and the LVR target stay FP64.
+
+The next iterate holds owned rows only. A separate finalized field exists
+only when filtering or an overlay requires it. For `C` components and `M`
+modes a field costs `4*C*M` bytes per row, including each exchanged ghost.
+The legacy checkpoint format is unchanged. Explicit reconstruction export
+widens owned values into a temporary FP64 interchange field. Restore checks
+FP32 range before publishing the narrowed coefficients. Use
+`ExportReconstruction` for a snapshot with either storage policy. The
+borrowed EquationDofs accessors require FP64 storage.
 
 TF32 has a separately looser accuracy budget;
 it is not an ordinary-FP32 alias. The general FP32/TF32 policies remain

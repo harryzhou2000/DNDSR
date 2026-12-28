@@ -71,15 +71,14 @@ namespace DNDS::Cauchy::CUDA::Detail
                         {
                             if constexpr (modes > 0)
                             {
-                                const auto coeff = CompactSourceRows<Components * Modes>(request.coefficients)[iCell];
                                 point.values[j] = means(iCell, j);
                                 for (int m = 0; m < modes; ++m)
-                                    point.values[j] += basis[0][m] * coeff[j * modes + m];
+                                    point.values[j] += basis[0][m] * request.coefficients(iCell, j * modes + m);
                                 for (int d = 0; d < D; ++d)
                                 {
                                     real derivative = 0;
                                     for (int m = 0; m < modes; ++m)
-                                        derivative += basis[1 + d][m] * coeff[j * modes + m];
+                                        derivative += basis[1 + d][m] * request.coefficients(iCell, j * modes + m);
                                     point.gradients[j][d] = derivative;
                                 }
                                 continue;

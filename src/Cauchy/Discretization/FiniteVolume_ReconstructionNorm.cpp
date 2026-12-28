@@ -26,11 +26,26 @@ namespace DNDS::Cauchy
             norm->global = workspace.owner->reductions.Bind(norm->result, norm->result, R::Reduction::Sum);
     }
     void FiniteVolume::Workspace::SubmitReconstructionNorm(
-        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &current)
+        R::EagerEngine &engine, const R::ExecutionStream &stream, const ReconstructionState &reconstruction)
     {
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() &&
-                                  current.Device() == owner->metrics.Device() && current.PhysicalFieldNumber() == index(fields.size()),
+                                  reconstruction.owner == owner,
                               "reconstruction norm stream, placement or grouping differs");
+#ifdef DNDS_USE_CUDA
+        if (fields.size() == 1 && fields.front().packedVR)
+        {
+            auto geometry = std::make_shared<CFV::FiniteVolumeRead>(owner->metrics.AcquireRead(stream.Context()));
+            R::SubmitArrays(engine, stream, [geometry](R::ExecutionContext context, auto old, auto next, auto partial, auto result)
+                            { geometry->VisitCells([&](const auto &cells)
+                                                   {
+                                  if constexpr (std::is_same_v<std::decay_t<decltype(cells)>, CFV::StoredFiniteVolumeCellView>)
+                                      CUDA::ReconstructionUpdateNorm(context, cells, old, next, partial, result);
+                                  else
+                                      DNDS_check_throw_info(false, "packed VR norm requires unstructured metrics"); }); }, R::ReadAs<R::UniformTableRows>(reconstruction.packedWarm->Owned()), R::ReadAs<R::UniformTableRows>(fields.front().packedVR->next), R::WriteAs<R::FixedRows<2>>(reconstructionNorm->partial), R::WriteAs<R::FixedRows<2>>(reconstructionNorm->result));
+            return;
+        }
+#endif
+        const auto &current = reconstruction.WarmValues();
         std::vector<R::ArrayOperand<real, false, R::UniformTableRows>> reads;
         for (index iField = 0; iField < current.PhysicalFieldNumber(); ++iField)
         {

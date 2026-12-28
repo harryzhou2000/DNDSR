@@ -23,10 +23,13 @@ namespace DNDS::CFV
     {
         FVField mean;
         std::optional<FVField> reconstructed;
+        std::optional<Algebra::DofField<float>> packed;
         DonorReconstruction kind = DonorReconstruction::Constant;
         explicit DonorInputs(const FVField &u) : mean(u) {}
         DonorInputs(const FVField &u, const FVField &rec)
             : mean(u), reconstructed(rec), kind(DonorReconstruction::Variational) {}
+        DonorInputs(const FVField &u, const Algebra::DofField<float> &rec)
+            : mean(u), packed(rec), kind(DonorReconstruction::Variational) {}
         static DonorInputs Gradient(const FVField &u, const FVField &gradient)
         {
             DonorInputs result(u);

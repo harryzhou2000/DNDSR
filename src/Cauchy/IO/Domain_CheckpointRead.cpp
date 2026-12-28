@@ -395,7 +395,7 @@ namespace DNDS::Cauchy
             if (!fv.PolynomialReconstruction())
                 return false;
             auto &guess = checkpoint->equationGuess.emplace(
-                EquationDofOperations::NewVector(fv.ReconstructionGuess(*state.reconstruction)));
+                fv.NewReconstructionBuffer(*state.reconstruction));
             if (fv.LimitedVRHistory(*state.reconstruction) && !limitedVRHistory)
                 return false;
             if (version >= 4 && metadata.value("reconstruction", Json()) != fv.ReconstructionMetadata())

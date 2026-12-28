@@ -128,15 +128,17 @@ namespace DNDS::Cauchy::Bindings
         },
                  py::arg("state"), py::arg("residual"), py::arg("workspace"), py::arg("engine"), py::arg("stream"),
                  py::arg("time") = 0, py::call_guard<py::gil_scoped_release>(), Collective)
-            .def("reconstruction_guess",
-                 [](const FiniteVolumeOperators &op, const Workspace &w)
+            .def(
+                "reconstruction_guess",
+                [](const FiniteVolumeOperators &op, const Workspace &w)
         {
-            return op.fv.ReconstructionGuess(*w.reconstruction);
-        }, py::arg("workspace"), "Shared unlimited coefficient fields. Do not write during workspace/transfer use.")
+            return op.fv.ExportReconstruction(*w.reconstruction);
+        }, py::arg("workspace"),
+                "Unlimited fields. FP32 storage exports a detached FP64 snapshot. Do not write shared fields during workspace/transfer use.")
             .def("flux_reconstruction",
                  [](const FiniteVolumeOperators &op, const Workspace &w)
         {
-            return op.fv.FluxReconstruction(*w.reconstruction, *w.value);
+            return op.fv.ExportReconstruction(*w.reconstruction, true);
         }, py::arg("workspace"))
             .def(
                 "reset_reconstruction",

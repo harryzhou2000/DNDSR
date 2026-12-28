@@ -6,8 +6,8 @@
 namespace DNDS::CFV::Detail
 {
     namespace R = Runtime;
-    template <bool Cached>
-    __global__ void SamplePolynomial(PolynomialSamplingView plan, SamplingField mean, SamplingField coefficients,
+    template <bool Cached, class Field>
+    __global__ void SamplePolynomial(PolynomialSamplingView plan, SamplingField mean, Field coefficients,
                                      SamplingOutput output, int derivative)
     {
         const int modes = plan.polynomial.size - 1;
@@ -32,7 +32,8 @@ namespace DNDS::CFV::Detail
                 for (int mode = 0; mode < modes; ++mode)
                     basis[mode] = plan.polynomial.ReconstructionDerivative(derivative, mode, evaluation, plan.moments, iCell);
             }
-            const auto meanRow = mean[iCell], coefficientRow = coefficients[iCell];
+            const auto meanRow = mean[iCell];
+            const auto coefficientRow = coefficients[iCell];
             const auto result = output[iOutput];
             for (index component = 0; component < result.size(); ++component)
             {
@@ -43,8 +44,9 @@ namespace DNDS::CFV::Detail
             }
         }
     }
+    template <class Field>
     void LaunchPolynomialSamples(R::ExecutionContext context, PolynomialSamplingView plan,
-                                 SamplingField mean, SamplingField coefficients, SamplingOutput output, int derivative)
+                                 SamplingField mean, Field coefficients, SamplingOutput output, int derivative)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA polynomial sampling requires a CUDA stream");
         R::ValidateViewDevices(context.device, plan, mean, coefficients, output);
@@ -64,4 +66,7 @@ namespace DNDS::CFV::Detail
             SamplePolynomial<false><<<blocks, 128, 0, stream>>>(plan, mean, coefficients, output, derivative);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA polynomial sampling launch failed");
     }
+    using PackedSamples = R::PairReadView<float, R::AccessBoundsChecks, R::UniformTableRows>;
+    template void LaunchPolynomialSamples(R::ExecutionContext, PolynomialSamplingView, SamplingField, SamplingField, SamplingOutput, int);
+    template void LaunchPolynomialSamples(R::ExecutionContext, PolynomialSamplingView, SamplingField, PackedSamples, SamplingOutput, int);
 }

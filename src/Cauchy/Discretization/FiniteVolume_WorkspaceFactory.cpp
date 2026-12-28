@@ -179,10 +179,19 @@ namespace DNDS::Cauchy
                 {
                     DNDS_check_throw_info(!halo.channel.empty(), "empty spatial halo channel");
                     const auto &metrics = halo.plan.Metrics();
-                    metrics.ValidateField(halo.field, halo.field.Width());
+
                     auto options = halo.plan._data->HaloTransferOptions(halo.channel);
                     const auto transport = options.provider ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
-                    requests[k].emplace_back(metrics.HaloRoute(), halo.field.Owned(), halo.field.Ghost(), transport, std::move(options));
+                    std::visit([&](auto ref)
+                    {
+                        auto &field = ref.get();
+                        if constexpr (std::is_same_v<std::decay_t<decltype(field)>, CFV::FVField>)
+                            metrics.ValidateField(field, field.Width());
+                        else
+                            DNDS_check_throw_info(field.Space().Same(metrics.Space()) && field.Device() == metrics.Device(),
+                                                  "packed reconstruction halo differs from FV partition");
+                        requests[k].emplace_back(metrics.HaloRoute(), field.Owned(), field.Ghost(), transport, std::move(options));
+                    }, halo.field);
                 }
                 if (!walls || !walls->inputs.at(k)) continue;
                 const auto &input = *walls->inputs.at(k);
@@ -362,6 +371,8 @@ namespace DNDS::Cauchy
                     for(index f=0;f<state.PhysicalFieldNumber();++f)
                     {
                         fields.push_back({plan,state.PhysicalField(f),"cauchy-mean"});
+                        if(rec->packedWarm) fields.push_back({plan,*rec->packedWarm,"cauchy-warm32"});
+                        if(rec->packedFlux) fields.push_back({plan,*rec->packedFlux,"cauchy-finalized32"});
                         if(rec->coefficients) fields.push_back({plan,rec->coefficients->PhysicalField(f),"cauchy-warm"});
                         if(rec->fluxCoefficients) fields.push_back({plan,rec->fluxCoefficients->PhysicalField(f),"cauchy-finalized"});
                     }
@@ -422,8 +433,8 @@ namespace DNDS::Cauchy
                     {
                         rec->meanHalo.emplace_back(Algebra::DofHalo<>::FromPrepared(
                             state.PhysicalField(f),route,std::move(slot.at(cursor++))));
-                        if(rec->coefficients) rec->coefficientHalo.emplace_back(std::move(slot.at(cursor++)));
-                        if(rec->fluxCoefficients) rec->fluxHalo.emplace_back(std::move(slot.at(cursor++)));
+                        if(rec->coefficients || rec->packedWarm) rec->coefficientHalo.emplace_back(std::move(slot.at(cursor++)));
+                        if(rec->fluxCoefficients || rec->packedFlux) rec->fluxHalo.emplace_back(std::move(slot.at(cursor++)));
                     }
                 slot.erase(slot.begin(),slot.begin()+cursor);
                 if(out.workspace) InstallWorkspaceHalos(*out.workspace,std::move(slot));

@@ -14,7 +14,7 @@ namespace DNDS::CFV::Detail::V2
     template <int W>
     using Pair = R::PairReadView<real, R::AccessBoundsChecks, Compact<W>>;
 
-    template <int M, int C, class Storage>
+    template <int M, int C, class Storage, class Coefficient = real>
     struct Sweep
     {
         Rows<const LocalIndex, 1> offsets;
@@ -28,17 +28,17 @@ namespace DNDS::CFV::Detail::V2
         Rows<const float, M * M> packedInverse;
         Rows<const real, M> affine, injection;
         Pair<C> mean;
-        Pair<C * M> input;
+        R::PairReadView<Coefficient, R::AccessBoundsChecks, Compact<C * M>> input;
         Rows<const real, C> boundary;
-        Rows<real, C * M> output;
-        Rows<const real, C * M> target;
+        Rows<Coefficient, C * M> output;
+        SweepTarget target;
         Rows<const real, 1> alpha;
         Rows<const int, 1> status;
         LocalRowSelection selection;
         real relax;
         bool rotated, faceCoupling;
 
-        Sweep(const StagedSweepArguments &a, R::ArrayView<const Storage> coupling)
+        Sweep(const SweepArgumentsT<Coefficient> &a, R::ArrayView<const Storage> coupling)
             : offsets(R::ProjectKernelView<Compact<1>>(a.plan.offsets)),
               neighbors(R::ProjectKernelView<Compact<1>>(a.plan.neighbors)),
               faces(R::ProjectKernelView<Compact<1>>(a.plan.faces)),
@@ -54,9 +54,11 @@ namespace DNDS::CFV::Detail::V2
               injection(R::ProjectKernelView<Compact<M>>(a.plan.boundaryInjection)),
               mean(R::ProjectKernelPair<Compact<C>>(a.mean)), input(R::ProjectKernelPair<Compact<C * M>>(a.input)),
               boundary(R::ProjectKernelView<Compact<C>>(a.boundary)), output(R::ProjectKernelView<Compact<C * M>>(a.output)),
-              target(R::ProjectKernelView<Compact<C * M>>(a.target)), alpha(R::ProjectKernelView<Compact<1>>(a.alpha)),
+              target(a.plan.Target(a.target, C)), alpha(R::ProjectKernelView<Compact<1>>(a.alpha)),
               status(R::ProjectKernelView<Compact<1>>(a.status)), selection(a.selection), relax(a.plan.relax),
               rotated(a.plan.rotated), faceCoupling(a.plan.faceCoupling) {}
+
+        __device__ bool UsesFaceB() const { return std::is_same_v<Coefficient, float> || faceCoupling; }
 
         template <int Stride, class Row>
         __device__ real Oriented(Row field, index entry, int component, int mode) const
@@ -131,8 +133,8 @@ namespace DNDS::CFV::Detail::V2
                     if (diagonal)
                         continue;
                     const auto x = a.input[other];
-                    const auto block = a.matrix[a.faceCoupling ? a.faces(entry, 0) : entry];
-                    const bool transpose = a.faceCoupling && a.side(entry, 0);
+                    const auto block = a.matrix[a.UsesFaceB() ? a.faces(entry, 0) : entry];
+                    const bool transpose = a.UsesFaceB() && a.side(entry, 0);
 #pragma unroll
                     for (int k = 0; k < M; ++k)
                         sum[t] = fma(real(block[transpose ? m * M + k : k * M + m]), a.template Oriented<M>(x, entry, c, k), sum[t]);
@@ -179,8 +181,8 @@ namespace DNDS::CFV::Detail::V2
 
     /// One warp per cell. FP64 MMA uses m8n8k4 fragments; missing rows and
     /// components of the last fragment contribute zero.
-    template <int M, int C, bool Raw, class Storage, bool Limited, bool MMA>
-    __global__ void WarpJacobi(const __grid_constant__ Sweep<M, C, Storage> a)
+    template <int M, int C, bool Raw, class Storage, bool Limited, bool MMA, class Coefficient>
+    __global__ void WarpJacobi(const __grid_constant__ Sweep<M, C, Storage, Coefficient> a)
     {
         static_assert(M == 5 || M == 9 || M == 19);
         constexpr int Team = 32;
@@ -226,12 +228,13 @@ namespace DNDS::CFV::Detail::V2
                             const index next = a.neighbors(e + 1, 0);
                             if (next != UnInitIndex && next != cell)
                             {
-                                const auto matrix = a.matrix[a.faceCoupling ? a.faces(e + 1, 0) : e + 1];
+                                const auto matrix = a.matrix[a.UsesFaceB() ? a.faces(e + 1, 0) : e + 1];
                                 const int elem = lane * (128 / sizeof(Storage));
                                 if (elem < M * M)
                                     asm volatile("prefetch.global.L2 [%0];" ::"l"(&matrix[elem]));
-                                if (lane * 16 < W)
-                                    asm volatile("prefetch.global.L2 [%0];" ::"l"(&a.input[next][lane * 16]));
+                                const int coefficient = lane * (128 / sizeof(Coefficient));
+                                if (coefficient < W)
+                                    asm volatile("prefetch.global.L2 [%0];" ::"l"(&a.input[next][coefficient]));
                             }
                         }
                     if (other == UnInitIndex)
@@ -257,8 +260,8 @@ namespace DNDS::CFV::Detail::V2
                     if (Raw && other == cell && !(a.rotated && a.rotationActive(e, 0)))
                         continue;
                     const auto x = a.input[other];
-                    const auto b = a.matrix[a.faceCoupling ? a.faces(e, 0) : e];
-                    const bool transpose = a.faceCoupling && a.side(e, 0);
+                    const auto b = a.matrix[a.UsesFaceB() ? a.faces(e, 0) : e];
+                    const bool transpose = a.UsesFaceB() && a.side(e, 0);
                     if constexpr (MMA)
                     {
 #pragma unroll
@@ -333,7 +336,9 @@ namespace DNDS::CFV::Detail::V2
                                 }
                         }
                     };
-                    if (a.packedInverse.data)
+                    if constexpr (std::is_same_v<Coefficient, float>)
+                        solve(a.packedInverse);
+                    else if (a.packedInverse.data)
                         solve(a.packedInverse);
                     else
                         solve(a.inverse);
@@ -356,14 +361,14 @@ namespace DNDS::CFV::Detail::V2
         }
     }
 
-    template <int M, int C, bool Raw, bool Limited, bool MMA, class Storage>
-    ReconstructionSweepResources Launch(const StagedSweepArguments &a, R::ArrayView<const Storage> matrix, int threads)
+    template <int M, int C, bool Raw, bool Limited, bool MMA, class Storage, class Coefficient>
+    ReconstructionSweepResources Launch(const SweepArgumentsT<Coefficient> &a, R::ArrayView<const Storage> matrix, int threads)
     {
         constexpr int team = M <= 3 ? 8 : 32;
         const index wide = (a.selection.RowCount() + threads / team - 1) / (threads / team);
         const int grid = int(std::min<index>(a.options.gridBlocks ? a.options.gridBlocks : 2147483647, wide));
         const size_t bytes = Raw ? size_t(threads / team) * M * C * sizeof(real) : 0;
-        using Args = Sweep<M, C, Storage>;
+        using Args = Sweep<M, C, Storage, Coefficient>;
         R::CheckKernelArgumentBudget<Args>();
         Args args(a, matrix);
         ReconstructionSweepResources res{index(bytes), 0, 0, grid, threads};
@@ -372,7 +377,7 @@ namespace DNDS::CFV::Detail::V2
             if constexpr (M <= 3)
                 return SmallJacobi<M, C, Raw, Storage>;
             else
-                return WarpJacobi<M, C, Raw, Storage, Limited, MMA>;
+                return WarpJacobi<M, C, Raw, Storage, Limited, MMA, Coefficient>;
         }();
         if (a.execute)
         {
@@ -391,18 +396,21 @@ namespace DNDS::CFV::Detail::V2
         return res;
     }
 
-    template <int M, int C, bool Limited, bool MMA>
-    ReconstructionSweepResources StorageRoute(const StagedSweepArguments &a, int threads)
+    template <int M, int C, bool Limited, bool MMA, class Coefficient>
+    ReconstructionSweepResources StorageRoute(const SweepArgumentsT<Coefficient> &a, int threads)
     {
-        if (a.plan.packedRawB)
+        if constexpr (std::is_same_v<Coefficient, float>)
             return Launch<M, C, true, Limited, MMA>(a, a.plan.rawMatrixB32, threads);
-        if (a.plan.raw)
+        else if (a.plan.packedRawB)
+            return Launch<M, C, true, Limited, MMA>(a, a.plan.rawMatrixB32, threads);
+        else if (a.plan.raw)
             return Launch<M, C, true, Limited, MMA>(a, a.plan.matrixAInvB, threads);
-        return Launch<M, C, false, Limited, MMA>(a, a.plan.matrixAInvB, threads);
+        else
+            return Launch<M, C, false, Limited, MMA>(a, a.plan.matrixAInvB, threads);
     }
 
-    template <int M, int C>
-    ReconstructionSweepResources Shape(const StagedSweepArguments &a, bool mma, int threads)
+    template <int M, int C, class Coefficient>
+    ReconstructionSweepResources Shape(const SweepArgumentsT<Coefficient> &a, bool mma, int threads)
     {
         if constexpr (M > 3)
         {

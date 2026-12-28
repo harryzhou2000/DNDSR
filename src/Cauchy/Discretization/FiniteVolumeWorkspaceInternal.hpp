@@ -57,6 +57,7 @@ namespace DNDS::Cauchy
         struct Field
         {
             std::optional<CFV::ReconstructionWorkspace> reconstruction;
+            std::optional<CFV::PackedReconstructionWorkspace> packedVR;
             std::optional<CFV::ReconstructionAMGWorkspace> reconstructionAMG;
             std::optional<CFV::ReconstructionBoundaryValues> reconstructionBoundary;
             Runtime::Array<real> boundaryValues;
@@ -147,6 +148,19 @@ namespace DNDS::Cauchy
         /// orchestration call and cleared on every exit; the workspace never
         /// becomes the durable coefficient owner.
         std::optional<EquationDofs> activeCoefficients, activeFluxCoefficients;
+        const ReconstructionState *activePacked = nullptr;
+        struct PackedPublication
+        {
+            ReconstructionState::PackedVersion warm, final, warmHalo, finalHalo;
+            explicit PackedPublication(const ReconstructionState &r)
+                : warm(r.packedWarm->Owned()), final(r.PackedFinal().Owned()), warmHalo(r.packedWarm->Ghost()), finalHalo(r.PackedFinal().Ghost()) {}
+            bool Current(const ReconstructionState &r) const
+            {
+                return r.packedWarm && r.FinalizedCurrent() && warm.Current(r.packedWarm->Owned()) && final.Current(r.PackedFinal().Owned()) &&
+                       warmHalo.Current(r.packedWarm->Ghost()) && finalHalo.Current(r.PackedFinal().Ghost());
+            }
+        };
+        std::optional<PackedPublication> rhsPacked;
         // Accepted direct-FV physical gradients, separate from source sampling.
         // WBAP/PP consume their explicit polynomial projection; the direct RHS
         // reads only these physical gradients and never evaluates a Taylor basis.
@@ -373,8 +387,10 @@ namespace DNDS::Cauchy
         public:
             ActiveReconstruction(Workspace &work, const ReconstructionState &state) : _work(&work)
             {
-                DNDS_check_throw_info(!work.activeCoefficients && !work.activeFluxCoefficients,
+                DNDS_check_throw_info(!work.activePacked && !work.activeCoefficients && !work.activeFluxCoefficients,
                                       "workspace already has an active reconstruction binding");
+                if (state.packedWarm)
+                    work.activePacked = &state;
                 if (state.coefficients)
                 {
                     work.activeCoefficients.emplace(state.WarmValues());
@@ -388,6 +404,7 @@ namespace DNDS::Cauchy
             {
                 if (_work)
                 {
+                    _work->activePacked = nullptr;
                     _work->activeCoefficients.reset();
                     _work->activeFluxCoefficients.reset();
                 }
@@ -484,7 +501,7 @@ namespace DNDS::Cauchy
         /// reusable device reduction. Observe only at a requested stopping
         /// interval; the global reduction remains outside the async segment.
         void PrepareReconstructionNorm();
-        void SubmitReconstructionNorm(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &current);
+        void SubmitReconstructionNorm(R::EagerEngine &, const R::ExecutionStream &, const ReconstructionState &reconstruction);
         std::array<real, 2> ReadReconstructionNorm() const;
         void SubmitDeviceGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, bool inPlace, CFV::ReconstructionRegion);
         void SubmitDeviceGradientPositivity(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);

@@ -59,6 +59,7 @@ namespace DNDS::Cauchy
         /// Bound after placement by the setup controller, or restored by migration.
         std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction;
         std::optional<EquationDofs> reconstructionBackup;
+        std::optional<Runtime::Array<float>> packedBackup;
         std::optional<Runtime::Array<real>> limitedVRBackup;
         std::unique_ptr<EquationTimeStepper> timeStepper;
         std::shared_ptr<NonlinearSolveState> coupledNonlinear = std::make_shared<NonlinearSolveState>();

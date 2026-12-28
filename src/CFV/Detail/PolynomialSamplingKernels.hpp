@@ -50,8 +50,9 @@ namespace DNDS::CFV::Detail
                                    SamplingOutput output, int derivative);
     /// CUDA host launcher: validates residency and parameter budget once, then
     /// enqueues cached/direct specialized kernels on the supplied stream.
+    template <class Field>
     void LaunchPolynomialSamples(Runtime::ExecutionContext context, PolynomialSamplingView plan,
-                                 SamplingField mean, SamplingField coefficients, SamplingOutput output, int derivative);
+                                 SamplingField mean, Field coefficients, SamplingOutput output, int derivative);
     /// Optional bounded CPU value kernel. All views borrow enclosing host
     /// leases; tables have unit component stride and may have row padding.
     /// Returns false for an unsupported width/mode count without writing.

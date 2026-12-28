@@ -29,6 +29,8 @@ namespace DNDS::Cauchy
         const auto &mean = _means.PhysicalField(field);
         if (_kind == Kind::Gradient)
             return CFV::DonorInputs::Gradient(mean, _gradients.at(field));
+        if (_kind == Kind::Variational && _packed)
+            return CFV::DonorInputs(mean, *_packed);
         if (_kind == Kind::Variational)
             return CFV::DonorInputs(mean, _coefficients->PhysicalField(field));
         return CFV::DonorInputs(mean);

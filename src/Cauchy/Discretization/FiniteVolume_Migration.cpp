@@ -392,12 +392,16 @@ namespace DNDS::Cauchy
                                                      const ReconstructionState &source, CFV::DerivedDataTransfer &transfer) const
     {
         DNDS_check_throw_info(destination.owner == _data && bool(destination.coefficients) == bool(source.coefficients) &&
-                                  destination.distinctFinalized == source.distinctFinalized &&
+                                  bool(destination.packedWarm) == bool(source.packedWarm) && destination.distinctFinalized == source.distinctFinalized &&
                                   bool(destination.limitedVRHistory) == bool(source.limitedVRHistory),
                               "reconstruction migration changed representation");
         if (source.coefficients)
             fields.Add(slot, *this, transfer, *destination.coefficients, *source.coefficients);
-        if (source.distinctFinalized && source.FinalizedCurrent())
+        if (source.packedWarm)
+            fields.Add(slot, *this, transfer, *destination.packedWarm, *source.packedWarm, "warm32");
+        if (source.packedFlux && source.FinalizedCurrent())
+            fields.Add(slot, *this, transfer, *destination.packedFlux, *source.packedFlux, "finalized32");
+        if (source.fluxCoefficients && source.FinalizedCurrent())
             fields.Add(slot, *this, transfer, *destination.fluxCoefficients, *source.fluxCoefficients);
         if (source.limitedVRHistory)
             fields.Add(slot, *this, transfer, *destination.limitedVRHistory, *source.limitedVRHistory, "Cauchy/LVR/history");
@@ -410,6 +414,8 @@ namespace DNDS::Cauchy
             destination.PublishFinalized();
         else
         {
+            destination.warmVersion.reset();
+            destination.fluxVersion.reset();
             destination.finalizedFrom.reset();
             destination.finalizedPublication.reset();
         }

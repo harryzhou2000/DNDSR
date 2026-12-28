@@ -83,8 +83,6 @@ namespace DNDS::Cauchy
 #endif
                                                              }); }, R::ReadWriteAs<R::UniformTableRows>(array));
             };
-            for (auto &target : targetCoefficients)
-                clear(target.Owned());
             clear(seeds.Owned());
             clear(temporary.Owned());
             // alpha is already initialized to zero by the workspace constructor.
@@ -140,7 +138,6 @@ namespace DNDS::Cauchy
         const auto placement = p.data.metrics.Device();
         const bool cuda = placement != R::Device::Host();
         const auto &metrics = p.metrics;
-        const auto &gradients = p.gradients;
         const auto gateWidth = p.seedSettings.GateWidth();
         const auto flow = state.LocateBlock("flow");
         const auto &mean = state.PhysicalField(flow.physicalField);
@@ -166,9 +163,6 @@ namespace DNDS::Cauchy
         };
         fill(false);
         fill(true);
-        for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
-            data.gradient.ConvertToCoefficients(p.compute, gradients[field], *data.reconstruction, targetCoefficients[field]);
-
         const index faceCount = data.stencil.stencilFaces.RowCount();
         if (!cuda && !cpuSensors)
         {

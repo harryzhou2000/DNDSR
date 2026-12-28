@@ -126,6 +126,7 @@ namespace DNDS::Cauchy
         /// coefficients in FP64; only already-inverted sweep maps/products
         /// change precision. CPU and existing solver defaults remain FP64.
         std::string reconstructionKernel = "auto";
+        std::string vrCoefficientStorage = "fp64";
         // Stage-once scan launch settings belong to numerics.cfv.cudaSweep;
         // Cauchy selects the operator policy and never launches a CFV kernel.
         KernelExecutionSettings kernels;
@@ -152,6 +153,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(transferPreflight, "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective");
             DNDS_FIELD(hostThreads, "CPU worker count; zero means inline execution");
             DNDS_FIELD(communicationExecution, "MPI payload execution: caller (default) or worker (CPU Direct/HostPacked, requires MPI_THREAD_MULTIPLE)");
+            DNDS_FIELD(vrCoefficientStorage, "fp64 or fp32 storage for VR warm, Jacobi, finalized and halo coefficients. FP32 requires CUDA V2, raw FP32 face B and full FP32 inverse.");
             DNDS_FIELD(reconstructionKernel, "auto uses fp64V2 for coupled AoS variational relaxation on GPUs sharing the A100 preset (RTX 30/40/50 series, A100/A800, H100/H200/H20, B200/B300). fp64V2SIMT and fp64V2MMA require a supported compact shape. fp64 uses general FP64 arithmetic. Historical pipeline and comparison selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS. Launch dimensions use numerics.cfv.cudaSweep.");
             config.field_section(&T::kernels, "kernels", "Operator-local CUDA input layout and compute arithmetic policies");
             DNDS_FIELD(checkAccess, "Validate declared scheduled accesses at submission");

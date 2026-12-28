@@ -68,7 +68,7 @@ namespace DNDS::CFV::Detail
             DNDS_check_throw_info(!comparison || (plan.n == 19 && args.mean.owned.Width() == 5 && !plan.raw && !args.limited),
                                   "comparison VR selectors require C=5/M=19 precomputed non-LVR; use fp64Pipelined for other shapes");
             if (args.limited)
-                DNDS_check_throw_info(field(args.target, args.output.Width()) && args.target.RowCount() == plan.owned &&
+                DNDS_check_throw_info(plan.ValidTarget(args.target.Width(), args.mean.owned.Width()) && field(args.target, args.target.Width()) && args.target.RowCount() == plan.owned &&
                                           field(args.alpha, 1) && args.alpha.RowCount() == plan.owned,
                                       "optimized LVR target/penalty shape differs");
             R::ValidateViewDevices(args.context.device, plan, args.selection, args.vectors, args.mean, args.input, args.boundary,

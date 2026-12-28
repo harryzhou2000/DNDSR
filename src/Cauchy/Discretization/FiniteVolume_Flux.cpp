@@ -25,7 +25,7 @@ namespace DNDS::Cauchy
         auto reconstructionSession = reconstruction.session.Acquire();
         auto workspaceSession = work.session.Acquire();
         std::optional<FinalizedReconstruction> finalized;
-        if (_data->reconstruction)
+        if (_data->reconstruction && !reconstruction.packedWarm)
             finalized.emplace(AcquireFinalizedReconstruction(reconstruction));
         auto activeReconstruction = work.BindReconstruction(reconstruction);
         state.RequireCompatible(residual);

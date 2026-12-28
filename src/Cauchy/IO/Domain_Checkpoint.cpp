@@ -1,3 +1,4 @@
+#include "Cauchy/Discretization/FiniteVolumeReconstructionStateInternal.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -105,13 +106,25 @@ namespace DNDS::Cauchy
                               "internal checkpoint cannot follow the restored accepted state");
         if (polynomial && _state.exactReconstructionRollback)
         {
-            const auto &acceptedGuess = _problem.finiteVolume.ReconstructionGuess(*_state.reconstruction);
-            if (!_state.reconstructionBackup)
+            if (const auto &packed = _state.reconstruction->packedWarm)
             {
-                _state.reconstructionBackup.emplace(EquationDofOperations::NewVector(acceptedGuess));
-                _state.reconstructionBackup->Fields().SetName(_problem.name + "/reconstructionBackup", DNDS_ALLOCATION_SITE());
+                if (!_state.packedBackup)
+                {
+                    _state.packedBackup.emplace(packed->Owned().Layout(), packed->Device());
+                    _state.packedBackup->SetName(_problem.name + "/reconstructionBackup32", DNDS_ALLOCATION_SITE());
+                }
+                _state.packedBackup->CopyFrom(packed->Owned(), _execution.ComputeStream().Context()).Wait();
             }
-            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), *_state.reconstructionBackup, acceptedGuess);
+            else
+            {
+                const auto &acceptedGuess = _problem.finiteVolume.ReconstructionGuess(*_state.reconstruction);
+                if (!_state.reconstructionBackup)
+                {
+                    _state.reconstructionBackup.emplace(EquationDofOperations::NewVector(acceptedGuess));
+                    _state.reconstructionBackup->Fields().SetName(_problem.name + "/reconstructionBackup", DNDS_ALLOCATION_SITE());
+                }
+                EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), *_state.reconstructionBackup, acceptedGuess);
+            }
             _execution.Synchronize();
             if (const auto history = _problem.finiteVolume.LimitedVRHistory(*_state.reconstruction))
             {
@@ -127,6 +140,7 @@ namespace DNDS::Cauchy
         }
         else
         {
+            _state.packedBackup.reset();
             _state.reconstructionBackup.reset();
             _state.limitedVRBackup.reset();
         }

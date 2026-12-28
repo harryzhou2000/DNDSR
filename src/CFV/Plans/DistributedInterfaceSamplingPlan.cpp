@@ -65,6 +65,13 @@ namespace DNDS::CFV
             return;
         _data->metrics->ValidateField(input->mean,
                                       workspace.donorValues.Layout().Width());
+        if (input->packed)
+        {
+            DNDS_check_throw_info(_data->sampling && input->kind == DonorReconstruction::Variational && !input->reconstructed,
+                                  "packed donor requires an exclusive variational field");
+            _data->sampling->Evaluate(engine, stream, input->mean, *input->packed, workspace.donorValues);
+            return;
+        }
         DNDS_check_throw_info(
             (input->kind == DonorReconstruction::Constant) ==
                 !input->reconstructed,

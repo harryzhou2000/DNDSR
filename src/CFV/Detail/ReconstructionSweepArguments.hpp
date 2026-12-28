@@ -20,21 +20,27 @@ namespace DNDS::CFV::Detail
         R::ArrayView<const real> target, alpha;
     };
 
-    struct StagedSweepArguments
+    template <class Coefficient>
+    struct SweepArgumentsT
     {
         R::ExecutionContext context;
         ReconstructionDeviceView plan;
         LocalRowSelection selection;
         DevicePeriodicBlocks vectors;
-        R::PairReadView<real> mean, input;
+        R::PairReadView<real> mean;
+        R::PairReadView<Coefficient> input;
         R::ArrayView<const real> boundary;
-        R::ArrayView<real> output;
+        R::ArrayView<Coefficient> output;
         R::ArrayView<const int> status;
         ReconstructionSweepLaunch options;
         bool execute;
         R::ArrayView<const real> target, alpha;
         bool limited = false;
     };
+    using StagedSweepArguments = SweepArgumentsT<real>;
+    using PackedSweepArguments = SweepArgumentsT<float>;
+    void LaunchPackedSweep(const PackedSweepArguments &, ReconstructionSweepArithmetic, R::ArrayView<int> status);
+    void LaunchPackedCommit(R::ExecutionContext, R::ArrayView<const float>, R::ArrayView<float>, R::ArrayView<const int>);
     /// Shared host-only structural checks for direct/borrowed sweep launchers.
     /// The operator's leases retain storage; these checks do not inspect CUDA
     /// payloads or turn local validation into a device synchronization point.
@@ -59,11 +65,11 @@ namespace DNDS::CFV::Detail
                                   p.offsets.RowCount() == p.owned + 1 && p.offsets.Width() == 1 && p.neighbors.Width() == 1 &&
                                   p.boundaryOffsets.RowCount() == p.neighbors.RowCount() + 1,
                               "CUDA reconstruction field, selection or index shape differs");
-        DNDS_check_throw_info(!a.output.RowCount() || (a.output.data != a.input.owned.data && a.output.data != a.input.ghost.data &&
-                                                       a.output.data != a.mean.owned.data && a.output.data != a.mean.ghost.data &&
-                                                       a.output.data != a.boundary.data && (!limited || a.output.data != a.target.data)),
+        DNDS_check_throw_info(!a.output.RowCount() || (static_cast<const void *>(a.output.data) != a.input.owned.data && static_cast<const void *>(a.output.data) != a.input.ghost.data &&
+                                                       static_cast<const void *>(a.output.data) != a.mean.owned.data && static_cast<const void *>(a.output.data) != a.mean.ghost.data &&
+                                                       static_cast<const void *>(a.output.data) != a.boundary.data && (!limited || static_cast<const void *>(a.output.data) != a.target.data)),
                               "CUDA reconstruction output aliases a borrowed input");
-        DNDS_check_throw_info(!limited || (a.target.RowCount() == p.owned && a.target.Width() == a.output.Width() &&
+        DNDS_check_throw_info(!limited || (a.target.RowCount() == p.owned && p.ValidTarget(a.target.Width(), a.mean.owned.Width()) &&
                                            a.alpha.RowCount() == p.owned && a.alpha.Width() == 1 && uniform(a.target) && uniform(a.alpha)),
                               "CUDA reconstruction target/penalty shape differs");
         const auto matrices = p.packedRawB ? p.rawMatrixB32.Width() : p.quantized ? p.matrixAInvB32.Width()
@@ -79,6 +85,7 @@ namespace DNDS::CFV::Detail
                               "CUDA reconstruction matrix payload shape differs");
     }
     ReconstructionSweepResources DispatchV2(const StagedSweepArguments &, ReconstructionSweepArithmetic);
+    ReconstructionSweepResources DispatchV2(const PackedSweepArguments &, ReconstructionSweepArithmetic);
     ReconstructionSweepResources InspectGeneral(const GeneralSweepArguments &, bool limited);
     ReconstructionSweepResources RunStagedFP64(const StagedSweepArguments &, bool tensor);
     ReconstructionSweepResources RunMatrixShared(const StagedSweepArguments &);

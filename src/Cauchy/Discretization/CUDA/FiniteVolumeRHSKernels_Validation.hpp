@@ -40,11 +40,20 @@ namespace DNDS::Cauchy::CUDA::Detail
         const index ghost = local - owned;
         ValidateRHSField(fields.mean, owned, ghost, controls.components, requireGhost);
         const bool reconstruct = !controls.firstOrder && (!controls.direct || controls.linear);
-        if (reconstruct)
+        if (fields.packed.width)
+        {
+            const auto &p = fields.packed;
+            DNDS_check_throw_info(reconstruct && !controls.direct && p.width == controls.components * controls.modes && p.owned == owned &&
+                                      (!owned || p.finalOwned) && (!requireGhost || !ghost || p.finalGhost) &&
+                                      (controls.primitiveGradient || !controls.distinctViscous ||
+                                       ((!owned || p.warmOwned) && (!requireGhost || !ghost || p.warmGhost))),
+                                  "CUDA RHS FP32 coefficient shape or halo differs");
+        }
+        else if (reconstruct)
             ValidateRHSField(fields.reconstruction, owned, ghost, controls.components * (controls.direct ? controls.dimension : controls.modes), requireGhost);
         if (controls.primitiveGradient)
             ValidateRHSField(fields.viscousData, owned, ghost, 5 * controls.dimension, requireGhost);
-        else if (reconstruct && controls.viscous && controls.distinctViscous)
+        else if (!fields.packed.width && reconstruct && controls.viscous && controls.distinctViscous)
             ValidateRHSField(fields.viscousData, owned, ghost, fields.reconstruction.owned.Width(), requireGhost);
         if (fields.centerViscosity.values.RowCount())
             DNDS_check_throw_info(fields.centerViscosity.values.RowCount() == local && controls.components > (controls.mechanical ? 4 : 5),

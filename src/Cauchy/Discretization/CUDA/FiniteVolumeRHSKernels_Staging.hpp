@@ -38,6 +38,9 @@ namespace DNDS::Cauchy::CUDA::Detail
     {
         static constexpr int static_modes = Modes, static_dimension = Dimension;
         static constexpr bool separate_roles = true;
+        // CTA staging has already widened the shared rows. Thread mapping
+        // instead reads the native rows directly at point evaluation.
+        const PackedFaceRows *packedThread = nullptr;
         Field<Components> mean;
         Field<Components * Modes> coefficients, viscousCoefficients;
         Field<Components * Dimension> gradients, viscousGradients;

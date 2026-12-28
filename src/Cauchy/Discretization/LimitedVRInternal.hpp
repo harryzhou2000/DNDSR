@@ -17,7 +17,6 @@ namespace DNDS::Cauchy
     };
     struct FiniteVolume::LimitedVRWorkspace
     {
-        std::vector<CFV::FVField> targetCoefficients;
         CFV::FVField scalars, branches, seeds, temporary;
         Runtime::Array<real> base, alpha;
         /// CUDA face sensors are gathered into owned cells without atomic
@@ -33,7 +32,7 @@ namespace DNDS::Cauchy
         /// Private inactive rows are initialized once, then held by CFV
         /// conversion/neighborhood operations for this immutable publication.
         bool inactiveInitialized = false;
-        explicit LimitedVRWorkspace(const Data &data, const EquationDofs &state);
+        explicit LimitedVRWorkspace(const Data &data);
         /// Operand leases for one local limiter evaluation. Only the outer
         /// controller orders exchanges, swaps gate generations and retires
         /// the shared status boundary. All methods here queue local work.

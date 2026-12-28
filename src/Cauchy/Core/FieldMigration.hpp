@@ -51,7 +51,7 @@ namespace DNDS::Cauchy
         void Add(size_t slot, const FiniteVolume &plan, CFV::DerivedDataTransfer &transfer,
                  Runtime::Array<T> &destination, const Runtime::Array<T> &source, const std::string &name)
         {
-            static_assert(std::is_same_v<T, real> || std::is_same_v<T, index>);
+            static_assert(std::is_same_v<T, real> || std::is_same_v<T, float> || std::is_same_v<T, index>);
             const auto &route = transfer.Cells();
             DNDS_check_throw_info(slot < _owned.size() && !name.empty() && route.DestinationRows() == plan.Metrics().NumCell(),
                                   "invalid migration slot, field name or destination cell route");
@@ -66,6 +66,12 @@ namespace DNDS::Cauchy
             _records.push_back({transfer, name, bytes});
         }
 
+        void Add(size_t slot, const FiniteVolume &plan, CFV::DerivedDataTransfer &transfer,
+                 Algebra::DofField<float> &destination, const Algebra::DofField<float> &source, const std::string &name)
+        {
+            Add(slot, plan, transfer, destination.Owned(), source.Owned(), name);
+            _halos[slot].push_back({plan, destination, name});
+        }
         void Add(size_t slot, const FiniteVolume &plan, CFV::DerivedDataTransfer &transfer,
                  EquationDofs &destination, const EquationDofs &source)
         {

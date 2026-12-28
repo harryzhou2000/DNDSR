@@ -37,6 +37,7 @@ namespace DNDS::Cauchy
         std::array<std::optional<R::Array<NumericalStatus>>, 2> preparedStatusHost;
         R::Array<index> fallbackCounts;
         R::Array<LocalIndex> emptySelection;
+        R::Array<float> emptyPacked;
         int submittedRegions = 0;
         bool pending = false;
         std::array<std::optional<Algebra::ArrayInputCache>, 6> inputCaches;
@@ -198,7 +199,8 @@ namespace DNDS::Cauchy
             const bool separateViscous = owner->equation.Viscous() &&
                                          (numerics.viscousGradient == "primitive" || (reconstructed && FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings)));
             for (int i = 0; i < 6; ++i)
-                if ((i < 2 || (i < 4 ? reconstructed : separateViscous)) &&
+                if ((i < 2 || owner->settings.execution.vrCoefficientStorage != "fp32" || (i >= 4 && numerics.viscousGradient == "primitive")) &&
+                    (i < 2 || (i < 4 ? reconstructed : separateViscous)) &&
                     (i < 2 ? kernels.stateInputLayout : kernels.reconstructionInputLayout) == "aosoa32")
                     inputCaches[i].emplace(R::RowLayout::Dense(i % 2 ? ghosts : cells, i < 2 ? components : i < 4 ? recWidth
                                                                                                                   : viscousWidth),
@@ -211,6 +213,8 @@ namespace DNDS::Cauchy
             // all-zero array had no consumer; the shared kernel API accepts
             // an empty count output for this profile.
             fallbackCounts = R::Array<index>(R::RowLayout::Dense(controls.mechanical ? 0 : faces, 1), device);
+            if (owner->settings.execution.vrCoefficientStorage == "fp32")
+                emptyPacked = R::Array<float>(R::RowLayout::Dense(0, 1), device);
             emptySelection = R::Array<LocalIndex>(R::RowLayout::Dense(0, 1), device);
             faceStatus.SetName("Cauchy/fluxFaceStatus", DNDS_ALLOCATION_SITE());
             cellStatus.SetName("Cauchy/fluxCellStatus", DNDS_ALLOCATION_SITE());
@@ -420,7 +424,8 @@ namespace DNDS::Cauchy
         controls.frame = owner->motion.At(time).KernelParameters();
         controls.captureBoundaryFlux = captureBoundaryFlux;
         const auto &viscosity = (n.ransCellCenterViscosity || controls.fluxPolicy.UsesDESDissipation()) && auxiliary && auxiliary->cellTurbulentViscosity ? *auxiliary->cellTurbulentViscosity : empty;
-        if (!controls.firstOrder && (!controls.direct || controls.linear))
+        const bool packed = activePacked && !controls.firstOrder && !controls.direct;
+        if (!packed && !controls.firstOrder && (!controls.direct || controls.linear))
         {
             if (controls.direct)
             {
@@ -432,14 +437,14 @@ namespace DNDS::Cauchy
         }
         if (primitiveGradient)
             viscous.Emplace(*primitiveGradient);
-        else if (controls.viscous && FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings) && rec)
+        else if (controls.viscous && FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings) && (rec || packed))
         {
             if (controls.direct)
             {
                 DNDS_check_throw_info(directViscousGradients.size() == 1, "device unlimited viscous gradient is missing");
                 viscous.Emplace(directViscousGradients.front());
             }
-            else
+            else if (!packed)
                 viscous.Emplace(Coefficients().CoupledField());
             controls.distinctViscous = true;
         }
@@ -488,18 +493,49 @@ namespace DNDS::Cauchy
         const auto &visGhostInput = pin->Input(5, visGhost, engine, stream);
         // Inactive low-order outputs alias their primary arrays deliberately;
         // the leaf never accesses them. Tracking merges their access footprints.
-        R::SubmitArrays(engine, stream, [pin, faceShape, controls, ghosts, hasMean, hasIncoming, hasWave, hasPressure, useCenterViscosity = n.ransCellCenterViscosity, packageSlot = region == CFV::ReconstructionRegion::All ? 0 : region == CFV::ReconstructionRegion::Core ? 1
-                                                                                                                                                                                                                                                                              : 2](R::ExecutionContext context, auto u, auto ug, auto rec, auto recg, auto vis, auto visg, auto prepared, auto packet, auto boundaryData, auto wave, auto waveg, auto pressure, auto pressureg, auto viscosity, auto high, auto low, auto force, auto status, auto counts, auto selected)
+        const auto submitFaces = [&](const auto &modal, const auto &modalGhost, const auto &unlimited, const auto &unlimitedGhost)
+        {
+            R::SubmitArrays(engine, stream, [pin, faceShape, controls, ghosts, hasMean, hasIncoming, hasWave, hasPressure, useCenterViscosity = n.ransCellCenterViscosity, packageSlot = region == CFV::ReconstructionRegion::All ? 0 : region == CFV::ReconstructionRegion::Core ? 1
+                                                                                                                                                                                                                                                                                  : 2](R::ExecutionContext context, auto u, auto ug, auto rec, auto recg, auto vis, auto visg, auto prepared, auto packet, auto boundaryData, auto wave, auto waveg, auto pressure, auto pressureg, auto viscosity, auto high, auto low, auto force, auto status, auto counts, auto selected)
+                            {
+                    CUDA::RHSFields fields;
+                    fields.mean = {u, ug};
+                    if constexpr (std::is_same_v<typename decltype(rec)::value_type, const float>)
+                    {
+                        fields.packed = {rec.data, recg.data, nullptr, nullptr, rec.rows, rec.width};
+                        if constexpr (std::is_same_v<typename decltype(vis)::value_type, const float>)
                         {
-                CUDA::RHSFields fields;
-                fields.mean = {u, ug}; fields.reconstruction = {rec, recg}; fields.viscousData = {vis, visg};
-                fields.preparedMean = prepared; fields.incoming = packet; fields.boundaryData=boundaryData;
-                fields.waveJump = {wave, waveg}; fields.pressureMinimum = {pressure, pressureg};
-                fields.centerViscosity = CellCenterViscosityView::From(viscosity, useCenterViscosity);
-                fields.hasPreparedMean = hasMean; fields.hasIncoming = hasIncoming; fields.hasWave = hasWave; fields.hasPressure = hasPressure;
-                CUDA::EvaluateFluxFaces(context, *pin->geometry, pin->Parameters(), controls, fields, {high, low, force, status, counts}, {faceShape, selected}, ghosts,
-                    pin->packages[packageSlot] ? pin->packages[packageSlot]->View() : CUDA::RHSFacePackageView{}); },
-                        R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(meanGhostInput), R::ReadAs<R::UniformTableRows>(recInput), R::ReadAs<R::UniformTableRows>(recGhostInput), R::ReadAs<R::UniformTableRows>(visInput), R::ReadAs<R::UniformTableRows>(visGhostInput), R::ReadAs<R::TableRows>(prepared), R::ReadAs<R::TableRows>(packet), R::ReadAs<R::TableRows>(boundaryData), R::ReadAs<R::UniformTableRows>(wave), R::ReadAs<R::UniformTableRows>(waveGhost), R::ReadAs<R::UniformTableRows>(pressure), R::ReadAs<R::UniformTableRows>(pressureGhost), R::ReadAs<R::TableRows>(viscosity), R::WriteAs<R::TableRows>(faceFlux), R::WriteAs<R::TableRows>(lowFace), R::WriteAs<R::FixedRows<3>>(boundaryMomentumFlux), R::WriteAs<R::FixedRows<1>>(pin->faceStatus), R::WriteAs<R::FixedRows<1>>(pin->fallbackCounts), R::ReadAs<R::FixedRows<1>>(faces));
+                            fields.packed.warmOwned = vis.data;
+                            fields.packed.warmGhost = visg.data;
+                        }
+                        else
+                            fields.viscousData = {vis, visg};
+                    }
+                    else
+                    {
+                        fields.reconstruction = {rec, recg};
+                        fields.viscousData = {vis, visg};
+                    }
+                    fields.preparedMean = prepared; fields.incoming = packet; fields.boundaryData=boundaryData;
+                    fields.waveJump = {wave, waveg}; fields.pressureMinimum = {pressure, pressureg};
+                    fields.centerViscosity = CellCenterViscosityView::From(viscosity, useCenterViscosity);
+                    fields.hasPreparedMean = hasMean; fields.hasIncoming = hasIncoming; fields.hasWave = hasWave; fields.hasPressure = hasPressure;
+                    CUDA::EvaluateFluxFaces(context, *pin->geometry, pin->Parameters(), controls, fields, {high, low, force, status, counts}, {faceShape, selected}, ghosts,
+                        pin->packages[packageSlot] ? pin->packages[packageSlot]->View() : CUDA::RHSFacePackageView{}); },
+                            R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(meanGhostInput), R::ReadAs<R::UniformTableRows>(modal), R::ReadAs<R::UniformTableRows>(modalGhost), R::ReadAs<R::UniformTableRows>(unlimited), R::ReadAs<R::UniformTableRows>(unlimitedGhost), R::ReadAs<R::TableRows>(prepared), R::ReadAs<R::TableRows>(packet), R::ReadAs<R::TableRows>(boundaryData), R::ReadAs<R::UniformTableRows>(wave), R::ReadAs<R::UniformTableRows>(waveGhost), R::ReadAs<R::UniformTableRows>(pressure), R::ReadAs<R::UniformTableRows>(pressureGhost), R::ReadAs<R::TableRows>(viscosity), R::WriteAs<R::TableRows>(faceFlux), R::WriteAs<R::TableRows>(lowFace), R::WriteAs<R::FixedRows<3>>(boundaryMomentumFlux), R::WriteAs<R::FixedRows<1>>(pin->faceStatus), R::WriteAs<R::FixedRows<1>>(pin->fallbackCounts), R::ReadAs<R::FixedRows<1>>(faces));
+        };
+        if (packed)
+        {
+            const auto &final = activePacked->PackedFinal();
+            const auto &warm = *activePacked->packedWarm;
+            const auto &ghost = ghosts ? final.Ghost() : pin->emptyPacked;
+            if (controls.distinctViscous && !controls.primitiveGradient)
+                submitFaces(final.Owned(), ghost, warm.Owned(), ghosts ? warm.Ghost() : pin->emptyPacked);
+            else
+                submitFaces(final.Owned(), ghost, visInput, visGhostInput);
+        }
+        else
+            submitFaces(recInput, recGhostInput, visInput, visGhostInput);
         if (pin->wallExchange)
         {
             DNDS_check_throw_info(region == CFV::ReconstructionRegion::All && !controls.frame.moving,

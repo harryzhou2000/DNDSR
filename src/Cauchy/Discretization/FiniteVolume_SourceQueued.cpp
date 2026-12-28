@@ -79,33 +79,40 @@ namespace DNDS::Cauchy
         // The captured pin retains immutable RANS-only reads through the same
         // retirement as the geometry and walls. Force-only work has no length
         // operand; a width-zero placeholder is not a scalar metric field.
-        R::SubmitArrayBatch(engine, stream, [pin, dimension, components, rows, lowSlot, derivativeSlot](R::ExecutionContext context, auto inputs, auto outputs, auto status)
-                            { pin->geometry.VisitTyped([&](const auto &geometry)
-                                                       {
-                    CUDA::SourceRequestT<std::decay_t<decltype(geometry)>> request;
-                    request.geometry = geometry;
-                    request.constitutive = pin->owner->quadrature.constitutive;
-                    request.forcing = pin->owner->settings.bodyForcing.KernelParameters();
-                    if (pin->owner->equation.IsACM())
-                        request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
-                    else
-                        request.parameters = R::MetadataArrayView(pin->owner->devicePhysics, context.device);
-                    request.means = inputs[0];
-                    request.coefficients = inputs[1];
-                    request.cellInputs = true;
-                    for (int d = 0; d < dimension; ++d)
-                        request.gradients[d] = {inputs[2], dimension, d};
-                    if (pin->lengths)
-                        request.lengths = pin->lengths->template View<R::FixedRows<1>>();
-                    if (pin->walls)
-                        request.wallPoints = pin->walls->View().cells;
-                    request.output = outputs[0];
-                    if (lowSlot) request.lowOutput = outputs[*lowSlot];
-                    if (derivativeSlot) request.preparedDerivative = outputs[*derivativeSlot];
-                    request.status = status;
-                    request.components = components;
-                    request.dimension = dimension;
-                    CUDA::AddVolumeSources(context, request, rows); }); }, std::vector<Input>{R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(sourceSampling ? FluxCoefficients().CoupledField().Owned() : empty), R::ReadAs<R::TableRows>(gradient)}, std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned)));
+        const auto submit = [&](const auto &modal)
+        {
+            R::SubmitArrayBatch(engine, stream, [pin, dimension, components, rows, lowSlot, derivativeSlot](R::ExecutionContext context, auto inputs, auto outputs, auto status, auto coefficients)
+                                { pin->geometry.VisitTyped([&](const auto &geometry)
+                                                           {
+                        CUDA::SourceRequestT<std::decay_t<decltype(geometry)>> request;
+                        request.geometry = geometry;
+                        request.constitutive = pin->owner->quadrature.constitutive;
+                        request.forcing = pin->owner->settings.bodyForcing.KernelParameters();
+                        if (pin->owner->equation.IsACM())
+                            request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
+                        else
+                            request.parameters = R::MetadataArrayView(pin->owner->devicePhysics, context.device);
+                        request.means = inputs[0];
+                        request.coefficients = coefficients;
+                        request.cellInputs = true;
+                        for (int d = 0; d < dimension; ++d)
+                            request.gradients[d] = {inputs[1], dimension, d};
+                        if (pin->lengths)
+                            request.lengths = pin->lengths->template View<R::FixedRows<1>>();
+                        if (pin->walls)
+                            request.wallPoints = pin->walls->View().cells;
+                        request.output = outputs[0];
+                        if (lowSlot) request.lowOutput = outputs[*lowSlot];
+                        if (derivativeSlot) request.preparedDerivative = outputs[*derivativeSlot];
+                        request.status = status;
+                        request.components = components;
+                        request.dimension = dimension;
+                        CUDA::AddVolumeSources(context, request, rows); }); }, std::vector<Input>{R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(gradient)}, std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned), R::ReadAs<R::TableRows>(modal)));
+        };
+        if (sourceSampling && activePacked)
+            submit(activePacked->PackedFinal().Owned());
+        else
+            submit(sourceSampling ? FluxCoefficients().CoupledField().Owned() : empty);
         // The core and dependent submissions fill disjoint owned slots. The
         // intermediate direct-gradient publication writes only ghost status.
         if (region != CFV::ReconstructionRegion::Core)

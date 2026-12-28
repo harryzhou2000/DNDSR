@@ -6,6 +6,22 @@
 
 namespace DNDS::CFV::Detail
 {
+    /// A short target is a physical P1 gradient. Its implicit higher modes
+    /// are zero. The scale is borrowed from the resident FV metric table.
+    struct SweepTarget
+    {
+        Runtime::ArrayView<const real> values;
+        const real *scales;
+        index modes, width;
+        DNDS_DEVICE_CALLABLE real operator()(index cell, index pos) const
+        {
+            if (!scales)
+                return values(cell, pos);
+            const index mode = pos % modes;
+            return mode < width ? values(cell, pos / modes * width + mode) * scales[cell] : real(0);
+        }
+    };
+
     /// Immutable numeric publication; all pointers have the placement of the
     /// resident plan. No host owner, Eigen object, map or functor reaches kernels.
     struct ReconstructionDeviceView
@@ -23,6 +39,17 @@ namespace DNDS::CFV::Detail
         bool quantized = false;
         bool raw = false, inverseTriangle = false, faceCoupling = false;
         bool packedRawB = false, packedInverse = false;
+        Runtime::ArrayView<const real> cellScales;
+        int dimension = 0;
+        bool ValidTarget(index width, index components) const
+        {
+            return width == n * components ||
+                   (dimension > 0 && width == dimension * components && cellScales.rows >= owned && cellScales.stride == 1);
+        }
+        SweepTarget Target(Runtime::ArrayView<const real> values, index components) const
+        {
+            return {values, values.width == n * components ? nullptr : cellScales.data, n, dimension};
+        }
         /// One host launch check for every nested allocation; never called by
         /// point/row arithmetic. The placed plan retains all borrowed storage.
         void ValidateDevice(Runtime::Device expected) const
@@ -30,7 +57,7 @@ namespace DNDS::CFV::Detail
             Runtime::ValidateViewDevices(expected, offsets, neighbors, faces, boundaryOffsets, rotationActive,
                                          matrixAInvB, vectorAInvB, secondary, boundaryInjection, rotation,
                                          matrixAInvB32, vectorAInvB32, boundaryInjection32, rawMatrixB32,
-                                         localInverse, localInverse32, faceSide);
+                                         localInverse, localInverse32, faceSide, cellScales);
         }
     };
     /// Widen compact single-precision storage at a general FP64 kernel load.

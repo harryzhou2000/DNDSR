@@ -455,6 +455,14 @@ namespace DNDS::Cauchy
                 "AMG reconstruction does not use a relaxation kernel; leave reconstructionKernel at auto or fp64");
         const auto reconstructionKernel = s.execution.ReconstructionKernel();
         const auto &storage = s.numerics.cfv.storage;
+        require(s.execution.vrCoefficientStorage == "fp64" ||
+                    (s.execution.vrCoefficientStorage == "fp32" && s.mesh.kind == "unstructured" && cuda && !amgVR &&
+                     s.numerics.reconstruction == "variational" && s.numerics.limiter != "WBAP" &&
+                     (s.execution.reconstructionKernel == "auto" || IsV2Sweep(reconstructionKernel)) &&
+                     s.numerics.cfv.maxOrder >= 2 && !s.numerics.cfv.SORInstead && storage.Raw() &&
+                     storage.PackedRawB() && storage.PackedInverse() && storage.faceCoupling &&
+                     !storage.inverseTriangle && storage.aosRowPadding == 1),
+                "vrCoefficientStorage requires fp64 or CUDA V2 P2/P3 Jacobi fp32 with compact raw FP32 face B, full FP32 inverse and no modal WBAP");
         require(!(storage.PackedRawB() || storage.PackedInverse()) ||
                     (storage.Raw() && s.numerics.reconstruction == "variational" && !amgVR &&
                      (!cuda || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||

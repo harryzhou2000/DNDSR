@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Cauchy/Discretization/CUDA/ModalStorageView.hpp"
+
 #include "Cauchy/Boundary/PerfectGasBoundary.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
@@ -35,7 +37,9 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         Geom::GeometryRows<Stencil, 1> stencil;
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> faces;
-        BoundaryInput means, coefficients, incoming, shifted;
+        BoundaryInput means;
+        ModalStorageView<false> coefficients;
+        BoundaryInput incoming, shifted;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
         typename StencilBasisTraits<Stencil>::PointBasis basis;
         BoundaryOutput output;

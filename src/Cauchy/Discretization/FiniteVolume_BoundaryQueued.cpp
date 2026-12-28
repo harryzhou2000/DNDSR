@@ -31,6 +31,8 @@ namespace DNDS::Cauchy
         {
             if (field.reconstruction)
                 owner->reconstruction->CheckStatus(*field.reconstruction);
+            if (field.packedVR)
+                owner->reconstruction->CheckPackedStatus(*field.packedVR);
             if (field.gradientExecution)
                 owner->gradient.CheckStatus(*field.gradientExecution);
         }
@@ -39,7 +41,7 @@ namespace DNDS::Cauchy
         Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
         const EquationDofs &state, OptionalRef<const EquationDofs> coefficients,
         Runtime::Array<real> &output, Runtime::Array<NumericalStatus> &status,
-        BoundarySubmission options, OptionalRef<const Runtime::Array<real>> incoming) const
+        BoundarySubmission options, OptionalRef<const Runtime::Array<real>> incoming, const Algebra::DofField<float> *packed) const
     {
 #ifdef DNDS_USE_CUDA
         namespace R = Runtime;
@@ -60,7 +62,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(!coefficients || (!primitive && _data->reconstruction),
                               "polynomial boundary values require a reconstruction plan");
         const auto &mean = state.CoupledField().Owned();
-        const auto &rec = coefficients ? coefficients->CoupledField().Owned() : _data->deviceEmpty;
+
         const auto &packet = incoming ? *incoming : _data->deviceEmpty;
         DNDS_check_throw_info(!(_data->hasLocalInterfaceRows && !incoming),
                               "boundary producer requires its selected center/quadrature interface section");
@@ -68,77 +70,87 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(packet.RowCount() == rows && packet.Layout().Width() == state.ComponentNumber() &&
                                       packet.GetDevice() == Device() && !packet.Layout().IsVariable(),
                                   "boundary interface section shape or placement differs from selected location");
-        if (coefficients)
-            DNDS_check_throw_info(coefficients->PhysicalFieldNumber() == 1 && coefficients->Space().Same(state.Space()) &&
-                                      rec.RowCount() == mean.RowCount() && rec.GetDevice() == Device() &&
-                                      rec.Layout().Width() == state.ComponentNumber() * _data->reconstruction->NRecDOF(),
-                                  "queued boundary coefficients differ from its combined polynomial layout");
-        for (const auto *input : {&mean, &rec, &packet})
-            DNDS_check_throw_info(!output.Storage().Overlaps(input->Storage()) && !status.Storage().Overlaps(input->Storage()),
-                                  "queued boundary output/status aliases an input");
-        DNDS_check_throw_info(!output.Storage().Overlaps(status.Storage()), "queued boundary output aliases status");
-
-        // Retain the geometry generation and immutable metadata owner. Array
-        // payloads below all use scheduled reads, including stencil geometry.
-        struct Inputs
+        const bool polynomial = packed || coefficients;
+        DNDS_check_throw_info(!packed || (!coefficients && !primitive && _data->reconstruction && packed->Space().Same(state.Space())),
+                              "incompatible packed boundary coefficients");
+        const auto submit = [&](const auto &rec)
         {
-            std::shared_ptr<const Data> owner;
-            FiniteVolumeStencilStorage::ReadAccess stencil;
-            std::optional<CFV::ReconstructionBasisRead> basis;
-            bool hasWall;
-            Inputs(std::shared_ptr<const Data> data, bool polynomial, bool primitive)
-                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
-                  hasWall(!primitive && owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 2)
+            if (polynomial)
+                DNDS_check_throw_info((!coefficients || (coefficients->PhysicalFieldNumber() == 1 && coefficients->Space().Same(state.Space()))) &&
+                                          rec.RowCount() == mean.RowCount() && rec.GetDevice() == Device() &&
+                                          rec.Layout().Width() == state.ComponentNumber() * _data->reconstruction->NRecDOF(),
+                                      "queued boundary coefficients differ from its combined polynomial layout");
+            for (const auto &input : {mean.Storage(), rec.Storage(), packet.Storage()})
+                DNDS_check_throw_info(!output.Storage().Overlaps(input) && !status.Storage().Overlaps(input),
+                                      "queued boundary output/status aliases an input");
+            DNDS_check_throw_info(!output.Storage().Overlaps(status.Storage()), "queued boundary output aliases status");
+
+            // Retain the geometry generation and immutable metadata owner. Array
+            // payloads below all use scheduled reads, including stencil geometry.
+            struct Inputs
             {
-                if (polynomial)
-                    basis.emplace(owner->reconstruction->AcquireBasisRead({owner->metrics.Device(), nullptr}));
-                if (hasWall)
-                    DNDS_check_throw_info(owner->metrics.WallDistance(), "two-equation boundary requires wall distance");
-            }
+                std::shared_ptr<const Data> owner;
+                FiniteVolumeStencilStorage::ReadAccess stencil;
+                std::optional<CFV::ReconstructionBasisRead> basis;
+                bool hasWall;
+                Inputs(std::shared_ptr<const Data> data, bool polynomial, bool primitive)
+                    : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
+                      hasWall(!primitive && owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 2)
+                {
+                    if (polynomial)
+                        basis.emplace(owner->reconstruction->AcquireBasisRead({owner->metrics.Device(), nullptr}));
+                    if (hasWall)
+                        DNDS_check_throw_info(owner->metrics.WallDistance(), "two-equation boundary requires wall distance");
+                }
+            };
+            const auto pin = std::make_shared<Inputs>(_data, polynomial, primitive);
+            const auto frame = _data->motion.At(options.time).KernelParameters();
+            const int components = int(state.ComponentNumber());
+            const bool hasIncoming = bool(incoming);
+            const bool hasShifted = !primitive && options.target == BoundaryTarget::Quadrature && _data->equation.HasRANS() &&
+                                    _data->shiftedWallSites && _data->shiftedWallSites->RowCount() == rows;
+            const auto &shifted = hasShifted ? *_data->shiftedWallSites : _data->deviceEmpty;
+            R::SubmitArrays(engine, stream, [pin, options, frame, components, mapped, primitive, hasIncoming, hasShifted](R::ExecutionContext context, auto mean, auto rec, auto incoming, auto target, auto status, auto faces, auto wall, auto shifted)
+                            { pin->stencil.VisitKernelDescriptor([&](const auto &descriptor)
+                                                                 {
+                    using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
+                    CUDA::BoundaryTraceRequestT<Stencil> request;
+                    if (pin->owner->equation.IsACM())
+                    {
+                        request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
+                        request.acmBC = R::MetadataArrayView(pin->owner->deviceACMBoundaryConditions,context.device);
+                    }
+                    else
+                    {
+                        request.parameters = R::MetadataArrayView(pin->owner->deviceBoundaryPolicy, context.device);
+                        request.conditions = R::MetadataArrayView(pin->owner->deviceBoundaryConditions, context.device);
+                    }
+                    request.stencil = descriptor;
+                    request.faces = faces;
+                    request.means = mean; request.coefficients = rec; request.incoming = incoming;
+                    request.shifted = shifted; request.hasShifted = hasShifted;
+                    request.output = target; request.status = status;
+                    request.time = options.time; request.frame = frame;
+                    request.components = components; request.centers = mapped;
+                    request.exterior = options.exterior; request.repairRANS = options.repairRANS;
+                    request.forcePointFallback = options.forcePointFallback;
+                    request.hasIncoming = hasIncoming; request.polynomial = bool(pin->basis);
+                    if (pin->basis)
+                    {
+                        request.basis = ReadStencilPointBasis<Stencil>(*pin->basis);
+                        request.modes = PointBasisModeCount(request.basis);
+                    }
+                    if (pin->hasWall)
+                    {
+                        request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
+                    }
+                    if (primitive) CUDA::FillPrimitiveBoundary(context, request);
+                    else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1, 1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty), R::ReadAs<R::TableRows>(shifted));
         };
-        const auto pin = std::make_shared<Inputs>(_data, bool(coefficients), primitive);
-        const auto frame = _data->motion.At(options.time).KernelParameters();
-        const int components = int(state.ComponentNumber());
-        const bool hasIncoming = bool(incoming);
-        const bool hasShifted = !primitive && options.target == BoundaryTarget::Quadrature && _data->equation.HasRANS() &&
-                                _data->shiftedWallSites && _data->shiftedWallSites->RowCount() == rows;
-        const auto &shifted = hasShifted ? *_data->shiftedWallSites : _data->deviceEmpty;
-        R::SubmitArrays(engine, stream, [pin, options, frame, components, mapped, primitive, hasIncoming, hasShifted](R::ExecutionContext context, auto mean, auto rec, auto incoming, auto target, auto status, auto faces, auto wall, auto shifted)
-                        { pin->stencil.VisitKernelDescriptor([&](const auto &descriptor)
-                                                             {
-                using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
-                CUDA::BoundaryTraceRequestT<Stencil> request;
-                if (pin->owner->equation.IsACM())
-                {
-                    request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
-                    request.acmBC = R::MetadataArrayView(pin->owner->deviceACMBoundaryConditions,context.device);
-                }
-                else
-                {
-                    request.parameters = R::MetadataArrayView(pin->owner->deviceBoundaryPolicy, context.device);
-                    request.conditions = R::MetadataArrayView(pin->owner->deviceBoundaryConditions, context.device);
-                }
-                request.stencil = descriptor;
-                request.faces = faces;
-                request.means = mean; request.coefficients = rec; request.incoming = incoming;
-                request.shifted = shifted; request.hasShifted = hasShifted;
-                request.output = target; request.status = status;
-                request.time = options.time; request.frame = frame;
-                request.components = components; request.centers = mapped;
-                request.exterior = options.exterior; request.repairRANS = options.repairRANS;
-                request.forcePointFallback = options.forcePointFallback;
-                request.hasIncoming = hasIncoming; request.polynomial = bool(pin->basis);
-                if (pin->basis)
-                {
-                    request.basis = ReadStencilPointBasis<Stencil>(*pin->basis);
-                    request.modes = PointBasisModeCount(request.basis);
-                }
-                if (pin->hasWall)
-                {
-                    request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
-                }
-                if (primitive) CUDA::FillPrimitiveBoundary(context, request);
-                else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1, 1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty), R::ReadAs<R::TableRows>(shifted));
+        if (packed)
+            submit(packed->Owned());
+        else
+            submit(coefficients ? coefficients->CoupledField().Owned() : _data->deviceEmpty);
 #else
         DNDS_check_throw_info(false, "CUDA boundary execution is not built");
 #endif
@@ -213,10 +225,10 @@ namespace DNDS::Cauchy
         const bool mirrored = owner->settings.numerics.reconstruction == "variational" &&
                               owner->settings.numerics.vrBoundaryValue == "physicalMirrored";
         auto &field = fields.front();
-        const auto coefficients = polynomial ? OptionalRef<const EquationDofs>(Coefficients()) : OptionalRef<const EquationDofs>{};
+        const auto coefficients = polynomial && !activePacked ? OptionalRef<const EquationDofs>(Coefficients()) : OptionalRef<const EquationDofs>{};
         plan.SubmitBoundaryValues(engine, stream, state, coefficients,
                                   field.boundaryValues, preparationStatus->quadrature,
-                                  {BoundaryTarget::Quadrature, mirrored, true, time}, incoming);
+                                  {BoundaryTarget::Quadrature, mirrored, true, time}, incoming, polynomial && activePacked ? &*activePacked->packedWarm : nullptr);
         AppendPreparationStatus(engine, stream, preparationStatus->quadrature);
         if (primitiveBoundary)
         {

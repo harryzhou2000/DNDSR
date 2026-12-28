@@ -1,4 +1,7 @@
 #include "Cauchy/Discretization/ViscousReconstruction.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Discretization/CUDA/FiniteVolumeReconstructionKernels.hpp"
+#endif
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
@@ -25,6 +28,8 @@ namespace DNDS::Cauchy
     using namespace EquationFVDetail;
     bool FiniteVolume::ReconstructionState::FinalizedCurrent() const
     {
+        if (packedWarm)
+            return warmVersion && fluxVersion && warmVersion->Current(packedWarm->Owned()) && fluxVersion->Current(PackedFinal().Owned());
         if (!coefficients)
             return true; // No polynomial publication exists for direct P0/P1.
         const auto current = [](const EquationDofOperations::Binding &binding, const EquationDofs &values)
@@ -48,6 +53,12 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::ReconstructionState::PublishFinalized()
     {
+        if (packedWarm)
+        {
+            warmVersion.emplace(packedWarm->Owned());
+            fluxVersion.emplace(PackedFinal().Owned());
+            return;
+        }
         if (!coefficients)
             return;
         finalizedFrom.emplace(*coefficients);
@@ -55,25 +66,29 @@ namespace DNDS::Cauchy
     }
     const EquationDofs &FiniteVolume::ReconstructionState::WarmValues() const
     {
+        DNDS_check_throw_info(!packedWarm, "FP32 coefficients require typed access or ExportReconstruction");
         DNDS_check_throw_info(coefficients, "direct P0/P1 has no modal coefficients");
         return *coefficients;
     }
     EquationDofs &FiniteVolume::ReconstructionState::WarmValues()
     {
+        DNDS_check_throw_info(!packedWarm, "FP32 coefficients require typed access or ExportReconstruction");
         DNDS_check_throw_info(coefficients, "direct P0/P1 has no modal coefficients");
         return *coefficients;
     }
     const EquationDofs &FiniteVolume::ReconstructionState::FinalizedValues() const
     {
+        DNDS_check_throw_info(!packedWarm, "FP32 coefficients require typed access or ExportReconstruction");
         return distinctFinalized ? *fluxCoefficients : WarmValues();
     }
     EquationDofs &FiniteVolume::ReconstructionState::FinalizedValues()
     {
+        DNDS_check_throw_info(!packedWarm, "FP32 coefficients require typed access or ExportReconstruction");
         return distinctFinalized ? *fluxCoefficients : WarmValues();
     }
     EquationDofs &FiniteVolume::ReconstructionState::MutableFinalized()
     {
-        DNDS_check_throw_info(distinctFinalized,
+        DNDS_check_throw_info(fluxCoefficients,
                               "unfiltered reconstruction has no mutable finalized scratch");
         return *fluxCoefficients;
     }
@@ -106,22 +121,33 @@ namespace DNDS::Cauchy
                                                       (owner->equation.Viscous() && owner->settings.numerics.ransP1Overlay &&
                                                        FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings))))
     {
-        if (owner->reconstruction)
+        if (owner->reconstruction && owner->settings.execution.vrCoefficientStorage == "fp32")
         {
-            coefficients.emplace(BuildCoefficients(*owner, state));
-            coefficients->Fields().SetName("Cauchy/reconstruction/warm", DNDS_ALLOCATION_SITE());
-        }
-        if (distinctFinalized)
-        {
-            fluxCoefficients.emplace(BuildCoefficients(*owner, state));
-            fluxCoefficients->Fields().SetName("Cauchy/reconstruction/finalized", DNDS_ALLOCATION_SITE());
-        }
-        for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
-        {
-            if (owner->reconstruction)
-                Algebra::Fill(coefficients->PhysicalField(iField), 0.);
+            const auto &mean = state.CoupledField();
+            const auto width = CheckedSize::Multiply(mean.Width(), size_t(owner->reconstruction->NRecDOF()));
+            auto allocate = [&](auto &field, const std::string &name)
+            {
+                field.emplace(mean.Space(), width, 0, mean.Device());
+                field->Owned().SetName(name + "/owned", DNDS_ALLOCATION_SITE());
+                field->Ghost().SetName(name + "/ghost", DNDS_ALLOCATION_SITE());
+                Algebra::Fill(*field, 0.f);
+            };
+            allocate(packedWarm, "Cauchy/reconstruction/warm32");
             if (distinctFinalized)
-                Algebra::Fill(fluxCoefficients->PhysicalField(iField), 0.);
+                allocate(packedFlux, "Cauchy/reconstruction/finalized32");
+        }
+        else if (owner->reconstruction)
+        {
+            auto allocate = [&](auto &field, const std::string &name)
+            {
+                field.emplace(BuildCoefficients(*owner, state));
+                field->Fields().SetName(name, DNDS_ALLOCATION_SITE());
+                for (index i = 0; i < state.PhysicalFieldNumber(); ++i)
+                    Algebra::Fill(field->PhysicalField(i), 0.);
+            };
+            allocate(coefficients, "Cauchy/reconstruction/warm");
+            if (distinctFinalized)
+                allocate(fluxCoefficients, "Cauchy/reconstruction/finalized");
         }
         if (owner->limitedVRGeometry)
         {
@@ -176,6 +202,36 @@ namespace DNDS::Cauchy
                               "direct P0/P1 has no modal reconstruction guess");
         return state.WarmValues();
     }
+    EquationDofs FiniteVolume::NewReconstructionBuffer(const ReconstructionState &state) const
+    {
+        DNDS_check_throw_info(state.owner == _data && _data->reconstruction, "missing or foreign reconstruction plan");
+        return ReconstructionState::BuildCoefficients(*_data, state.binding.snapshot);
+    }
+    EquationDofs FiniteVolume::ExportReconstruction(const ReconstructionState &state, bool finalized,
+                                                    const R::Array<float> *rollback) const
+    {
+        DNDS_check_throw_info(state.owner == _data && (!finalized || state.FinalizedCurrent()) &&
+                                  (!rollback || (state.packedWarm && !finalized)),
+                              "foreign or stale reconstruction for export");
+        if (!state.packedWarm)
+            return finalized ? state.FinalizedValues() : state.WarmValues();
+#ifdef DNDS_USE_CUDA
+        auto result = NewReconstructionBuffer(state);
+        const auto &input = rollback ? *rollback : (finalized ? state.PackedFinal() : *state.packedWarm).Owned();
+        const R::ExecutionContext ctx{Device(), nullptr};
+        auto source = input.Read(ctx);
+        auto output = result.CoupledField().Owned().Write(ctx);
+        CUDA::ConvertModal(ctx, source.DynamicView(), output.DynamicView());
+        const auto done = R::Completion::Record(ctx);
+        source.Complete(done);
+        output.Complete(done);
+        done.Wait();
+        return result;
+#else
+        DNDS_check_throw_info(false, "packed modal export requires CUDA");
+        return state.WarmValues();
+#endif
+    }
     FiniteVolume::ReconstructionStorageInfo FiniteVolume::InspectReconstructionStorage(
         const ReconstructionState &state) const
     {
@@ -186,6 +242,14 @@ namespace DNDS::Cauchy
         result.distinctFinalized = state.distinctFinalized;
         if (result.polynomialPlan)
         {
+            if (state.packedWarm)
+            {
+                result.coefficientFields = state.distinctFinalized ? 2 : 1;
+                result.coefficientTransferBindings = index(state.coefficientHalo.size() + state.fluxHalo.size());
+                result.coefficientOwnedBytes = state.packedWarm->Owned().Storage().Bytes() * result.coefficientFields;
+                result.coefficientGhostBytes = state.packedWarm->Ghost().Storage().Bytes() * result.coefficientFields;
+                return result;
+            }
             result.coefficientFields = state.WarmValues().PhysicalFieldNumber() *
                                        (state.distinctFinalized ? 2 : 1);
             result.coefficientTransferBindings = index(state.coefficientHalo.size() +
@@ -226,7 +290,15 @@ namespace DNDS::Cauchy
                     _means.PhysicalField(iField).Owned().Version(),
                 "interface donor mean changed after publication");
         }
-        if (_kind == Kind::Variational)
+        if (_kind == Kind::Variational && _packed)
+        {
+            DNDS_check_throw_info(_owner->reconstruction && _means.PhysicalFieldNumber() == 1 &&
+                                      _packed->Space().Same(_means.Space()) && _packed->Device() == _means.Device() &&
+                                      _packed->Width() == _means.CoupledField().Width() * _owner->reconstruction->NRecDOF() &&
+                                      _reconstructionVersions.size() == 1 && _reconstructionVersions.front() == _packed->Owned().Version(),
+                                  "packed variational interface donor is stale or incompatible");
+        }
+        else if (_kind == Kind::Variational)
         {
             DNDS_check_throw_info(_owner->reconstruction && _coefficients &&
                                       _reconstructionVersions.size() ==
@@ -295,6 +367,15 @@ namespace DNDS::Cauchy
                                   "interface donor needs the means, halo and boundary packet used for preparation");
         if (_data->settings.numerics.reconstruction == "variational")
         {
+            if (reconstruction.packedWarm)
+            {
+                DNDS_check_throw_info(!prepared || reconstruction.FinalizedCurrent(), "packed interface donor reconstruction is stale");
+                result._kind = InterfaceDonorPublication::Kind::Variational;
+                result._packed.emplace(prepared ? reconstruction.PackedFinal() : *reconstruction.packedWarm);
+                result._reconstructionVersions.push_back(result._packed->Owned().Version());
+                result.Validate();
+                return result;
+            }
             const auto &values = prepared ? reconstruction.FinalizedValues()
                                           : reconstruction.WarmValues();
             if (prepared)

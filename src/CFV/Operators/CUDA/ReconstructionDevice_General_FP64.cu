@@ -38,7 +38,7 @@ namespace DNDS::CFV::Detail
             }
             GeneralJacobi<<<unsigned(std::min<index>(a.selection.RowCount(), 256)), 128, size_t(bytes), ::DNDS::Runtime::CUDAStream(a.context)>>>(
                 RawReconstructionSweepView(a.plan), a.selection, a.vectors, a.mean, a.input, a.boundary,
-                a.output, a.status, a.target, a.alpha, a.plan.raw, limited);
+                a.output, a.status, a.plan.Target(a.target, a.mean.owned.Width()), a.alpha, a.plan.raw, limited);
             return resource;
         }
     }

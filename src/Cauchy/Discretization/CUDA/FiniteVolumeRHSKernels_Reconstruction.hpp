@@ -30,10 +30,20 @@ namespace DNDS::Cauchy::CUDA::Detail
             if constexpr (Fields::static_modes == 0)
                 return viscous ? fields.viscousGradients(cell, j) : fields.gradients(cell, j);
             else
+            {
+                if constexpr (!CartesianModal<Fields>)
+                    if (fields.packedThread)
+                        return fields.packedThread->Load(cell, j, viscous);
                 return viscous ? fields.viscousCoefficients(cell, j) : fields.coefficients(cell, j);
+            }
         }
         else
+        {
+            if constexpr (Fields::static_modes > 0 && !CartesianModal<Fields>)
+                if (fields.packed.width)
+                    return fields.packed.Load(cell, j, viscous);
             return viscous ? fields.viscousData(cell, j) : fields.reconstruction(cell, j);
+        }
     }
 
     /// Evaluate P(B) in exactly the coefficient variant in use at F.

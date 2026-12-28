@@ -133,7 +133,7 @@ namespace DNDS::Cauchy::CUDA
                 if (request.refresh)
                 {
                     for (index k = lane; k < coefficientSize; k += width)
-                        request.coefficients(iCell, k) = coefficients[k];
+                        request.coefficients.Store(iCell, k, coefficients[k]);
                     GroupSync<Block>();
                     for (index k = lane; k < coefficientSize; k += width)
                         coefficients[k] = request.coefficients(iCell, k);
@@ -189,7 +189,7 @@ namespace DNDS::Cauchy::CUDA
                 for (int trial = 0; trial <= 1000 && !done[group]; ++trial)
                 {
                     for (index k = lane; k < coefficientSize; k += width)
-                        request.coefficients(iCell, k) = coefficients[k];
+                        request.coefficients.Store(iCell, k, coefficients[k]);
                     GroupSync<Block>();
                     for (index k = lane; k < coefficientSize; k += width)
                         coefficients[k] = request.coefficients(iCell, k);

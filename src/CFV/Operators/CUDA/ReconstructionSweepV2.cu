@@ -4,11 +4,14 @@ namespace DNDS::CFV::Detail
 {
     namespace V2
     {
-#define CFV_V2_SHAPE(m, c) ReconstructionSweepResources M##m##C##c(const StagedSweepArguments &, bool, int);
+#define CFV_V2_SHAPE(m, c)                                                            \
+    ReconstructionSweepResources M##m##C##c(const StagedSweepArguments &, bool, int); \
+    ReconstructionSweepResources M##m##C##c(const PackedSweepArguments &, bool, int);
 #include "sweep_v2/catalog.inc"
 #undef CFV_V2_SHAPE
     }
-    ReconstructionSweepResources DispatchV2(const StagedSweepArguments &a, ReconstructionSweepArithmetic arithmetic)
+    template <class Coefficient>
+    static ReconstructionSweepResources DispatchShape(const SweepArgumentsT<Coefficient> &a, ReconstructionSweepArithmetic arithmetic)
     {
         const auto &p = a.plan;
         const int m = int(p.n), c = int(a.mean.owned.Width());
@@ -42,13 +45,29 @@ namespace DNDS::CFV::Detail
             }
         }
         DNDS_check_throw_info(automatic && !p.quantized, "forced V2 sweep requires compact AoS C4..7, supported modes and a full inverse; LVR requires M5, M9 or M19");
-        GeneralSweepArguments general{a.context, p, a.selection, a.vectors, a.mean, a.input, a.boundary, a.output, a.status, a.target, a.alpha};
-        if (!a.execute)
-            return InspectGeneral(general, a.limited);
-        if (a.limited)
-            RunGeneralLimited(general);
+        if constexpr (std::is_same_v<Coefficient, float>)
+        {
+            DNDS_check_throw_info(false, "packed VR requires a compact V2 shape");
+            return {};
+        }
         else
-            RunGeneralFP64(general);
-        return {};
+        {
+            GeneralSweepArguments general{a.context, p, a.selection, a.vectors, a.mean, a.input, a.boundary, a.output, a.status, a.target, a.alpha};
+            if (!a.execute)
+                return InspectGeneral(general, a.limited);
+            if (a.limited)
+                RunGeneralLimited(general);
+            else
+                RunGeneralFP64(general);
+            return {};
+        }
+    }
+    ReconstructionSweepResources DispatchV2(const StagedSweepArguments &a, ReconstructionSweepArithmetic arithmetic)
+    {
+        return DispatchShape(a, arithmetic);
+    }
+    ReconstructionSweepResources DispatchV2(const PackedSweepArguments &a, ReconstructionSweepArithmetic arithmetic)
+    {
+        return DispatchShape(a, arithmetic);
     }
 }

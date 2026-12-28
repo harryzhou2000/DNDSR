@@ -788,6 +788,171 @@ TEST_CASE("CUDA sweep-only publication omits limiter matrices and scratch")
             CHECK(read.View()(iRow, j) == 0);
     CHECK_THROWS(resident.DoLimiterWBAP_3Order(coefficients, work, 1));
 }
+static void CheckPackedV2(I components)
+{
+    CAPTURE(components);
+    const auto device = R::Device::CUDA(0);
+    R::EagerEngine engine;
+    const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const auto context = stream.Context();
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(CFVTest::CartesianHexes(mpi, 3));
+    const auto placed = metrics.Placed(device, context);
+    auto mean = metrics.BuildField(components), grad = metrics.BuildField(3 * components);
+    Fill(mean, 1.2);
+    Fill(grad, .013);
+    metrics.BindHalo(mean).Begin().Wait();
+    auto deviceMean = placed.BuildField(components), deviceGrad = placed.BuildField(3 * components);
+    deviceMean.Owned().CopyFrom(mean.Owned(), context).Wait();
+    deviceMean.Ghost().CopyFrom(mean.Ghost(), context).Wait();
+    deviceGrad.Owned().CopyFrom(grad.Owned(), context).Wait();
+    R::Array<double> alpha(R::RowLayout::Dense(metrics.NumCell(), 1));
+    {
+        auto a = alpha.Write();
+        for (I i = 0; i < metrics.NumCell(); ++i)
+            a.View()(i, 0) = .5 * (i % 3);
+    }
+    auto penalty = alpha.To(device, context);
+    for (int degree : {2, 3})
+    {
+        CAPTURE(degree);
+        C::ReconstructionSettings settings;
+        settings.maxOrder = degree;
+        settings.storage.representation = "raw";
+        settings.storage.faceCoupling = true;
+        settings.storage.rawBPrecision = settings.storage.inversePrecision = "fp32";
+        const auto host = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, C::ReconstructionCapabilities::ForSweeps(false));
+        const auto plan = host.Place(device, context, {}, &placed);
+        auto x = host.BuildCoefficients(components), input = plan.BuildCoefficients(components);
+        DNDS::Algebra::DofField<float> result(input.Space(), input.Width(), 0, device);
+        Fill(x, .002);
+        {
+            auto write = x.Owned().Write();
+            for (I i = 0; i < metrics.NumCell(); ++i)
+                for (I j = 0; j < I(x.Width()); ++j)
+                    write.View()(i, j) = float(write.View()(i, j));
+        }
+        DNDS::Algebra::DofField<float> packed(input.Space(), input.Width(), 0, device);
+        host.BindHalo(x).Begin().Wait();
+        input.Owned().CopyFrom(x.Owned(), context).Wait();
+        input.Ghost().CopyFrom(x.Ghost(), context).Wait();
+        const auto seed = [&](const auto &src, auto &dst)
+        {
+            R::Array<float> tmp(src.Layout());
+            {
+                auto in = src.Read();
+                auto out = tmp.Write();
+                for (I i = 0; i < I(src.RowCount()); ++i)
+                    for (I j = 0; j < I(input.Width()); ++j)
+                        out.View()(i, j) = float(in.View()(i, j));
+            }
+            dst.CopyFrom(tmp, context).Wait();
+        };
+        seed(x.Owned(), packed.Owned());
+        seed(x.Ghost(), packed.Ghost());
+        // Interface sampling must consume the same rounded coefficients
+        // as the sweep, including remote donor cells.
+        {
+            const I rows = metrics.NumCellProc();
+            R::Array<I> cells(R::RowLayout::Dense(rows, 1));
+            R::Array<double> points(R::RowLayout::Dense(rows, 3));
+            {
+                auto ids = cells.Write();
+                auto coords = points.Write();
+                const auto geometry = metrics.AcquireRead();
+                for (I i = 0; i < rows; ++i)
+                {
+                    ids.View()(i, 0) = i;
+                    const auto center = geometry.HostView().GetCellCent(i);
+                    for (int d = 0; d < 3; ++d)
+                        coords.View()(i, d) = center[d] + .01 * (1 + d);
+                }
+            }
+            auto sampler = C::PolynomialSamplingPlan(host, cells, points).Placed(device, context);
+            R::Array<double> a(R::RowLayout::Dense(rows, components), device);
+            R::Array<double> b(R::RowLayout::Dense(rows, components), device);
+            for (int derivative : {0, 1})
+            {
+                sampler.Evaluate(engine, stream, deviceMean, input, a, derivative);
+                sampler.Evaluate(engine, stream, deviceMean, packed, b, derivative);
+                engine.Synchronize();
+                const auto ra = a.To(R::Device::Host()), rb = b.To(R::Device::Host());
+                const auto wa = ra.Read(), wb = rb.Read();
+                for (I i = 0; i < rows; ++i)
+                    for (I j = 0; j < components; ++j)
+                        CHECK(wa.View()(i, j) == wb.View()(i, j));
+            }
+        }
+        auto work = plan.BuildWorkspace(components);
+        auto small = plan.BuildPackedWorkspace(components, {});
+        CHECK(small.next.Layout().Elements() == input.Owned().Layout().Elements());
+        const auto boundary = plan.PlaceBoundaryValues(host.BuildBoundaryValues(components));
+        for (const auto kernel : {C::ReconstructionDeviceKernel::FP64V2, C::ReconstructionDeviceKernel::FP64V2SIMT})
+            for (const bool limited : {false, true})
+            {
+                CAPTURE(limited);
+                if (limited)
+                    plan.SubmitReconstructionIterLimitedTo(engine, stream, deviceMean, input, work, boundary, deviceGrad, penalty, C::ReconstructionRegion::All, kernel);
+                else
+                    plan.SubmitReconstructionIterTo(engine, stream, deviceMean, input, work, boundary, C::ReconstructionRegion::All, kernel);
+                for (auto region : {C::ReconstructionRegion::Core, C::ReconstructionRegion::HaloDependent})
+                {
+                    if (limited)
+                        plan.SubmitPackedSweep(engine, stream, deviceMean, packed, small, boundary, region, kernel, std::cref(deviceGrad), std::cref(penalty));
+                    else
+                        plan.SubmitPackedSweep(engine, stream, deviceMean, packed, small, boundary, region, kernel);
+                }
+                plan.SubmitPackedCommit(engine, stream, result, small);
+                engine.Synchronize();
+                plan.CheckStatus(work);
+                plan.CheckPackedStatus(small);
+                const auto a = work.temporary.Owned().To(R::Device::Host());
+                const auto b = result.Owned().To(R::Device::Host());
+                const auto expected = a.Read();
+                const auto actual = b.Read();
+                const auto gradient = grad.Owned().Read(), scales = metrics.CellScales().Read();
+                const I m = host.NRecDOF();
+                for (I i = 0; i < metrics.NumCell(); ++i)
+                    for (I j = 0; j < I(input.Width()); ++j)
+                    {
+                        const auto value = expected.View()(i, j);
+                        CHECK(actual.View()(i, j) == double(float(value)));
+                        if (limited && i % 3 == 2)
+                        {
+                            const double target = j % m < 3 ? gradient.View()(i, j / m * 3 + j % m) * scales.View()(i, 0) : 0.;
+                            CHECK(value == doctest::Approx((1 - settings.jacobiRelax) * double(float(.002 + .01 * (i + 7 * mpi.rank + j))) +
+                                                           settings.jacobiRelax * target)
+                                               .scale(1)
+                                               .epsilon(2e-13));
+                        }
+                    }
+            }
+        // A nonfinite Jacobi result must not be published. A failed
+        // sweep may leave scratch changed but cannot publish the iterate.
+        if (metrics.NumCell())
+        {
+            const auto saved = result.Owned().To(R::Device::Host());
+            x.Owned().Write().View()(0, 0) = std::numeric_limits<double>::quiet_NaN();
+            seed(x.Owned(), packed.Owned());
+            plan.SubmitPackedSweep(engine, stream, deviceMean, packed, small, boundary,
+                                   C::ReconstructionRegion::All, C::ReconstructionDeviceKernel::FP64V2);
+            plan.SubmitPackedCommit(engine, stream, result, small);
+            engine.Synchronize();
+            CHECK_THROWS(plan.CheckPackedStatus(small));
+            const auto unchanged = result.Owned().To(R::Device::Host());
+            const auto before = saved.Read(), after = unchanged.Read();
+            for (I i = 0; i < metrics.NumCell(); ++i)
+                for (I j = 0; j < I(input.Width()); ++j)
+                    CHECK(before.View()(i, j) == after.View()(i, j));
+        }
+    }
+}
+
+TEST_CASE("Packed V2 face Jacobi stores rounded coefficients with direct gradient LVR")
+{
+    for (I components : {4, 5, 6, 7})
+        CheckPackedV2(components);
+}
+
 TEST_CASE("Raw VR packs B and the full inverse independently while using the FP64 sweep")
 {
     constexpr I components = 6;

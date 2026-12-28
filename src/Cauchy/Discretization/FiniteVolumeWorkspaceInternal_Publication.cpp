@@ -98,6 +98,11 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(rhsState && rhsState->Current(state, incoming, time),
                               "prepared residual means, halo, interface packet or stage time changed");
+        if (reconstruction.packedWarm)
+        {
+            DNDS_check_throw_info(rhsPacked && rhsPacked->Current(reconstruction), "prepared FP32 reconstruction changed");
+            return;
+        }
         DNDS_check_throw_info(bool(rhsCoefficients) == bool(finalized) && (!finalized || rhsCoefficients->Current(finalized->Values())),
                               "prepared residual reconstruction changed");
         DNDS_check_throw_info(!rhsUnlimitedViscousCoefficients || rhsUnlimitedViscousCoefficients->Current(reconstruction.WarmValues()),

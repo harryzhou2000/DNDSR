@@ -272,6 +272,42 @@ TEST_CASE("Restart selection preserves legacy missing controls without changing 
     CHECK(modern.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
 }
 using CUDAProfile = C::CUDAKernelDeviceProfile;
+TEST_CASE("Packed coefficient storage requires the CUDA raw face V2 contract")
+{
+    C::DomainConfig domain;
+    domain.placement.ranks = {0};
+    auto &s = domain.settings;
+    s.mesh.dimension = 3;
+    CHECK(s.execution.vrCoefficientStorage == "fp64");
+    s.execution.vrCoefficientStorage = "fp32";
+    s.numerics.reconstruction = "variational";
+    s.numerics.limiter = "LVR";
+    s.numerics.cfv.maxOrder = 2;
+    s.numerics.cfv.SORInstead = false;
+    auto &storage = s.numerics.cfv.storage;
+    storage.representation = "raw";
+    storage.faceCoupling = true;
+    storage.inversePrecision = storage.rawBPrecision = "fp32";
+    CHECK_THROWS_WITH(C::ResolvedExecutionPlan::Resolve(domain), doctest::Contains("vrCoefficientStorage"));
+    s.execution.device = "cuda";
+    s.execution.fieldGrouping = "coupled";
+    s.execution.layout = "aos";
+    s.implicit.linear.method = "jacobi";
+    C::ResolveAutomaticCUDAKernels(s, CUDAProfile::Other, true);
+    CHECK(s.execution.reconstructionKernel == "fp64V2");
+#ifdef DNDS_USE_CUDA
+    CHECK_NOTHROW(C::ResolvedExecutionPlan::Resolve(domain));
+#endif
+    storage.faceCoupling = false;
+    CHECK_THROWS_WITH(C::ResolvedExecutionPlan::Resolve(domain), doctest::Contains("vrCoefficientStorage"));
+    storage.faceCoupling = true;
+    storage.inverseTriangle = true;
+    CHECK_THROWS_WITH(C::ResolvedExecutionPlan::Resolve(domain), doctest::Contains("vrCoefficientStorage"));
+    storage.inverseTriangle = false;
+    storage.rawBPrecision = "fp64";
+    CHECK_THROWS_WITH(C::ResolvedExecutionPlan::Resolve(domain), doctest::Contains("vrCoefficientStorage"));
+}
+
 TEST_CASE("Automatic CUDA policies select measured A100 kernels and preserve explicit overrides")
 {
     C::DomainSettings base;

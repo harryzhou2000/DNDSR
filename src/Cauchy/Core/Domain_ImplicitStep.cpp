@@ -1,3 +1,4 @@
+#include "Cauchy/Discretization/FiniteVolumeReconstructionStateInternal.hpp"
 #include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/Domain.hpp"
@@ -306,7 +307,19 @@ namespace DNDS::Cauchy
             return;
         }
         {
-            if (_state.restoreReconstruction)
+            if (_state.restoreReconstruction && _state.packedBackup)
+            {
+                auto &rec = *_state.reconstruction;
+                const auto ctx = _execution.ComputeStream().Context();
+                rec.packedWarm->Owned().CopyFrom(*_state.packedBackup, ctx).Wait();
+                if (rec.packedFlux)
+                    rec.packedFlux->Owned().CopyFrom(*_state.packedBackup, ctx).Wait();
+                if (_state.limitedVRBackup)
+                    rec.limitedVRHistory->CopyFrom(*_state.limitedVRBackup, ctx).Wait();
+                if (!rec.distinctFinalized && !rec.limitedVRHistory)
+                    rec.PublishFinalized();
+            }
+            else if (_state.restoreReconstruction)
                 _problem.finiteVolume.RestoreLocalReconstructionGuess(*_state.reconstruction, *_state.reconstructionBackup,
                                                                       _state.limitedVRBackup
                                                                           ? OptionalRef<const Runtime::Array<real>>(*_state.limitedVRBackup)
@@ -314,13 +327,25 @@ namespace DNDS::Cauchy
                                                                       _execution.ComputeStream());
             else
             {
-                const auto &guess = _problem.finiteVolume.ReconstructionGuess(*_state.reconstruction);
-                if (!_state.reconstructionBackup)
+                if (const auto &packed = _state.reconstruction->packedWarm)
                 {
-                    _state.reconstructionBackup.emplace(EquationDofOperations::NewVector(guess));
-                    _state.reconstructionBackup->Fields().SetName(_problem.name + "/reconstructionBackup", DNDS_ALLOCATION_SITE());
+                    if (!_state.packedBackup)
+                    {
+                        _state.packedBackup.emplace(packed->Owned().Layout(), packed->Device());
+                        _state.packedBackup->SetName(_problem.name + "/reconstructionBackup32", DNDS_ALLOCATION_SITE());
+                    }
+                    _state.packedBackup->CopyFrom(packed->Owned(), _execution.ComputeStream().Context()).Wait();
                 }
-                QueuedEquationOperations(_execution.ComputeStream()).Copy(*_state.reconstructionBackup, guess);
+                else
+                {
+                    const auto &guess = _problem.finiteVolume.ReconstructionGuess(*_state.reconstruction);
+                    if (!_state.reconstructionBackup)
+                    {
+                        _state.reconstructionBackup.emplace(EquationDofOperations::NewVector(guess));
+                        _state.reconstructionBackup->Fields().SetName(_problem.name + "/reconstructionBackup", DNDS_ALLOCATION_SITE());
+                    }
+                    QueuedEquationOperations(_execution.ComputeStream()).Copy(*_state.reconstructionBackup, guess);
+                }
                 if (const auto history = _problem.finiteVolume.LimitedVRHistory(*_state.reconstruction))
                 {
                     if (!_state.limitedVRBackup)

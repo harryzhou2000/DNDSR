@@ -488,6 +488,8 @@ namespace DNDS::Cauchy
                 return false;
         if (!_observedWarmEpochs.empty())
         {
+            if (reconstruction.packedWarm)
+                return !reconstruction.FinalizedCurrent() && _observedWarmEpochs.front() == reconstruction.packedWarm->Owned().MutationEpoch();
             if (!reconstruction.coefficients || reconstruction.FinalizedCurrent())
                 return false;
             const auto &warm = reconstruction.WarmValues();
@@ -496,6 +498,8 @@ namespace DNDS::Cauchy
                     return false;
             return true;
         }
+        if (reconstruction.packedWarm)
+            return work.rhsPacked && work.rhsPacked->Current(reconstruction);
         return !reconstruction.coefficients ||
                (reconstruction.FinalizedCurrent() && work.rhsCoefficients &&
                 work.rhsCoefficients->Current(reconstruction.FinalizedValues()) &&
@@ -522,6 +526,11 @@ namespace DNDS::Cauchy
         PublishFluxOrigin(false);
         if (!_state.reconstruction->FinalizedCurrent())
         {
+            if (_state.reconstruction->packedWarm)
+            {
+                _observedWarmEpochs.push_back(_state.reconstruction->packedWarm->Owned().MutationEpoch());
+                return;
+            }
             const auto &warm = _state.reconstruction->WarmValues();
             for (index f = 0; f < warm.PhysicalFieldNumber(); ++f)
                 _observedWarmEpochs.push_back(warm.PhysicalField(f).Owned().MutationEpoch());

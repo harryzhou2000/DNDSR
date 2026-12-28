@@ -179,6 +179,20 @@ namespace DNDS::Cauchy::CUDA
     };
     static_assert(std::is_trivially_copyable_v<RHSKernelControls>);
 
+    /// Compact, cell-major FP32 modal rows. The controller pins the typed
+    /// operands and checks their shapes before passing these borrowed pointers.
+    struct PackedFaceRows
+    {
+        const float *finalOwned = nullptr, *finalGhost = nullptr;
+        const float *warmOwned = nullptr, *warmGhost = nullptr;
+        index owned = 0, width = 0;
+        DNDS_HD_INLINE real Load(index cell, index j, bool viscous) const
+        {
+            const auto *row = cell < owned ? (viscous ? warmOwned : finalOwned) : (viscous ? warmGhost : finalGhost);
+            return row[(cell < owned ? cell : cell - owned) * width + j];
+        }
+    };
+
     /// Changing operands; geometry/physics publications are separate. Only
     /// combined uniform-row fields are supported. viscousData denotes primitive
     /// gradients when primitiveGradient is selected, otherwise optional
@@ -193,6 +207,7 @@ namespace DNDS::Cauchy::CUDA
         using IncomingPolicy = std::conditional_t<MeanPolicy::row_width == Runtime::DynamicExtent, Runtime::TableRows,
                                                   Runtime::FixedWidthRows<Runtime::TableRows, MeanPolicy::row_width>>;
         Runtime::PairReadView<real, Runtime::AccessBoundsChecks, MeanPolicy> mean;
+        PackedFaceRows packed;
         Runtime::PairReadView<real, Runtime::AccessBoundsChecks, CoefficientPolicy> reconstruction;
         Runtime::PairReadView<real, Runtime::AccessBoundsChecks, ViscousPolicy> viscousData;
         RHSField waveJump, pressureMinimum;

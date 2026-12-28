@@ -374,14 +374,14 @@ namespace DNDS::Cauchy
                                 continue;
                             const auto &old = _domains[i];
                             const auto &next = replacement[i];
-                            const EquationDofs *guess = nullptr;
+                            std::optional<EquationDofs> guess;
                             std::optional<Array> history;
                             if (old)
                             {
                                 const auto &fv = old->Discretization();
-                                guess = &fv.ReconstructionGuess(*old->_state.reconstruction);
+                                guess.emplace(fv.ExportReconstruction(*old->_state.reconstruction));
                                 history = fv.LimitedVRHistory(*old->_state.reconstruction);
-                                warm[d].emplace(EquationDofOperations::NewVector(next->Discretization().ReconstructionGuess(*next->_state.reconstruction)));
+                                warm[d].emplace(next->Discretization().NewReconstructionBuffer(*next->_state.reconstruction));
                             }
                             const auto add = [&](std::optional<Array> array) {
                                 const index width = array ? index(array->Layout().Width()) : 0;

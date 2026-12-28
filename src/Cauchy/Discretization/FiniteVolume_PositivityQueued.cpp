@@ -29,6 +29,47 @@ namespace DNDS::Cauchy
                                                                         view.width, view.stride, view.sizes, view.kind, view.device};
         }
     }
+#ifdef DNDS_USE_CUDA
+    template <class T, class Pin>
+    static void SubmitModalPP(R::EagerEngine &engine, const R::ExecutionStream &stream, const Pin &pin,
+                              const EquationDofs &input, const R::Array<T> &warm, R::Array<T> &flux,
+                              const R::Array<T> &empty, bool useInitial)
+    {
+        auto &data = *pin;
+        data.pending = true;
+        data.device->producer = stream;
+        auto &scratch = *data.device;
+        R::SubmitArrays(engine, stream, [pin, useInitial](R::ExecutionContext context, auto mean, auto initial, auto coefficients, auto status, auto count, auto minimum)
+                        { pin->VisitDeviceGeometry([&](const auto &geometry)
+                                                   {
+            const CUDA::ModalPositivityRequestT<std::decay_t<decltype(geometry)>> request{geometry, pin->policy, AoS(mean), AoS(initial),
+                                                       AoS(coefficients), {}, {}, useInitial};
+            CUDA::LimitPositiveModalCoefficients(context, request, {status, count, minimum}, pin->launch); }); }, R::ReadAs<R::UniformTableRows>(input.CoupledField().Owned()), R::ReadAs<R::UniformTableRows>(useInitial ? warm : empty), R::ReadWriteAs<R::UniformTableRows>(flux), R::WriteAs<R::FixedRows<1>>(scratch.partialStatus), R::WriteAs<R::FixedRows<1>>(scratch.partialCount), R::WriteAs<R::FixedRows<1>>(scratch.partialMinimum));
+        R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto partialStatus, auto partialCount, auto partialMinimum, auto status, auto count, auto minimum)
+                        {
+            // Only compact per-CTA summaries are merged. No cell status/flag or
+            // beta field is rescanned, and the controller observes no trial.
+            CUDA::FinalizeModalPositivity(context,
+                {partialStatus, partialCount, partialMinimum}, {status, count, minimum}); }, R::ReadWriteAs<R::FixedRows<1>>(scratch.partialStatus), R::ReadWriteAs<R::FixedRows<1>>(scratch.partialCount), R::ReadWriteAs<R::FixedRows<1>>(scratch.partialMinimum), R::WriteAs<R::FixedRows<1>>(scratch.status), R::WriteAs<R::FixedRows<1>>(scratch.count), R::WriteAs<R::FixedRows<1>>(scratch.minimum));
+    }
+#endif
+    void FiniteVolume::PositivityWorkspace::ApplyPacked(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                        const EquationDofs &input, const Algebra::DofField<float> &warm,
+                                                        Algebra::DofField<float> &flux)
+    {
+#ifdef DNDS_USE_CUDA
+        const TimelineScope timeline("Cauchy/FV/PolynomialPP");
+        input.RequireCompatible(state->prototype);
+        DNDS_check_throw_info(engine.Owns(stream) && state->device && warm.Space().Same(input.Space()) &&
+                                  flux.Space().Same(input.Space()) && warm.Width() == flux.Width() &&
+                                  warm.Width() == size_t(state->policy.modes * input.ComponentNumber()) &&
+                                  !warm.Owned().Storage().Overlaps(flux.Owned().Storage()),
+                              "invalid coupled FP32 polynomial PP fields");
+        SubmitModalPP(engine, stream, state, input, warm.Owned(), flux.Owned(), warm.Owned(), true);
+#else
+        DNDS_check_throw_info(false, "packed VR needs CUDA");
+#endif
+    }
     void FiniteVolume::PositivityWorkspace::Apply(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                   const EquationDofs &input, const EquationDofs &unlimited, EquationDofs &flux, bool refresh)
     {
@@ -108,21 +149,8 @@ namespace DNDS::Cauchy
                                   flux.CoupledField().Owned().Layout().Kind() == R::RowLayoutKind::Table &&
                                   (!useInitial || unlimited.CoupledField().Owned().Layout().Kind() == R::RowLayoutKind::Table),
                               "CUDA modal PP requires combined AoS fields");
-        data.pending = true;
-        data.device->producer = stream;
-        auto &scratch = *data.device;
-        R::SubmitArrays(engine, stream, [pin, useInitial](R::ExecutionContext context, auto mean, auto initial, auto coefficients, auto status, auto count, auto minimum)
-                        { pin->VisitDeviceGeometry([&](const auto &geometry)
-                                                   {
-            const CUDA::ModalPositivityRequestT<std::decay_t<decltype(geometry)>> request{geometry, pin->policy, AoS(mean), AoS(initial),
-                                                       AoS(coefficients), {}, {}, useInitial};
-            CUDA::LimitPositiveModalCoefficients(context, request, {status, count, minimum}, pin->launch); }); }, R::ReadAs<R::UniformTableRows>(input.CoupledField().Owned()), R::ReadAs<R::UniformTableRows>(useInitial ? unlimited.CoupledField().Owned() : data.owner->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(flux.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(scratch.partialStatus), R::WriteAs<R::FixedRows<1>>(scratch.partialCount), R::WriteAs<R::FixedRows<1>>(scratch.partialMinimum));
-        R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto partialStatus, auto partialCount, auto partialMinimum, auto status, auto count, auto minimum)
-                        {
-            // Only compact per-CTA summaries are merged. No cell status/flag or
-            // beta field is rescanned, and the controller observes no trial.
-            CUDA::FinalizeModalPositivity(context,
-                {partialStatus, partialCount, partialMinimum}, {status, count, minimum}); }, R::ReadWriteAs<R::FixedRows<1>>(scratch.partialStatus), R::ReadWriteAs<R::FixedRows<1>>(scratch.partialCount), R::ReadWriteAs<R::FixedRows<1>>(scratch.partialMinimum), R::WriteAs<R::FixedRows<1>>(scratch.status), R::WriteAs<R::FixedRows<1>>(scratch.count), R::WriteAs<R::FixedRows<1>>(scratch.minimum));
+        SubmitModalPP(engine, stream, pin, input, unlimited.CoupledField().Owned(), flux.CoupledField().Owned(),
+                      data.owner->deviceEmpty, useInitial);
 #else
         DNDS_check_throw_info(false, "CUDA modal PP is not built");
 #endif

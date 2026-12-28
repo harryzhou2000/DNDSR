@@ -170,6 +170,9 @@ namespace DNDS::CFV
         void NameOwnedBuffers() const;
         void FreezeBasis();
         void ValidateField(const FVField &field, index width) const;
+        template <class T>
+        void SubmitUnstructured(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const FVField &,
+                                const Algebra::DofField<T> &, Runtime::Array<real> &, int) const;
         void ValidateOutput(const FVField &mean, const FVField &coefficients, const Runtime::Array<real> &output, int derivative) const;
         void EvaluateDeviceValueGradient(const FVField &mean, const FVField &coefficients, const PolynomialSampleOutputs &outputs) const;
         void EvaluateCartesian(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
@@ -272,6 +275,8 @@ namespace DNDS::CFV
         /// including padded AoS and SoA, through explicit row/component strides.
         void Evaluate(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
                       const FVField &mean, const FVField &coefficients, Runtime::Array<real> &output, int derivative = 0) const;
+        void Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const FVField &,
+                      const Algebra::DofField<float> &, Runtime::Array<real> &, int derivative = 0) const;
         /// Value-only counterpart with the same shape, placement, geometry and
         /// lease contract. Common cached owned AoS queries use bounded CPU
         /// kernels; all other queries call Evaluate(..., 0). Keeping this

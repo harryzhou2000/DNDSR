@@ -28,7 +28,7 @@ static DNDS::MPIInfo mpi;
 
 namespace
 {
-    void Compare(const R::Array<real> &expected, const R::Array<real> &actual)
+    void Compare(const R::Array<real> &expected, const R::Array<real> &actual, real tolerance = 3e-8)
     {
         const auto a = expected.Read(), b = actual.Read();
         REQUIRE(a.View().RowCount() == b.View().RowCount());
@@ -39,7 +39,10 @@ namespace
                 CAPTURE(iCell);
                 CAPTURE(j);
                 CHECK(std::isfinite(b.View()(iCell, j)));
-                CHECK(b.View()(iCell, j) == doctest::Approx(a.View()(iCell, j)).epsilon(3e-8).scale(1));
+                if (tolerance == 0)
+                    CHECK(b.View()(iCell, j) == a.View()(iCell, j));
+                else
+                    CHECK(b.View()(iCell, j) == doctest::Approx(a.View()(iCell, j)).epsilon(tolerance).scale(1));
             }
     }
 }
@@ -303,6 +306,148 @@ TEST_CASE("Boundary momentum reduction selects compact face ranges across inline
         }
     }
 }
+TEST_CASE("Packed V2 LVR preserves PP publication across repeated spatial updates")
+{
+    int components = 5;
+    SUBCASE("flow P2, finalized PP") {}
+    SUBCASE("SA P3, aliased publication") { components = 6; }
+    SUBCASE("SST P3, separate viscous and PP fields") { components = 7; }
+    const int degree = components == 5 ? 2 : 3;
+    const bool pp = components != 6;
+    const int modes = degree == 2 ? 9 : 19;
+    CAPTURE(components);
+    auto mesh = CFVTest::CartesianHexes(mpi, 3);
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.execution.device = "cuda";
+    settings.execution.reconstructionKernel = "fp64V2";
+    auto &n = settings.numerics;
+    n.reconstruction = "variational";
+    n.cfv.maxOrder = degree;
+    n.cfv.SORInstead = false;
+    n.cfv.storage.representation = "raw";
+    n.cfv.storage.faceCoupling = true;
+    n.cfv.storage.rawBPrecision = n.cfv.storage.inversePrecision = "fp32";
+    n.reconstructionIterations = 2;
+    n.reconstructionTolerance = 1e-30;
+    n.reconstructionResidualCheckInterval = 1;
+    n.positivity = pp;
+    n.limiter = "LVR";
+    n.limitedVR = DNDS::CFV::LimitedVRSettings::ForVariant("v3");
+    n.viscousGradient = "polynomial";
+    if (components != 5)
+    {
+        mesh->BuildNodeWallDist([](auto zone)
+                                { return zone == 7; });
+        settings.equation.transport = "NewtonianFourier";
+        settings.equation.viscosity = .003;
+        settings.equation.rans.model = components == 6 ? "SA" : "KOmegaSST";
+        settings.equation.rans.viscosityReference = .01;
+        settings.implicit.sourceJacobianMode = "rhsQuadrature";
+        n.ransP1Overlay = true;
+        n.viscousLimited = components == 6;
+    }
+    settings.boundaries["7"].kind = "extrapolate";
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    const auto device = R::Device::CUDA(0);
+    const R::ExecutionContext copy{device, nullptr};
+    std::vector<R::Array<real>> expected, flux;
+    for (int run : {0, 1, 2})
+    {
+        CAPTURE(run);
+        settings.execution.overlap = run != 1;
+        settings.execution.kernels.rhsMapping = run == 1 ? "thread" : "ctaSegments";
+        settings.execution.vrCoefficientStorage = run ? "fp32" : "fp64";
+        C::FiniteVolume host(mesh, settings, equation);
+        auto plan = host.Placed(device, copy);
+        auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(components));
+        auto initial = host.Metrics().BuildField(components);
+        {
+            auto write = initial.Owned().Write();
+            const auto geometry = host.Metrics().AcquireRead();
+            for (I i = 0; i < initial.Owned().RowCount(); ++i)
+            {
+                const auto x = geometry.HostView().GetCellCent(i);
+                const auto u = equation.Gas().Conservative({1 + .01 * x[0], .1 + .02 * x[1], .03, .01, 1 + .01 * x[2]});
+                for (int j = 0; j < 5; ++j)
+                    write.View()(i, j) = u[j];
+                if (components > 5)
+                    write.View()(i, 5) = .02 + .001 * x[0];
+                if (components > 6)
+                    write.View()(i, 6) = 20 + .1 * x[1];
+            }
+        }
+        state.CoupledField().Owned().CopyFrom(initial.Owned(), copy).Wait();
+        auto rec = plan.BuildReconstructionState(state);
+        auto work = plan.BuildWorkspace(state);
+        auto rhs = C::EquationDofOperations::NewVector(state);
+        REQUIRE(bool(work->fields[0].packedVR) == bool(run));
+        REQUIRE(bool(work->fields[0].reconstruction) == !run);
+        if (run)
+        {
+            REQUIRE(rec->packedWarm);
+            REQUIRE(bool(rec->packedFlux) == pp);
+            const int fields = pp ? 2 : 1;
+            CHECK_FALSE(rec->coefficients);
+            CHECK_FALSE(rec->fluxCoefficients);
+            const auto info = plan.InspectReconstructionStorage(*rec);
+            CHECK(info.coefficientOwnedBytes == fields * state.CoupledField().Owned().RowCount() * components * modes * sizeof(float));
+            CHECK(info.coefficientGhostBytes == fields * state.CoupledField().Ghost().RowCount() * components * modes * sizeof(float));
+            CHECK(info.coefficientTransferBindings == fields);
+        }
+        C::DomainExecutionContext context(settings.execution);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            plan.Execute(state, *rec, *work, context, C::FiniteVolumeEvaluation::Spatial(rhs, 0));
+            CHECK(rec->FinalizedCurrent());
+            const auto residual = rhs.CoupledField().Owned().To(R::Device::Host());
+            if (!run)
+            {
+                expected.push_back(rec->FinalizedValues().CoupledField().Owned().To(R::Device::Host()));
+                flux.push_back(residual.Clone());
+            }
+            else
+            {
+                const auto coefficients = rec->PackedFinal().Owned().To(R::Device::Host());
+                const auto values = coefficients.Read();
+                const auto reference = expected[pass].Read();
+                for (I i = 0; i < I(coefficients.RowCount()); ++i)
+                    for (I j = 0; j < components * modes; ++j)
+                        CHECK(values.View()(i, j) == doctest::Approx(reference.View()(i, j)).epsilon(1e-7).scale(1.));
+                Compare(flux[pass], residual, 1e-7);
+                if (!pass)
+                    continue;
+                const auto donor = plan.PublishInterfaceDonor(state, *rec, *work, true);
+                donor.Validate();
+                const auto snapshot = plan.ExportReconstruction(*rec);
+                const auto finalized = plan.ExportReconstruction(*rec, true);
+                const auto saved = snapshot.CoupledField().Owned().To(R::Device::Host());
+                plan.ResetReconstruction(*rec, *work, context.ComputeStream());
+                CHECK_FALSE(rec->FinalizedCurrent());
+                CHECK_THROWS(donor.Validate());
+                plan.RestoreReconstructionGuess(*rec, snapshot, {}, context.ComputeStream());
+                CHECK_FALSE(rec->FinalizedCurrent());
+                Compare(saved, plan.ExportReconstruction(*rec).CoupledField().Owned().To(R::Device::Host()), 0.);
+                plan.RestoreReconstructionState(*rec, snapshot, finalized, {}, context.ComputeStream());
+                CHECK(rec->FinalizedCurrent());
+                Compare(finalized.CoupledField().Owned().To(R::Device::Host()),
+                        plan.ExportReconstruction(*rec, true).CoupledField().Owned().To(R::Device::Host()), 0.);
+                if (components == 5)
+                {
+                    auto overflow = saved.Clone();
+                    if (overflow.RowCount())
+                        overflow.Write().View()(0, 0) = 1e100;
+                    auto invalid = plan.NewReconstructionBuffer(*rec);
+                    invalid.CoupledField().Owned().CopyFrom(overflow, copy).Wait();
+                    CHECK_THROWS(plan.RestoreReconstructionGuess(*rec, invalid, {}, context.ComputeStream()));
+                    CHECK(rec->FinalizedCurrent());
+                    Compare(saved, plan.ExportReconstruction(*rec).CoupledField().Owned().To(R::Device::Host()), 0.);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA")
 {
     // Exercise the production operator entry, not an independently reproduced
@@ -411,6 +556,8 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             auto tau = hostTau.To(device, copy);
             auto matrix = plan.BuildLinearProblem(state, C::DiagonalStorage::Block);
             auto evaluated = plan.BuildLinearProblem(state, C::DiagonalStorage::Block, C::OffDiagonalStorage::DirectEvaluated);
+            CHECK_FALSE(evaluated->HasAssembledOffDiagonal());
+            CHECK_THROWS(evaluated->OffDiagonal());
             std::shared_ptr<C::LinearProblemContext> nativeAMG, uploadedAMG;
             std::unique_ptr<C::LocalAMGPreconditioner> nativePreconditioner, uploadedPreconditioner;
             if (backend == 2 && scenario != 1 && DNDS::Algebra::AmgXPreconditioner::Available())

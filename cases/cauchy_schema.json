@@ -1014,6 +1014,11 @@
                 "default": "caller",
                 "description": "MPI payload execution: caller (default) or worker (CPU Direct/HostPacked, requires MPI_THREAD_MULTIPLE)"
               },
+              "vrCoefficientStorage": {
+                "type": "string",
+                "default": "fp64",
+                "description": "fp64 or fp32 storage for VR warm, Jacobi, finalized and halo coefficients. FP32 requires CUDA V2, raw FP32 face B and full FP32 inverse."
+              },
               "reconstructionKernel": {
                 "type": "string",
                 "default": "auto",
@@ -4998,6 +5003,11 @@
               "type": "string",
               "default": "caller",
               "description": "MPI payload execution: caller (default) or worker (CPU Direct/HostPacked, requires MPI_THREAD_MULTIPLE)"
+            },
+            "vrCoefficientStorage": {
+              "type": "string",
+              "default": "fp64",
+              "description": "fp64 or fp32 storage for VR warm, Jacobi, finalized and halo coefficients. FP32 requires CUDA V2, raw FP32 face B and full FP32 inverse."
             },
             "reconstructionKernel": {
               "type": "string",
@@ -9008,6 +9018,11 @@
                     "type": "string",
                     "default": "caller",
                     "description": "MPI payload execution: caller (default) or worker (CPU Direct/HostPacked, requires MPI_THREAD_MULTIPLE)"
+                  },
+                  "vrCoefficientStorage": {
+                    "type": "string",
+                    "default": "fp64",
+                    "description": "fp64 or fp32 storage for VR warm, Jacobi, finalized and halo coefficients. FP32 requires CUDA V2, raw FP32 face B and full FP32 inverse."
                   },
                   "reconstructionKernel": {
                     "type": "string",
@@ -13136,8 +13151,8 @@
           },
           "refreshCadence": {
             "type": "string",
-            "default": "stageFrozen",
-            "description": "stageFrozen or nonlinearIteration value refresh policy"
+            "default": "nonlinearIteration",
+            "description": "nonlinearIteration refreshes each implicit update. stageFrozen requires explicit time integration."
           },
           "coarseBoxesPerRank": {
             "type": "integer",

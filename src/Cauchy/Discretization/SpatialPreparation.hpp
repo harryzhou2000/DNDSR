@@ -16,7 +16,7 @@ namespace DNDS::Cauchy
         struct Halo
         {
             const FiniteVolume &plan;
-            CFV::FVField &field;
+            std::variant<std::reference_wrapper<CFV::FVField>, std::reference_wrapper<Algebra::DofField<float>>> field;
             std::string channel = "cauchy-field";
         };
         struct Reconstruction

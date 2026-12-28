@@ -444,6 +444,8 @@ namespace DNDS::Cauchy
         /// status/count/minimum only after the enclosing reporting drain.
         void Apply(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                    const EquationDofs &input, const EquationDofs &unlimited, EquationDofs &flux, bool refresh);
+        void ApplyPacked(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &input,
+                         const Algebra::DofField<float> &warm, Algebra::DofField<float> &flux);
         std::pair<index, real> LocalStatistics() const;
         std::pair<index, real> GlobalStatistics() const;
     };

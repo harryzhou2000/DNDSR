@@ -127,14 +127,14 @@ namespace DNDS::CFV::Detail::CartesianStaged
                         const Scalar r = DNDS::Math::ScalarCast<Scalar>(view.relaxation), p = DNDS::Math::ScalarCast<Scalar>(penalty);
                         Scalar value = (Scalar(1) - r) * DNDS::Math::ScalarCast<Scalar>(view.coefficients(cell, i));
                         if (penalty > 0)
-                            value += r * p * DNDS::Math::ScalarCast<Scalar>(view.target(cell, i));
+                            value += r * p * DNDS::Math::ScalarCast<Scalar>(view.Target(cell, i));
                         result = DNDS::Math::ScalarCast<real>(value);
                     }
                     else
                     {
                         result = (1 - view.relaxation) * view.coefficients(cell, i);
                         if (penalty > 0)
-                            result += view.relaxation * penalty * view.target(cell, i);
+                            result += view.relaxation * penalty * view.Target(cell, i);
                     }
                     if (!std::isfinite(result))
                         atomicExch(&status(0, 0), 1);
@@ -304,14 +304,14 @@ namespace DNDS::CFV::Detail::CartesianStaged
                     const Scalar r = DNDS::Math::ScalarCast<Scalar>(view.relaxation), p = DNDS::Math::ScalarCast<Scalar>(penalty);
                     Scalar value = (Scalar(1) - r) * DNDS::Math::ScalarCast<Scalar>(view.coefficients(cell, i)) + r * (Scalar(1) - p) * correction;
                     if (penalty > 0)
-                        value += r * p * DNDS::Math::ScalarCast<Scalar>(view.target(cell, i));
+                        value += r * p * DNDS::Math::ScalarCast<Scalar>(view.Target(cell, i));
                     result = DNDS::Math::ScalarCast<real>(value);
                 }
                 else
                 {
                     result = (1 - view.relaxation) * view.coefficients(cell, i) + weight * DNDS::Math::ScalarCast<real>(correction);
                     if (penalty > 0)
-                        result += view.relaxation * penalty * view.target(cell, i);
+                        result += view.relaxation * penalty * view.Target(cell, i);
                 }
                 if (!std::isfinite(result))
                     atomicExch(&status(0, 0), 1);
