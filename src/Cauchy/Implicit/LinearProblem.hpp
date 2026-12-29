@@ -229,16 +229,11 @@ namespace DNDS::Cauchy
         /// No index conversion, sorting or rank-local filtering is performed.
         const LinearPatternStorage &HostPattern() const { return Layout().hostRows ? *Layout().hostRows : Layout().rows; }
         const LinearPatternStorage &ResidentPattern() const { return Layout().rows; }
-        /// Validate an immutable producer stencil once, then compare identity.
-        /// Caller serializes preparation with context use. Retaining the token
-        /// prevents address reuse; a new mesh/order supplies a new token.
-        void ValidateColumns(const std::shared_ptr<const LinearPatternStorage> &columns)
-        {
-            if (_validatedColumns == columns && columns)
-                return;
-            DNDS_check_throw_info(columns && columns->CopyColumns() == Columns(), "linear producer stencil differs");
-            _validatedColumns = columns;
-        }
+        /// Pin the immutable producer stencil at setup. Its identity covers
+        /// local numbering and column order, including ghosts. A changed
+        /// stencil requires a fresh context, even if the row count matches.
+        /// The caller serializes preparation with context use.
+        void ValidateColumns(const std::shared_ptr<const LinearPatternStorage> &columns);
         std::vector<index> Order() const { return HostPattern().CopyOrder(); }
         std::vector<index> Core() const { return HostPattern().CopyCore(); }
         std::vector<index> HaloDependent() const { return HostPattern().CopyDependent(); }

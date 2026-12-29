@@ -36,6 +36,7 @@ namespace DNDS::Cauchy
         struct Geometry
         {
             std::weak_ptr<const Data> owner;
+            std::shared_ptr<const LinearPatternStorage> columns;
             std::shared_ptr<const Algebra::DofSpace::Partition> partition;
             std::shared_ptr<const JacobianGeometryStorage> storage;
             std::optional<JacobianGeometryStorage::ReadAccess> read;
@@ -69,7 +70,8 @@ namespace DNDS::Cauchy
                 prepared->owner = fv._data;
                 prepared->partition = output.Space().Pin();
                 const auto stencil = fv._data->stencil.Read();
-                prepared->storage = std::make_shared<JacobianGeometryStorage>(stencil, output.Columns());
+                prepared->columns = fv._data->jacobianColumns;
+                prepared->storage = std::make_shared<JacobianGeometryStorage>(stencil, prepared->columns->CopyColumns());
                 prepared->read.emplace(prepared->storage->Read());
                 geometryOwner = std::move(prepared);
             }
@@ -91,6 +93,7 @@ namespace DNDS::Cauchy
         }
         index Components() const override { return 5; }
         std::shared_ptr<const Algebra::DofSpace::Partition> RowSpaceIdentity() const override { return geometryOwner->partition; }
+        std::shared_ptr<const LinearPatternStorage> ColumnPattern() const override { return geometryOwner->columns; }
         std::vector<std::vector<index>> Columns() const override { return geometryOwner->storage->CopyColumns(); }
         index RowNumber() const override { return geometry.columns.RowCount(); }
         index BlockNumber(index iRow) const override { return geometry.columns.RowSize(iRow); }

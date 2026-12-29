@@ -416,15 +416,14 @@
       `Run ID: ${s.runId} | Prefix: ${s.prefix || "—"} | Endpoint: ${s.url || "disk-only"} | Rev: ${s.appliedConfigRevision ?? 0}`;
 
     // Domain selector
-    const domains = d.manifest?.domains || [];
     const sel = $("sel-domain");
-    const count = Math.max(1, domains.length || s.domainCount || 1);
+    const count = Math.max(1, d.configuration?.domains?.length || d.manifest?.domains?.length || s.domainCount || 1);
     if (sel.options.length !== count) {
       sel.innerHTML = "";
       for (let i = 0; i < count; i++) {
         const opt = document.createElement("option");
         opt.value = String(i);
-        opt.textContent = domains[i]?.name ? `D${i}: ${domains[i].name}` : `Domain ${i}`;
+        opt.textContent = domainLabel(i);
         sel.appendChild(opt);
       }
     }
@@ -575,9 +574,243 @@
     const steps = $("steering-steps").valueAsNumber;
     const tEnd = $("steering-tEnd")?.valueAsNumber ?? state.detail.summary.physicalTimeTarget;
     const end = stepLimit(steps, tEnd);
-    if (tEnd > 0) hint.textContent = "tEnd takes precedence.";
+    if (tEnd > 0) hint.textContent = "End time takes precedence.";
     else if (end !== null) hint.textContent = `Start ${launchStep()} + ${steps} → step ${end}`;
     else hint.textContent = "Includes steps already taken this launch.";
+  }
+
+  function domainLabel(index) {
+    const { configuration, manifest } = state.detail;
+    const name = configuration?.domains?.[index]?.name ||
+      manifest?.domains?.find((domain, i) => (domain.index ?? i) === index)?.name;
+    return name ? `${name} (D${index})` : `Domain ${index}`;
+  }
+
+  const domainPath = /^\/domains\/(\d+)\/(?:settings\/)?(.+)$/;
+  const timeLabels = {
+    "/time/steps": "Steps this launch",
+    "/time/tEnd": "End time",
+    "/time/wallSeconds": "Wall time limit (s)",
+    "/time/cfl": "Physical CFL",
+    "/time/dt": "Time step (dt)",
+    "/time/steadyTolerance": "Steady tolerance",
+  };
+  const controlGroups = [
+    ["Nonlinear solver", {
+      "implicit/minIterations": "Minimum iterations",
+      "implicit/iterations": "Maximum iterations",
+      "implicit/relativeTolerance": "Relative tolerance",
+      "implicit/absoluteTolerance": "Absolute tolerance",
+    }],
+    ["Pseudo-time CFL", {
+      "implicit/pseudoCFL": "Initial CFL",
+      "implicit/maxPseudoCFL": "Maximum CFL",
+      "implicit/pseudoGrowth": "Growth factor",
+      "implicit/pseudoGrowthStart": "Growth starts at iteration",
+    }],
+    ["Relaxation", {
+      "implicit/relaxation": "Flow",
+      "implicit/ransRelaxation": "RANS",
+    }],
+    ["Linear solver", {
+      "implicit/linear/iterations": "Maximum iterations",
+      "implicit/linear/relativeTolerance": "Relative tolerance",
+      "implicit/linear/absoluteTolerance": "Absolute tolerance",
+    }],
+  ];
+
+  function domainScope(indices) {
+    const total = state.detail.configuration?.domains?.length || state.detail.summary.domainCount;
+    if (!indices.size) return "All domains";
+    if (indices.size === total && total > 1) return `All domains (${total})`;
+    if (indices.size > 3) return `${indices.size} of ${total} domains`;
+    return [...indices].map(domainLabel).join(", ");
+  }
+
+  // Review the patch itself, including edits made in a different menu scope.
+  function steeringChanges() {
+    const changes = new Map();
+    for (const [pointer, value] of Object.entries(state.dirtySteering)) {
+      const match = pointer.match(domainPath);
+      const key = match?.[2] || pointer;
+      const id = JSON.stringify([key, value]);
+      if (!changes.has(id)) {
+        const group = controlGroups.find(([, labels]) => Object.hasOwn(labels, key));
+        const label = group ? `${group[0]} · ${group[1][key]}` : timeLabels[key] || key;
+        changes.set(id, { label, value, indices: new Set(), previous: new Set() });
+      }
+      const change = changes.get(id);
+      if (match) change.indices.add(Number(match[1]));
+      change.previous.add(getPointer(state.detail.configuration, pointer));
+    }
+    return [...changes.values()].map(({ label, value, indices, previous }) => {
+      const before = previous.size > 1 ? "Mixed" : [...previous][0] ?? "—";
+      return `${domainScope(indices)} · ${label}   ${before} → ${value}`;
+    });
+  }
+
+  function updateSteeringPreview() {
+    const changes = steeringChanges();
+    $("steering-preview").textContent = changes.join("\n") || "No changes to apply.";
+    $("btn-apply-steering").disabled = !state.detail.summary.canSteer || !changes.length;
+    $("btn-discard-steering").hidden = !changes.length;
+  }
+
+  // A shared control has one pointer. A domain control can target several
+  // distinct pointers, with a different baseline for each one.
+  function controlField(fields, id, name, scope, dirtyMap) {
+    const { pointer, type, minimum, maximum, description } = fields[0];
+    const targets = fields.map(f => [f.pointer, getPointer(state.detail.configuration, f.pointer)]);
+    const multiple = fields.length > 1;
+    const path = multiple ? pointer.replace(/^\/domains\/\d+\//, "/domains/*/") : pointer;
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    const label = document.createElement("label");
+    label.textContent = name;
+    label.htmlFor = id;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.id = id;
+    input.name = path;
+    input.title = label.title = `${path}\n${description || ""}`;
+    input.setAttribute("aria-label", `${scope} · ${name}`);
+    input.step = type === "integer" ? "1" : "any";
+    if (minimum !== undefined) input.min = String(minimum);
+    if (maximum !== undefined) input.max = String(maximum);
+    input.disabled = !state.detail.summary.canSteer;
+
+    function showValue() {
+      const values = new Set(targets.map(([key, original]) => dirtyMap[key] ?? original));
+      input.value = values.size === 1 ? [...values][0] ?? "" : "";
+      input.placeholder = values.size > 1 ? "Mixed" : "";
+      input.classList.toggle("dirty", targets.some(([key]) => key in dirtyMap));
+    }
+    showValue();
+    input.addEventListener("input", () => {
+      let changed = false;
+      for (const [key, original] of targets) {
+        if (input.value !== "" && (original == null || input.valueAsNumber !== Number(original))) {
+          dirtyMap[key] = input.valueAsNumber;
+          changed = true;
+        } else {
+          delete dirtyMap[key];
+        }
+      }
+      input.classList.toggle("dirty", changed);
+      if (dirtyMap === state.dirtySteering) updateSteeringPreview();
+    });
+    input.addEventListener("blur", () => {
+      if (input.value === "" && !input.validity.badInput) showValue();
+    });
+    wrap.append(label, input);
+    return wrap;
+  }
+
+  function buildForm(id, fields, dirtyMap) {
+    const box = $(id);
+    box.replaceChildren();
+    for (const field of fields) {
+      const key = field.pointer.replace(/^\/(output|time)\//, "");
+      const inputId = field.pointer.startsWith("/time/") ? "steering-" + key : id + "-" + key;
+      const wrap = controlField([field], inputId, timeLabels[field.pointer] || key, "All domains", dirtyMap);
+      const input = wrap.querySelector("input");
+      if (field.pointer === "/time/steps" || field.pointer === "/time/tEnd") {
+        input.addEventListener("input", updateStepPreview);
+        input.addEventListener("blur", updateStepPreview);
+      }
+      if (field.pointer === "/time/steps") {
+        const hint = document.createElement("span");
+        hint.id = "step-preview";
+        input.setAttribute("aria-describedby", hint.id);
+        wrap.appendChild(hint);
+      }
+      box.appendChild(wrap);
+    }
+  }
+
+  function buildSteering(fields) {
+    // Only expose pointers advertised by this solver. A menu change rebuilds
+    // the visible inputs without modifying the patch or the history selector.
+    const shared = [], indices = new Set(), rows = new Map();
+    for (const field of fields) {
+      const match = field.pointer.match(domainPath);
+      if (!match) {
+        shared.push(field);
+        continue;
+      }
+      const index = Number(match[1]), key = match[2];
+      indices.add(index);
+      if (!rows.has(key)) rows.set(key, new Map());
+      rows.get(key).set(index, field);
+    }
+    buildForm("form-steering-fields", shared, state.dirtySteering);
+    $("shared-controls").hidden = !shared.length;
+    $("domain-controls").hidden = !indices.size;
+    const menu = $("sel-steering-domain");
+    const previous = menu.value;
+    const domains = [...indices].sort((a, b) => a - b);
+    const count = state.detail.configuration?.domains?.length || state.detail.summary.domainCount || domains.length;
+    menu.replaceChildren(new Option(`All domains (${count})`, "all"));
+    for (const index of domains) menu.add(new Option(domainLabel(index), String(index)));
+    if (previous && indices.has(Number(previous))) menu.value = previous;
+
+    let selection = menu.value;
+    const box = $("domain-settings");
+    menu.onchange = () => {
+      const invalid = box.querySelector("input:invalid");
+      if (invalid) {
+        menu.value = selection;
+        invalid.reportValidity();
+        return;
+      }
+      selection = menu.value;
+      renderDomainFields(rows, selection, count);
+    };
+    renderDomainFields(rows, selection, count);
+    updateSteeringPreview();
+    updateStepPreview();
+  }
+
+  function renderDomainFields(rows, selection, count) {
+    const box = $("domain-settings");
+    box.replaceChildren();
+    const all = selection === "all";
+    const scope = all ? "All domains" : domainLabel(Number(selection));
+    $("scope-hint").textContent = all && count > 1
+      ? "Editing a value sets it across all domains. Mixed values stay unchanged until edited."
+      : "Solver edits here affect only " + (all ? "this domain" : scope) + ".";
+    const remaining = new Set(rows.keys());
+    function group(title, labels) {
+      const grid = document.createElement("div");
+      grid.className = "form-grid";
+      for (const [key, label] of Object.entries(labels)) {
+        const row = rows.get(key);
+        if (!row) continue;
+        remaining.delete(key);
+        const targets = all ? [...row.values()] : [row.get(Number(selection))];
+        if (!targets[0]) continue;
+        const field = controlField(targets, "solver-" + key, label, `${scope} · ${title}`, state.dirtySteering);
+        if (all && targets.length !== count) {
+          const input = field.querySelector("input");
+          input.disabled = true;
+          input.value = "";
+          input.placeholder = "Select a domain";
+        }
+        grid.appendChild(field);
+      }
+      if (!grid.childElementCount) return;
+      const heading = document.createElement("h4");
+      heading.textContent = title;
+      if (count > 1 && (title === "Nonlinear solver" || title === "Linear solver")) {
+        const note = document.createElement("span");
+        note.className = "muted-xs";
+        note.textContent = title === "Linear solver" ? "Values must match across domains" : "Each stage waits for all domains";
+        heading.appendChild(note);
+      }
+      box.append(heading, grid);
+    }
+    for (const [title, labels] of controlGroups) group(title, labels);
+    group("Other settings", Object.fromEntries([...remaining].map(key => [key, key])));
   }
 
   function renderSteering() {
@@ -587,7 +820,6 @@
     $("steering-offline-banner").hidden = online;
     $("btn-apply-output").disabled = !online;
     $("btn-trigger-snapshot").disabled = !online;
-    $("btn-apply-steering").disabled = !online;
     $("btn-stop-run").disabled = !online;
 
     const schema = d.mutableSchema;
@@ -595,60 +827,15 @@
     const memory = $("chk-snap-memory");
     memory.disabled = !online || !schema?.snapshotOutputs?.includes("memory") || !cfg?.output?.diagnostics?.allocations;
     if (memory.disabled) memory.checked = false;
-    const schemaKey = `${d.summary.runId}:${d.summary.appliedConfigRevision}:${online}`;
-    if (schema && schemaKey !== state.renderedSchemaKey) {
+    $("steering-controls").hidden = !online && !schema?.categories;
+    const schemaKey = `${d.summary.runId}:${d.summary.appliedConfigRevision}:${online}:${Boolean(schema?.categories)}`;
+    if (schemaKey !== state.renderedSchemaKey) {
       state.renderedSchemaKey = schemaKey;
       state.dirtyOutput = {};
       state.dirtySteering = {};
 
-      const buildForm = (containerId, fields, dirtyMap) => {
-        const box = $(containerId);
-        box.innerHTML = "";
-        for (const f of fields || []) {
-          const curVal = getPointer(cfg, f.pointer);
-          const wrap = document.createElement("div");
-          wrap.className = "field";
-          const label = document.createElement("label");
-          label.textContent = f.pointer.replace(/^\/(output|time)\//, "").replace(/^\/domains\/(\d+)\/settings\/implicit\//, "D$1 implicit.");
-          label.title = `${f.pointer}\n${f.description || ""}`;
-          const input = document.createElement("input");
-          if (f.pointer === "/time/steps" || f.pointer === "/time/tEnd") {
-            input.id = "steering-" + f.pointer.slice(6);
-            label.htmlFor = input.id;
-            input.addEventListener("input", updateStepPreview);
-          }
-          input.type = "number";
-          input.step = f.type === "integer" ? "1" : "any";
-          if (f.minimum !== undefined) input.min = String(f.minimum);
-          if (f.maximum !== undefined) input.max = String(f.maximum);
-          input.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
-          input.disabled = !online;
-          input.addEventListener("input", () => {
-            const raw = input.value.trim();
-            if (raw === "" || Number(raw) === Number(curVal)) {
-              delete dirtyMap[f.pointer];
-              input.classList.remove("dirty");
-            } else {
-              dirtyMap[f.pointer] = f.type === "integer" ? parseInt(raw, 10) : Number(raw);
-              input.classList.add("dirty");
-            }
-          });
-          wrap.appendChild(label);
-          wrap.appendChild(input);
-          if (f.pointer === "/time/steps") {
-            label.textContent = "Steps this launch";
-            label.title = "/time/steps includes all accepted steps since this launch began";
-            const hint = document.createElement("span");
-            hint.id = "step-preview";
-            input.setAttribute("aria-describedby", hint.id);
-            wrap.appendChild(hint);
-          }
-          box.appendChild(wrap);
-        }
-      };
-
-      buildForm("form-output-fields", schema.categories?.output || [], state.dirtyOutput);
-      buildForm("form-steering-fields", schema.categories?.steering || [], state.dirtySteering);
+      buildForm("form-output-fields", schema?.categories?.output || [], state.dirtyOutput);
+      buildSteering(schema?.categories?.steering || []);
     }
     updateStepPreview();
 
@@ -659,19 +846,24 @@
     if (!updates.length) {
       tbl.innerHTML = `<tbody><tr><td class="muted-xs">No live commands sent yet.</td></tr></tbody>`;
     } else {
-      tbl.innerHTML = `<thead><tr><th>Rev</th><th>Kind</th><th>Category</th><th>Boundary</th><th>State</th><th>Applied At</th><th>Details</th></tr></thead><tbody>` +
-        [...updates].reverse().map((u) => {
-          const where = u.state === "applied" ? `S${u.appliedStep} st${u.appliedStage} it${u.appliedIteration}` : "—";
-          return `<tr>
-            <td>#${u.revision}</td>
-            <td>${u.kind}</td>
-            <td><span class="cat-badge ${u.category === "steering" ? "cat-steering" : "cat-output"}">${u.category}</span></td>
-            <td>${u.applyAt}</td>
-            <td><strong>${u.state}</strong></td>
-            <td>${where}</td>
-            <td><code>${u.patch ? JSON.stringify(u.patch) : (u.message || "")}</code></td>
-          </tr>`;
-        }).join("") + `</tbody>`;
+      tbl.innerHTML = `<thead><tr><th>Rev</th><th>Kind</th><th>Category</th><th>Scope</th><th>Boundary</th><th>State</th><th>Applied At</th><th>Details</th></tr></thead>`;
+      const body = tbl.createTBody();
+      for (const u of [...updates].reverse()) {
+        const pointers = Object.keys(u.patch || {});
+        const domains = new Set(pointers.map(p => p.match(domainPath)).filter(Boolean).map(m => Number(m[1])));
+        const shared = domains.size && pointers.some(p => !domainPath.test(p));
+        const row = body.insertRow();
+        row.insertCell().textContent = "#" + u.revision;
+        row.insertCell().textContent = u.kind;
+        const badge = row.insertCell().appendChild(document.createElement("span"));
+        badge.className = "cat-badge " + (u.category === "steering" ? "cat-steering" : "cat-output");
+        badge.textContent = u.category;
+        row.insertCell().textContent = (shared ? "Shared + " : "") + domainScope(domains);
+        row.insertCell().textContent = u.applyAt;
+        row.insertCell().appendChild(document.createElement("strong")).textContent = u.state;
+        row.insertCell().textContent = u.state === "applied" ? `S${u.appliedStep} st${u.appliedStage} it${u.appliedIteration}` : "—";
+        row.insertCell().appendChild(document.createElement("code")).textContent = u.patch ? JSON.stringify(u.patch) : (u.message || "");
+      }
     }
   }
 
@@ -813,8 +1005,9 @@
         });
       }
     }
-    for (const id of ["sel-domain", "sel-bound-comp", "sel-bc", "tbl-boundaries",
-      "tbl-updates", "tbl-latest", "form-output-fields", "form-steering-fields",
+    $("sel-steering-domain").onchange = null;
+    for (const id of ["sel-domain", "sel-steering-domain", "sel-bound-comp", "sel-bc", "tbl-boundaries",
+      "tbl-updates", "tbl-latest", "form-output-fields", "form-steering-fields", "domain-settings", "steering-preview",
       "pre-config", "run-path-line", "res-series-hint"]) $(id).replaceChildren();
     for (const id of ["kpi-step", "kpi-time", "kpi-wall", "kpi-res", "kpi-ratio",
       "kpi-cfl", "history-meta", "bc-meta"]) $(id).textContent = "—";
@@ -828,6 +1021,7 @@
     $("bc-empty").hidden = true;
     $("bc-charts").hidden = true;
     $("steering-offline-banner").hidden = true;
+    $("steering-controls").hidden = true;
     delete $("sel-bc").dataset.key;
     const run = state.runs.find(item => item.runId === runId);
     $("run-title").textContent = run?.label || runId || "—";
@@ -924,6 +1118,7 @@
 
     $("sel-domain").addEventListener("change", (e) => {
       state.domain = Number(e.target.value);
+      state.history = null;
       state.bcName = null;
       refreshSelected();
     });
@@ -968,6 +1163,7 @@
 
     // Steering actions
     $("btn-apply-output").addEventListener("click", async () => {
+      if (document.querySelector("#form-output-fields input:invalid")?.reportValidity() === false) return;
       if (!Object.keys(state.dirtyOutput).length) {
         toast("No output fields modified"); return;
       }
@@ -1002,11 +1198,17 @@
       } catch (err) { toast(`Snapshot failed: ${err.message}`, true); }
     });
 
+    $("btn-discard-steering").addEventListener("click", () => {
+      state.dirtySteering = {};
+      buildSteering(state.detail.mutableSchema.categories.steering);
+    });
+
     $("btn-apply-steering").addEventListener("click", async () => {
+      if (document.querySelector(".steering-numerics input:invalid")?.reportValidity() === false) return;
       const keys = Object.keys(state.dirtySteering);
       if (!keys.length) { toast("No steering fields modified"); return; }
       const applyAt = $("sel-steering-boundary").value;
-      if (!window.confirm(`Apply simulation steering patch (${keys.length} field(s)) at next ${applyAt} boundary?\n\n${JSON.stringify(state.dirtySteering, null, 2)}`)) {
+      if (!window.confirm(`Apply these changes to ${state.detail.summary.label} at the next ${applyAt} boundary?\n\n${steeringChanges().join("\n")}`)) {
         return;
       }
       const rid = state.selectedRunId;

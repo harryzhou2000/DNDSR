@@ -207,8 +207,15 @@ preconditioners, linear stopping controls, SGS exchange settings and
 polynomial multigrid schedules. A level-specific smoother can differ from
 the fine solver if every domain uses that smoother at that level.
 A mismatch is rejected even with `linearCoupling` set to `auto` or
-`perDomain`. Separate systems retain their own convergence histories
-and can finish on different iterations.
+`perDomain`. Separate linear solves retain their own convergence histories
+and can finish on different linear iterations.
+
+The nonlinear stage ends when every domain meets its stopping criteria or
+reaches its own cap. With minima of five and eight, the earliest shared
+finish is eight corrections. By default, all domains below their caps keep
+updating until the shared finish. Set `time.holdConvergedDomains` to `true`
+to skip corrections on domains that already meet their targets. Held domains
+still supply interface data and recheck convergence each round.
 
 Use the [implicit controls](../architecture/CauchyImplicit.md) for assembled
 CPU ILU or SGS, CPU or CUDA block Jacobi, or CUDA AmgX. The default `linearCoupling` value `auto` resolves to

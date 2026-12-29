@@ -248,6 +248,7 @@ namespace DNDS::Cauchy
                 group.communication = _placement.ControlContext();
                 group.reductions.Emplace(_controlReductions);
                 group.policy = _updatePolicy;
+                group.holdConvergedDomains = _config.Time().holdConvergedDomains;
                 group.ditrConfirmations = _config.Time().ditr.confirmations;
                 group.controlRevision.Emplace(_implicitRevision);
                 group.collectiveChecks = _nonlinearCollectiveChecks;

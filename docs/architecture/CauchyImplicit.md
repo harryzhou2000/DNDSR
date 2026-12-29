@@ -437,9 +437,12 @@ one-stage policy refreshes interfaces, then observes/corrects each domain. DITR
 refreshes intermediate-stage interfaces and updates those states, then refreshes endpoint
 interfaces and updates all endpoints, then observes the combined defects.
 `NonlinearSession` shares convergence/reference, CFL, cap, progress/checkpoint
-and resume bookkeeping. A locally converged/capped domain remains in interface
-rounds until coordinated termination; held DITR states still complete required
-rate refreshes. The group agrees restored cursors once at entry and termination
+and resume bookkeeping. By default a domain that meets its tolerance continues
+taking corrections while another domain needs one, up to its own iteration cap.
+Setting `time.holdConvergedDomains` to `true` holds locally converged states
+until they need another correction. All domains remain in interface rounds,
+including held DITR states that still require rate refreshes.
+The group agrees restored cursors once at entry and termination
 each round. These algorithmic agreements remain enabled independently of
 optional diagnostic checks.
 
@@ -509,7 +512,10 @@ cycle need a common nonlinear iteration cap.
 
 The single-stage policy observes all residuals before correcting. In
 `rankLocal` mode each domain writes its ordinary blocks directly through
-a prepared row and slot map. A directed interface contributes a receiver
+a prepared row and slot map. Each slot pins its FV plan. The existing
+membership preflight detects a changed plan or reordered domains before
+any mapped access. A replacement donor graph builds its own maps.
+A directed interface contributes a receiver
 diagonal and a donor block for each flux sample, accumulated into one slot
 per donor cell. The approximate Jacobian uses cell means and frozen face
 signals. The nonlinear flux still receives the reconstructed trace. Held
@@ -2427,6 +2433,14 @@ it excludes the persistent values listed above. This is synchronous CPU pooling,
 not a CUDA allocation/capture or asynchronous scratch-retirement facility.
 
 ## Resident evaluated Jacobian ownership (Plan 61 source work)
+
+The FV linear problem checks the ordered stencil columns once at setup and
+pins their immutable storage. A new numerical evaluator must report that same
+identity, even when a replacement stencil has the same dimensions. Publication
+checks the binding in constant time on the host without a device or rank wait.
+Changing local numbering, connectivity or ghost order requires a fresh binding
+at rebuild. A standalone evaluator without an identity still needs a row check
+and cannot replace a pinned evaluator.
 
 `FrozenJacobianOperator` retains an immutable numerical publication, independent
 of the live FV facade and mean field. A shared `Geometry` validates canonical

@@ -65,6 +65,7 @@ namespace DNDS::Cauchy
         Runtime::Device Device() const override { return _device; }
         index Components() const override { return _parameters.components; }
         std::shared_ptr<const Algebra::DofSpace::Partition> RowSpaceIdentity() const override { return _partition; }
+        std::shared_ptr<const LinearPatternStorage> ColumnPattern() const override { return _geometry->_columns; }
         std::vector<std::vector<index>> Columns() const override { return _geometry->_columns->CopyColumns(); }
         index RowNumber() const override { return _geometry->_columnRead.View().ownedRows; }
         index BlockNumber(index iRow) const override { return _geometry->_columnRead.View().columns.RowSize(iRow); }

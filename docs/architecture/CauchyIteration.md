@@ -318,9 +318,12 @@ flowchart TD
 
 `ObserveAll` submits all local-domain observations and combines the local
 sums before visiting sessions to consume their results. Each session
-computes its own norms. `AgreeTerminal` agrees termination across the simulation. Reaching
-the iteration cap can make a session terminal with its convergence flag
-false. For DIRK a terminal observation can supply the stored stage rate.
+computes its own norms. `AgreeTerminal` combines readiness across the simulation.
+If any session still needs a correction, every uncapped domain updates by default.
+A local convergence vote applies only to the current observation. The next round
+recomputes it using refreshed interface data. Reaching the iteration cap can
+make a session terminal with its convergence flag false. For DIRK a terminal
+observation can supply the stored stage rate.
 `PublishIteration` handles the connected-pressure projection when configured,
 the correction-boundary stop request and each session's iteration publication.
 The output controller reads the published cursors once the group is ready.
@@ -367,7 +370,8 @@ prolongated increments before the next smoother starts.
 
 All domains use the same depth, cycle schedule, coarse rate reuse
 and effective smoothing counts. The controller reads one admitted schedule for each level.
-An independently converged domain holds its state while peers finish.
+The same group correction policy applies to a polynomial cycle. Capped
+domains and domains held by `time.holdConvergedDomains` stay available as donors.
 A rank outside a domain's placement creates no visit, halo or matrix for it.
 It still participates in the simulation's control rounds. A domain
 member with zero owned rows keeps its bindings and contributes neutral
@@ -391,7 +395,9 @@ corrections use the method's cached rate. Independent systems prepare
 their rows together. Standalone solvers use `CorrectOnce` or `ApplyCycle`.
 [Rank-local correction](CauchyImplicit.md#multidomain-correction)
 collects both updating and held domains for each slot. Identity rows keep
-held means fixed while their donors remain available. The endpoint consumes
+held means fixed while their donors remain available. During a common
+convergence confirmation the group rechecks both rates at fixed states.
+The endpoint consumes
 the intermediate rate from this iteration. On every nonlinear update the
 policy posts a separate refresh for each slot. Before the first rate,
 `StageCoordinator::PrepareTrial` includes donor changes in its timestep

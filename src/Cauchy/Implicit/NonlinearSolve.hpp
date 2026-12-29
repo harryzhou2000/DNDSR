@@ -108,6 +108,9 @@ namespace DNDS::Cauchy
         /// domains, never rank-local membership (which could deadlock checks).
         OptionalRef<const NumericalReductions> reductions;
         bool collectiveChecks = false;
+        /// Shared by all control ranks, independent of local membership and
+        /// linear coupling. Caps and DITR confirmation rounds always hold.
+        bool holdConvergedDomains = false;
         std::function<void(int coupledStage, index iteration)> refreshInterfaces;
         std::function<void()> finishInterfaces;
         /// Apply a shared pressure datum only after every domain has consumed

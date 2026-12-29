@@ -12506,6 +12506,11 @@
           "default": 0.0,
           "description": "Collective graceful wall stop; zero disables it"
         },
+        "holdConvergedDomains": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hold locally converged domains while peers continue. By default every uncapped domain corrects until the shared stage stops."
+        },
         "exactReconstructionRollback": {
           "type": "boolean",
           "default": false,

@@ -53,8 +53,6 @@ namespace DNDS::Cauchy
         checkTable(field.Ghost(), all - owned, n);
         checkTable(inversePseudoTime, owned, 1);
         checkTable(*auxiliary.faceSpectralRadius, _data->stencil.stencilFaces.RowCount(), 2);
-        if (!controls.mapping)
-            output.ValidateColumns(_data->jacobianColumns);
         const auto checkAlias = [&](const R::Array<real> &input)
         {
             DNDS_check_throw_info(!input.Storage().Overlaps(output.Diagonal().Storage()) &&

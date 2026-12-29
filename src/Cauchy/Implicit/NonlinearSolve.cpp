@@ -147,6 +147,13 @@ namespace DNDS::Cauchy
             localTerminal = localConverged || currentIteration >= limit;
         }
 
+        /// Local readiness is a vote on stopping the group. Only after the
+        /// vote fails do we decide who corrects in the continuing round.
+        bool HoldOnContinuation(bool holdConverged) const
+        {
+            return currentIteration >= limit || consecutiveReady > 0 || (holdConverged && localConverged);
+        }
+
         void SampleHistory()
         {
             if (problem.control.measureStateBounds)
@@ -249,9 +256,9 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         auto &data = *_data;
         DNDS_check_throw_info(data.problem.prepareLinear && ObservationBeforeUpdate() &&
-                                  data.phase == (data.localTerminal ? Data::Phase::AwaitFinish : Data::Phase::ReadyForUpdate),
+                                  data.phase == (data.held ? Data::Phase::AwaitFinish : Data::Phase::ReadyForUpdate),
                               "rank correction requires a completed ordinary stage observation");
-        auto result = data.problem.prepareLinear(data.report, !data.localTerminal);
+        auto result = data.problem.prepareLinear(data.report, !data.held);
         data.phase = Data::Phase::AwaitFinish;
         return result;
     }
@@ -322,8 +329,8 @@ namespace DNDS::Cauchy
                 }
                 data.report.iterations = data.currentIteration;
                 data.ClassifyObservation();
-                if (!data.localTerminal && ObservationBeforeUpdate())
-                    data.held = false;
+                if (ObservationBeforeUpdate())
+                    data.held = data.localTerminal;
             }
         }
         // History samples the observed means after the domain convergence decision.
@@ -389,7 +396,6 @@ namespace DNDS::Cauchy
             data.phase = Data::Phase::Complete;
             return;
         }
-        data.held = data.localTerminal;
         if (data.skipNextPseudoGrowth)
         {
             data.skipNextPseudoGrowth = false;
@@ -696,14 +702,21 @@ namespace DNDS::Cauchy
     void NonlinearSolveGroup::Correct()
     {
         DNDS_check_throw_info(CanCorrect(), "invalid group correction providers");
-        if (!rankLinear && !independentLinear)
+        for (NonlinearSession &session : domains)
         {
-            for (NonlinearSession &session : domains)
-                if (!session.LocalTerminal())
-                    session.AdvanceStage(0);
-            return;
+            auto &data = *session._data;
+            if (data.localTerminal && !data.HoldOnContinuation(holdConvergedDomains))
+            {
+                // The group needs another update. Keep this observation's
+                // convergence flag for reporting, but reactivate its rows.
+                data.held = false;
+                data.phase = NonlinearSession::Data::Phase::ReadyForUpdate;
+            }
+            if (!rankLinear && !independentLinear && !data.held)
+                session.AdvanceStage(0);
         }
-        ApplyLinear({});
+        if (rankLinear || independentLinear)
+            ApplyLinear({});
     }
 
     void NonlinearSolveGroup::ApplyLinear(std::optional<int> coupledStage)
@@ -796,8 +809,14 @@ namespace DNDS::Cauchy
             CombineHistory();
         if (terminal)
             _interrupted = false;
-        for (auto reference : domains)
-            reference.get().FinishIteration(terminal);
+        for (NonlinearSession &session : domains)
+        {
+            // DITR observes after both stages. Decide the next pair only
+            // after the common confirmation count and steering are final.
+            if (!terminal && !session.ObservationBeforeUpdate())
+                session._data->held = session._data->HoldOnContinuation(holdConvergedDomains);
+            session.FinishIteration(terminal);
+        }
         if (afterPublication)
             afterPublication(_iteration, terminal);
         if (!terminal)

@@ -34,6 +34,10 @@ namespace DNDS::Cauchy
 
         struct DomainMap
         {
+            // Pins the exact local numbering, active rows and stencil that
+            // produced this domain's slots. The combined columns also depend
+            // on the donor graph, owned by this RankLinearSystem generation.
+            std::optional<FiniteVolume> source;
             std::vector<index> rows;
             std::vector<std::vector<index>> slots;
             std::vector<const index *> slotRows;
@@ -258,6 +262,7 @@ namespace DNDS::Cauchy
                     const auto &fv = domains[k].fv;
                     const auto &cells = fv.Metrics().Cells();
                     const auto numbering = cells.ReadNumbering();
+                    map.source.emplace(fv);
                     map.slots = fv.JacobianColumns();
                     for (index cell = 0; cell < index(map.rows.size()); ++cell)
                     {
@@ -611,7 +616,11 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(coupledStage == 0 || coupledStage == 1, "invalid rank correction stage");
         auto &data = coupledStage == 1 && _endpoint ? *_endpoint : *_data;
         const auto &context = data.executionControl;
-        context->Preflight(domains.size() == data.local.size(), "rank correction membership changed");
+        bool matches = domains.size() == data.local.size();
+        if (data.prepared)
+            for (size_t k = 0; matches && k < domains.size(); ++k)
+                matches = data.maps[data.local[k]].source->SharesPlan(domains[k].fv);
+        context->Preflight(matches, "rank correction membership or stencil changed; rebuild the coupled graph");
         if (!data.prepared)
             data.Prepare(domains);
         // The limiter can scale the defect. Gather its final version on

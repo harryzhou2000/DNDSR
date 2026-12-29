@@ -988,6 +988,7 @@ namespace DNDS::Cauchy
         index steadyMinSteps = 100;
         int maxRetries = 0;
         bool exactReconstructionRollback = false;
+        bool holdConvergedDomains = false;
         DITRTimeSettings ditr;
         PhysicalTimePositivitySettings positivity;
         Physics::Chemistry::ReactorStepSettings reactor;
@@ -1010,6 +1011,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(finalTime, "Deprecated alias for tEnd; leave at -1 in new inputs");
             DNDS_FIELD(cfl, "Positive CFL enables adaptive global stepping, capped by dt");
             DNDS_FIELD(wallSeconds, "Collective graceful wall stop; zero disables it");
+            DNDS_FIELD(holdConvergedDomains, "Hold locally converged domains while peers continue. By default every uncapped domain corrects until the shared stage stops.");
             DNDS_FIELD(exactReconstructionRollback, "Preserve the accepted VR guess and LVR history for a rejected whole-step retry; otherwise retry with cold reconstruction");
             DNDS_FIELD(maxRetries, "C++ frontend maximum whole-step dt halvings after rejection; zero reports failure. Direct/Python callers own retries");
             DNDS_FIELD(steadyTolerance, "Relative accepted-state residual target; zero means physical transient");

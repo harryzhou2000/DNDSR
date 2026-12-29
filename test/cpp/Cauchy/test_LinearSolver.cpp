@@ -903,6 +903,47 @@ TEST_CASE("Fixed-count final finite check agrees on a rank-local nonfinite updat
     CHECK(report.iterations == 0);
     CHECK(report.innerProductBatches == 0);
 }
+TEST_CASE("Evaluated snapshots reuse one immutable stencil and reject a different generation")
+{
+    struct PinnedOff final : EvaluatedOff
+    {
+        std::shared_ptr<const C::LinearPatternStorage> pattern;
+        using EvaluatedOff::EvaluatedOff;
+        std::shared_ptr<const C::LinearPatternStorage> ColumnPattern() const override { return pattern; }
+        C::LinearColumnsView::Row ColumnRow(DNDS::index) const override
+        {
+            FAIL("a pinned numerical publication must not scan any rows");
+            return {};
+        }
+    };
+    Fixture fixture(0, true);
+    const auto makePattern = [](auto graph)
+    {
+        const std::vector<DNDS::index> order{1, 0, 2, 3}, core{1, 0}, dependent{2, 3};
+        return std::make_shared<const C::LinearPatternStorage>(graph, order, order, core, dependent, C::LinearIndexStorage::Int64);
+    };
+    auto wrong = columns;
+    std::swap(wrong[2][0], wrong[2][1]);
+    CHECK_THROWS(fixture.problem->ValidateColumns(makePattern(wrong)));
+    const auto pattern = makePattern(columns);
+    fixture.problem->ValidateColumns(pattern);
+    const auto publish = [&](const auto &token)
+    {
+        auto op = std::make_shared<PinnedOff>(fixture.space);
+        op->pattern = token;
+        fixture.problem->PublishOffDiagonalEvaluator(op);
+    };
+    const auto before = fixture.problem->OffDiagonalGeneration();
+    publish(pattern);
+    publish(pattern);
+    CHECK_THROWS(publish(makePattern(columns)));
+    CHECK_THROWS(publish(makePattern(wrong)));
+    CHECK_THROWS(fixture.problem->PublishOffDiagonalEvaluator(std::make_shared<EvaluatedOff>(fixture.space)));
+    CHECK(fixture.problem->OffDiagonalGeneration() == before + 2);
+    publish(pattern);
+    CHECK(fixture.problem->OffDiagonalGeneration() == before + 3);
+}
+
 TEST_CASE("Evaluated block publication validates row identity, column ordinals and active read scopes")
 {
     Fixture fixture(1, true);

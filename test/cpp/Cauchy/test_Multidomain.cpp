@@ -1191,6 +1191,8 @@ TEST_CASE("Directed rank assembly matches frozen flux differences and manual lag
             auto &linear = defaults["implicit"]["linear"];
             linear["method"] = method;
             linear["iterations"] = 1;
+            // Exercise the recoverable preflight for the invalid ordering.
+            defaults["implicit"]["collectiveChecks"] = !remote && method == "jacobi";
             const auto controls = C::SimulationConfig::ResolveCollective(input, mpi.comm);
             C::RankLinearSystem system(controls, simulation.Placement(), edges);
             std::array<C::AuxiliaryValues, 2> auxiliary;
@@ -1261,6 +1263,16 @@ TEST_CASE("Directed rank assembly matches frozen flux differences and manual lag
                         REQUIRE(it != cols.end());
                         CHECK((off.View()(first + i, it - cols.begin()) - edgeBlock[i]).norm() < 1.e-9);
                     }
+            }
+            if (!remote && method == "jacobi")
+            {
+                // Keep the member count but feed the wrong domain into
+                // each prepared slot. Idle ranks must also see the failure.
+                REQUIRE(controls.CheckLocalBatches());
+                std::vector<C::DomainLinearRows> reversed;
+                for (auto it = rows.rbegin(); it != rows.rend(); ++it)
+                    reversed.push_back(it->Held());
+                CHECK_THROWS(system.Correct(reversed));
             }
             iterations = 2;
             auto changed = controls.Domains()[0].settings.implicit.linear;
@@ -2375,6 +2387,88 @@ TEST_CASE("Independent ACM domains preserve their free pressure references on pa
         REQUIRE(simulation.Advance(.0001).accepted);
         check();
     }
+}
+
+TEST_CASE("Nonlinear domain readiness votes on the stage without suppressing uncapped corrections")
+{
+    for (bool split : {false, true})
+        for (const std::string method : {"bdf1", "ditr"})
+        {
+            if (split && mpi.size == 1)
+                continue;
+            CAPTURE(split);
+            CAPTURE(method);
+            auto domains = Domains(split);
+            std::reverse(domains[0]["ranks"].begin(), domains[0]["ranks"].end());
+            C::Json input{{"domains", domains}, {"time", {{"method", method}}}, {"linearCoupling", "perDomain"}};
+            auto &defaults = input["defaults"];
+            defaults["initialPrimitive"] = {1., .1, .2, .03, 1.};
+            defaults["initialProfile"] = {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}};
+            defaults["numerics"] = {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", false}};
+            defaults["implicit"] = {{"iterations", 4}, {"minIterations", 3}, {"absoluteTolerance", 1e6}, {"collectiveChecks", false}, {"diagonal", "block"}, {"jacobianAction", "directEvaluated"}, {"linear", {{"method", "jacobi"}, {"iterations", 1}, {"stopping", "fixedCount"}}}};
+            const auto solve = [&](I minimum, I cap, bool hold, I expected)
+            {
+                auto request = input;
+                if (hold)
+                    request["time"]["holdConvergedDomains"] = true;
+                request["domains"][0]["overrides"]["implicit"] = {{"minIterations", minimum}, {"iterations", cap}};
+                const auto config = C::SimulationConfig::ResolveCollective(request, mpi.comm);
+                CHECK(config.Time().holdConvergedDomains == hold);
+                C::Simulation run(config, mpi.comm, [](I id, const auto &, const auto &group)
+                                  { return CauchyTest::PeriodicQuads(group, id ? 6 : 4, 10); });
+                REQUIRE(run.Advance(.001).accepted);
+                std::vector<std::vector<double>> result;
+                for (I id : run.Placement().LocalDomains())
+                {
+                    const auto &domain = run.GetDomain(id);
+                    REQUIRE(!domain.LastImplicitStages().empty());
+                    const auto &report = domain.LastImplicitStages().back();
+                    CHECK(report.iterations == 3);
+                    CHECK(report.converged);
+                    // LocalLinearWork is the endpoint solver. DITR also
+                    // counts the midpoint solve in the stage report.
+                    const I corrections = id ? 3 : expected;
+                    CHECK(domain.LocalLinearWork().solves == corrections);
+                    CHECK(report.linearIterations == corrections * (method == "ditr" ? 2 : 1));
+                    result.push_back(Values(domain));
+                }
+                return result;
+            };
+            // The first domain passes at one. Its result must be identical
+            // to forcing three updates explicitly, even on disjoint ranks.
+            const auto reference = solve(3, 4, false, 3);
+            const auto coordinated = solve(1, 4, false, 3);
+            CHECK(coordinated == reference);
+            solve(1, 4, true, 1);
+            solve(1, 2, false, 2);
+        }
+}
+
+TEST_CASE("Nonlinear domain readiness keeps rank-local interface rows active")
+{
+    auto input = MovingACMInput();
+    input["linearCoupling"] = "rankLocal";
+    input["domains"][1]["overrides"].erase("motion");
+    auto &implicit = input["defaults"]["implicit"];
+    implicit["iterations"] = 4;
+    implicit["minIterations"] = 3;
+    implicit["absoluteTolerance"] = 1.e6;
+    implicit["algebraicRateTolerance"] = 1.e6;
+    const auto solve = [&](I minimum)
+    {
+        input["domains"][0]["overrides"]["implicit"]["minIterations"] = minimum;
+        C::Simulation run(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm,
+                          [](I id, const auto &, const auto &group)
+                          { return CauchyTest::VortexPatch(group, id == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); });
+        REQUIRE(run.Advance(.001).accepted);
+        CHECK(run.RankLinearWork().solves == 3);
+        std::vector<std::vector<double>> result;
+        for (I id : run.Placement().LocalDomains())
+            result.push_back(Values(run.GetDomain(id)));
+        return result;
+    };
+    const auto reference = solve(3);
+    CHECK(solve(1) == reference);
 }
 
 TEST_CASE("Common linear controls retain independent matrices and residual stopping")

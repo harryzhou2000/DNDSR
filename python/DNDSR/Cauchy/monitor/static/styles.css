@@ -194,12 +194,49 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
 
 .steering-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 14px;
+  grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr);
+  gap: 24px;
+  align-items: start;
 }
 .steering-output { border-top: 3px solid var(--accent-2); }
 .steering-numerics { border-top: 3px solid var(--warn); }
+.steering-side { min-width: 0; }
+.steering-side section + section { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
+.steering-side h4 { margin: 0 0 10px; display: flex; align-items: center; gap: 10px; }
+.steering-side .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.steering-side .card-actions { flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.steering-side .field input, .danger-controls, .danger-controls select { min-width: 0; max-width: 100%; }
+.danger-box p { margin: 4px 0 0; }
+#steering-preview {
+  max-height: 200px; overflow-y: auto;
+  white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; line-height: 1.8;
+  padding: 8px 10px; border-radius: 8px; background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+}
+#domain-controls { min-width: 0; }
+#domain-controls[hidden] + .steering-side { grid-column: 1 / -1; }
+.domain-picker {
+  display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  padding: 10px 12px; background: var(--surface-2); border-radius: 9px;
+}
+.domain-picker label { font-weight: 600; }
+.domain-picker select {
+  flex: 1 1 160px; min-width: 0; max-width: 100%; border-color: var(--accent);
+  color: var(--text); background: var(--surface); font-weight: 600;
+}
+#scope-hint { margin: 6px 0 0; }
+#domain-settings h4 {
+  display: flex; gap: 3px 12px; flex-wrap: wrap; align-items: baseline;
+  margin: 14px 0 6px;
+}
+#domain-settings h4 span { font-weight: 400; }
+#domain-settings .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#domain-settings input { min-width: 0; font-variant-numeric: tabular-nums; }
+#domain-settings input::placeholder { color: var(--muted); font-style: italic; }
+.steering-numerics .field input.dirty { border-color: var(--warn); }
+@media (min-width: 1280px) {
+  #domain-settings .form-grid:last-child:has(> :nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 
 .cat-badge {
   display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase;
@@ -335,4 +372,10 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .plot-box { height: 380px; }
   .btn, .select-sm, .field input { min-height: 42px; }
+  #domain-settings input { min-height: 38px; }
+}
+
+@media (max-width: 540px) {
+  .steering-numerics { padding: 12px 8px; }
+  #domain-settings .field { justify-content: flex-end; }
 }

@@ -50,6 +50,7 @@ namespace DNDS::Cauchy
         struct Geometry
         {
             std::weak_ptr<const Data> owner;
+            std::shared_ptr<const LinearPatternStorage> columns;
             std::shared_ptr<const Algebra::DofSpace::Partition> partition;
             std::shared_ptr<const JacobianGeometryStorage> storage;
             std::optional<JacobianGeometryStorage::ReadAccess> read;
@@ -118,7 +119,8 @@ namespace DNDS::Cauchy
                 prepared->owner = fv._data;
                 prepared->partition = output.Space().Pin();
                 const auto stencil = fv._data->stencil.Read();
-                prepared->storage = std::make_shared<JacobianGeometryStorage>(stencil, output.Columns());
+                prepared->columns = fv._data->jacobianColumns;
+                prepared->storage = std::make_shared<JacobianGeometryStorage>(stencil, prepared->columns->CopyColumns());
                 prepared->read.emplace(prepared->storage->Read());
                 geometryOwner = std::move(prepared);
             }
@@ -143,6 +145,7 @@ namespace DNDS::Cauchy
         }
         index Components() const override { return components; }
         auto RowSpaceIdentity() const -> std::shared_ptr<const Algebra::DofSpace::Partition> override { return geometryOwner->partition; }
+        std::shared_ptr<const LinearPatternStorage> ColumnPattern() const override { return geometryOwner->columns; }
         std::vector<std::vector<index>> Columns() const override { return geometryOwner->storage->CopyColumns(); }
         index RowNumber() const override { return geometry.columns.RowCount(); }
         index BlockNumber(index iRow) const override { return geometry.columns.RowSize(iRow); }
@@ -188,6 +191,7 @@ namespace DNDS::Cauchy
         }
         auto problem = std::make_shared<LinearProblemContext>(prototype.Space(), prototype.ComponentNumber(),
                                                               _data->jacobianColumns->CopyColumns(), _data->partition.Core(), diagonal, offDiagonal, prototype.Device(), std::move(partitions), storage);
+        problem->ValidateColumns(_data->jacobianColumns);
         if (storage.cpuAMG)
         {
             DNDS_check_throw_info(prototype.Device() == R::Device::Host() && offDiagonal == OffDiagonalStorage::Assembled,
@@ -253,6 +257,10 @@ namespace DNDS::Cauchy
         const auto *sourceWorkspace = context ? &context->workspace.get() : nullptr;
         const TimelineScope timeline("Cauchy/Linear/PrepareJacobianAllBackends");
         ValidateAuxValues(state, auxiliary, time);
+        // The rank-coupled assembly map checks its own source and target.
+        // All other CPU and CUDA paths use the pinned domain-local graph.
+        if (!controls.mapping)
+            output.ValidateColumns(_data->jacobianColumns);
         if (state.Device() != R::Device::Host())
         {
             DNDS_check_throw_info(context && !workers, "device Jacobian requires its workspace/lane context and no CPU chemical workers");
@@ -275,8 +283,6 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(std::isfinite(controls.physicalMass) && controls.physicalMass >= 0 && std::isfinite(controls.residualScale) && controls.residualScale >= 0, "invalid integrated equation Jacobian controls");
         DNDS_check_throw_info(inversePseudoTime.GetDevice() == R::Device::Host() && inversePseudoTime.RowCount() == owned && !inversePseudoTime.Layout().IsVariable() && inversePseudoTime.Layout().Width() == 1, "equation inverse pseudo-time shape/backend differs");
         DNDS_check_throw_info(auxiliary.faceSpectralRadius && _data->equation.HasMixture() == bool(workers), "equation Jacobian requires face signals and a matching worker backend");
-        if (!controls.mapping)
-            output.ValidateColumns(_data->jacobianColumns);
         const auto checkAlias = [&](const R::Array<real> &input)
         {
             DNDS_check_throw_info(!Algebra::Detail::Overlaps(input.Storage(), output.Diagonal().Storage()) &&

@@ -87,7 +87,10 @@
               <h1 id="run-title">—</h1>
             </div>
             <div class="run-header-controls">
-              <select id="sel-domain" class="select-sm" aria-label="Domain"></select>
+              <label class="field-inline" title="Select the domain for telemetry and charts. Steering shows all domains.">
+                History
+                <select id="sel-domain" class="select-sm" aria-label="History domain"></select>
+              </label>
               <button id="btn-refresh-now" class="btn btn-secondary btn-sm">Refresh</button>
               <button id="btn-rename" type="button" class="btn btn-ghost btn-sm">Rename</button>
               <button id="btn-detach" class="btn btn-ghost btn-sm" title="Remove from hub list (files kept)">Detach</button>
@@ -258,15 +261,62 @@
             Live steering is unavailable for this offline or read-only endpoint. A history companion can serve archived telemetry.
           </div>
 
-          <div class="steering-grid">
-            <!-- OUTPUT-ONLY CONTROLS -->
-            <div class="card steering-card steering-output">
+          <div id="steering-controls" class="stack" hidden>
+            <div class="card steering-numerics">
               <div class="card-head">
-                <div>
-                  <span class="cat-badge cat-output">Output-Only</span>
-                  <h3>Output &amp; Diagnostics Controls</h3>
-                  <p class="muted-xs">Adjusts logging, CSV, checkpoint, and visualization cadences without altering numerical trajectory.</p>
+                <h3>Simulation steering</h3>
+                <span class="muted-xs">Only edited values are sent. Review changes across all domains before applying.</span>
+              </div>
+              <div class="steering-grid">
+                <div id="domain-controls">
+                  <div class="domain-picker">
+                    <label for="sel-steering-domain">Edit solver settings for</label>
+                    <select id="sel-steering-domain" class="select-sm" aria-controls="domain-settings"></select>
+                  </div>
+                  <p id="scope-hint" class="muted-xs"></p>
+                  <div id="domain-settings"></div>
                 </div>
+                <div class="steering-side">
+                  <section id="shared-controls">
+                    <h4>Time and stopping <span class="pill">All domains</span></h4>
+                    <div id="form-steering-fields" class="form-grid"></div>
+                  </section>
+                  <section class="steering-review">
+                    <h4>Review changes <button type="button" id="btn-discard-steering" class="btn btn-ghost btn-xs" hidden>Discard edits</button></h4>
+                    <div id="steering-preview" aria-live="polite"></div>
+                    <div class="card-actions">
+                      <label class="field-inline">
+                        Apply at
+                        <select id="sel-steering-boundary" class="select-sm">
+                          <option value="iteration">Iteration end</option>
+                          <option value="step" selected>Step end</option>
+                        </select>
+                      </label>
+                      <button id="btn-apply-steering" class="btn btn-warn" disabled>Apply Steering Changes</button>
+                    </div>
+                  </section>
+                  <section class="danger-box">
+                    <div>
+                      <strong>Graceful shutdown</strong>
+                      <p class="muted-xs">Stops the entire run and writes a restartable <code>-stop</code> checkpoint.</p>
+                    </div>
+                    <div class="danger-controls">
+                      <select id="sel-stop-boundary" class="select-sm" aria-label="Stop at">
+                        <option value="auto">Auto (iteration if steady, step otherwise)</option>
+                        <option value="iteration">Iteration end</option>
+                        <option value="step">Step end</option>
+                      </select>
+                      <button id="btn-stop-run" class="btn btn-danger">Graceful Stop</button>
+                    </div>
+                  </section>
+                </div>
+              </div>
+            </div>
+
+            <!-- OUTPUT-ONLY CONTROLS -->
+            <div class="card steering-output">
+              <div class="card-head">
+                <h3>Output and diagnostics <span class="pill">All domains</span></h3>
                 <label class="field-inline">
                   <span>Apply At</span>
                   <select id="sel-output-boundary" class="select-sm">
@@ -290,43 +340,6 @@
                   </div>
                 </div>
                 <button id="btn-trigger-snapshot" class="btn btn-secondary btn-sm">Trigger Snapshot</button>
-              </div>
-            </div>
-
-            <!-- SIMULATION STEERING CONTROLS -->
-            <div class="card steering-card steering-numerics">
-              <div class="card-head">
-                <div>
-                  <span class="cat-badge cat-steering">Simulation Steering</span>
-                  <h3>Numerical &amp; Stopping Controls</h3>
-                  <p class="muted-xs">Modifies physical time targets, pseudo-CFL, nonlinear/linear tolerances, or stops the solver gracefully.</p>
-                </div>
-                <label class="field-inline">
-                  <span>Apply At</span>
-                  <select id="sel-steering-boundary" class="select-sm">
-                    <option value="iteration">Iteration End</option>
-                    <option value="step" selected>Step End</option>
-                  </select>
-                </label>
-              </div>
-              <div id="form-steering-fields" class="form-grid"></div>
-              <div class="card-actions">
-                <button id="btn-apply-steering" class="btn btn-warn">Apply Steering Changes</button>
-              </div>
-              <hr class="divider">
-              <div class="danger-box">
-                <div>
-                  <strong>Graceful Shutdown</strong>
-                  <p class="muted-xs">Interrupts cleanly at the selected boundary and writes a restartable <code>-stop</code> checkpoint.</p>
-                </div>
-                <div class="danger-controls">
-                  <select id="sel-stop-boundary" class="select-sm">
-                    <option value="auto">Auto (Iter if steady, Step if unsteady)</option>
-                    <option value="iteration">Iteration End</option>
-                    <option value="step">Step End</option>
-                  </select>
-                  <button id="btn-stop-run" class="btn btn-danger">Graceful Stop</button>
-                </div>
               </div>
             </div>
           </div>

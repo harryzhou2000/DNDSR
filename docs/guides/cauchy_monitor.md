@@ -74,6 +74,20 @@ history sequence matches the CSV before using that row, since a reused prefix
 may contain older steps. If the start cannot be verified, the hub omits the
 absolute target.
 
+### Steering multiple domains
+
+**History** selects the domain for telemetry and charts. In **Steering**,
+**Edit solver settings for** defaults to **All domains**. A field marked
+**Mixed** has different values across domains. Leave it untouched to preserve
+those differences, or enter a common value. To change only the foreground
+tolerance, select the foreground by name and index and edit **Relative
+tolerance**. Switching domains preserves pending edits.
+
+Time, stopping and output controls apply to the whole run. The linear solver
+schedule must agree across domains, so use **All domains** for those settings.
+**Review changes** shows each edited value and its scope before submission.
+The command queue records the affected domains and when each update took effect.
+
 ### Chart sampling
 
 The first Charts toolbar has **History** and **Max rows** controls.

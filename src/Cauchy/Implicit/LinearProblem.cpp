@@ -213,26 +213,56 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_offDiagonal, "semi-matrix-free context has no assembled off-diagonal storage");
         return *_offDiagonal;
     }
+    namespace
+    {
+        template <class RowAt>
+        void CheckColumnOrder(const LinearPatternStorage &expectedPattern, index rows, RowAt actualRow)
+        {
+            const auto read = expectedPattern.Read();
+            const auto columns = read.View().columns;
+            DNDS_check_throw_info(rows == columns.RowCount(), "evaluated row count differs");
+            for (index i = 0; i < rows; ++i)
+            {
+                const auto expected = columns[i];
+                const auto actual = actualRow(i);
+                DNDS_check_throw_info(actual.size() == expected.size() &&
+                                          std::equal(actual.begin(), actual.end(), expected.begin()),
+                                      "evaluated column order differs");
+            }
+        }
+    }
+
+    void LinearProblemContext::ValidateColumns(const std::shared_ptr<const LinearPatternStorage> &columns)
+    {
+        DNDS_check_throw_info(columns, "missing linear producer stencil");
+        if (_validatedColumns)
+        {
+            DNDS_check_throw_info(_validatedColumns == columns,
+                                  "Jacobian stencil generation changed; rebuild the linear problem before updating");
+            return;
+        }
+        const auto read = columns->Read();
+        const auto view = read.View().columns;
+        CheckColumnOrder(HostPattern(), view.RowCount(), [&](index i)
+                         { return view[i]; });
+        _validatedColumns = columns;
+    }
+
     void LinearProblemContext::PublishOffDiagonalEvaluator(std::shared_ptr<const OffDiagonalEvaluator> evaluator)
     {
         ValidateMatrix();
         DNDS_check_throw_info(!_offDiagonal && evaluator && evaluator->Device() == Device() && evaluator->Components() == _components &&
                                   evaluator->RowSpaceIdentity() == _pattern->partition &&
+                                  evaluator->RowNumber() == index(_space.OwnedRows()) &&
                                   _offDiagonalGeneration < UINT64_MAX,
                               "invalid evaluated off-diagonal publication");
-        // Compare retained CSR rows directly. Columns() is a diagnostic copy;
-        // rebuilding nested host vectors here would allocate every update.
-        const auto patternRead = HostPattern().Read();
-        const auto columns = patternRead.View().columns;
-        DNDS_check_throw_info(evaluator->RowNumber() == columns.RowCount(), "evaluated row count differs");
-        for (index iRow = 0; iRow < columns.RowCount(); ++iRow)
-        {
-            const auto expected = columns[iRow];
-            const auto actual = evaluator->ColumnRow(iRow);
-            DNDS_check_throw_info(actual.size() == expected.size() &&
-                                      std::equal(actual.begin(), actual.end(), expected.begin()),
-                                  "evaluated column order differs");
-        }
+        // The numerical snapshot changes every correction. The producer
+        // stencil was checked at setup and stays pinned until graph replacement.
+        if (auto pattern = evaluator->ColumnPattern(); pattern || _validatedColumns)
+            ValidateColumns(pattern);
+        else
+            CheckColumnOrder(HostPattern(), evaluator->RowNumber(), [&](index i)
+                             { return evaluator->ColumnRow(i); });
         auto publication = _diagonal.Write({Device(), nullptr});
         _offDiagonalEvaluator = std::move(evaluator);
         ++_offDiagonalGeneration;

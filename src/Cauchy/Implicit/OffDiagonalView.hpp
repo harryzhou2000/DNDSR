@@ -52,6 +52,10 @@ namespace DNDS::Cauchy
         }
         virtual index Components() const = 0;
         virtual std::shared_ptr<const Algebra::DofSpace::Partition> RowSpaceIdentity() const = 0;
+        /// Immutable owner of the exact column order used by ColumnRow and
+        /// the numerical action. A reordered/rebuilt graph must provide a
+        /// new owner. Providers without this guarantee use the checked scan.
+        virtual std::shared_ptr<const LinearPatternStorage> ColumnPattern() const { return {}; }
         /// Setup/diagnostic copy; never called by block arithmetic.
         virtual std::vector<std::vector<index>> Columns() const = 0;
         virtual index RowNumber() const = 0;
