@@ -94,7 +94,7 @@ refer to two domain names and the FG's physical wall and outer boundary zones.
     "foreground": [
       {"domain": "collar", "wallZones": [101], "farZones": [102],
        "wallDistanceSource": "preprocess",
-       "solidPoint": [0, 0, 0], "nodalDistanceError": 0}
+       "nodalDistanceError": 0}
     ],
     "placement": "weightedSFC",
     "foregroundPolicy": "B",
@@ -149,10 +149,35 @@ and `refreshReconstruction` requests an extra limiter and reconstruction
 pass with updated traces. Reassembly requires one complete overset group,
 single-step history and disabled fixed-mesh statistics.
 
-Use closed, consistently oriented, star-shaped walls with a supplied interior
-point visible from all wall facets. Configure those zones as slip or no-slip
-walls. A single filled interpolation patch can use an empty wall list. With
-multiple foregrounds, all need distance data.
+Select all physical wall zones of each embedded, consistently oriented
+fitted wall. Use slip or no-slip boundary conditions. Concave bodies
+are supported. The volume mesh must lie on the fluid side. Only real
+foreground cells are required. The legacy interior seed key is ignored
+with a migration warning. A single wall-free patch can use an empty
+wall list. With multiple foregrounds, all need distance data.
+
+A half body can close against a nonperiodic BG slip plane. For a seam
+on the minimum z face with foreground slip zone 4, set
+`"symmetrySide": 4, "symmetryZone": 4, "symmetryTolerance": 0`
+on that foreground. The side order is x−, x+, y−, y+, z−, z+.
+Keep this zone separate from physical walls and far faces. All seam
+vertices must lie on the plane within the declared absolute tolerance.
+The default is exact. A positive tolerance requires a fixed material
+coordinate plane. It affects logical closure and never moves numerical
+donor coordinates. Preprocess any surface that needs cutting. Motion must
+preserve the plane throughout the interval. Restart uses the same seam
+declaration.
+
+Set `treeOverset.maximumOverlayBytesPerRank` to an integer byte budget
+to reject an oversized retained FG spatial index on any member of the
+coupling group. The default is zero, which disables this limit. It covers
+the index tables in one publication. Reserve host memory separately for
+the mesh, tree, transfer setup, working storage and solver. During an
+update both accepted and proposed geometry can be resident.
+
+A stationary fully active FG may also use fitted wall-model columns.
+A moving or partially blanked wall-model FG fails admission. The column
+search follows the original material mesh and its boundaries.
 
 Choose `wallDistanceSource` explicitly on each wall-bearing FG, even for
 slip walls. `preprocess` builds the own-body field once on the distributed
@@ -269,7 +294,7 @@ mesh, rank group, wall conditions and the BG in the usual domain inputs.
     "foreground": [
       {"domain": "collar", "wallZones": [101], "farZones": [102],
        "wallDistanceSource": "preprocess",
-       "solidPoint": [0, 0, 0], "motionRadius": 2, "displacement": 0.006}
+       "motionRadius": 2, "displacement": 0.006}
     ],
     "overlap": 0.08
   }

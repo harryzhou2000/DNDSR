@@ -28,7 +28,8 @@ namespace DNDS::Geom::TreeOverset
         Staircase,
         AllNodes,
         FiniteGap,
-        Categorical
+        Categorical,
+        Uncontested
     };
 
     inline real ForegroundGuardRadius(ForegroundPolicy policy, real displacement, real clearance)
@@ -97,10 +98,8 @@ namespace DNDS::Geom::TreeOverset
             for(size_t row=0;row<overlay.Owned().size();++row)
             {
                 const auto &cell = overlay.Owned()[row];
-                if (cell.role != MaterialRole::Foreground)
-                    continue;
                 materialRows.push_back(row);
-                const auto &bounds=overlay.OwnedBounds()[row];
+                const auto &bounds=overlay.Bounds()[row];
                 const auto guard=world.Expand(bounds,guardRadii[cell.body]);
                 if (!reuseHits) boxes.push_back(*world.LatticeEnclosure(guard,true));
                 guards.push_back(world.NormalizedBounds(guard));
@@ -118,21 +117,26 @@ namespace DNDS::Geom::TreeOverset
                                 {
             hits.resize(materialRows.size());
             if (found) tree.ValidateFor(*found);
-            const auto read=found ? found->leaves.Read() : overlay.ReadOwnedHits();
+            std::optional<typename Runtime::Array<DyadicTree::LeafLocation<dim>>::ReadLease> read;
+            if (found) read.emplace(found->leaves.Read());
             for(size_t row=0;row<materialRows.size();++row)
             {
-                for(const auto &hit:read.View()[found ? row : materialRows[row]])
+                const auto consume = [&](const auto &hit)
                 {
                     // Lattice outward rounding can add a layer. Pruning in
                     // normalized coordinates retains all closed guard contacts.
-                    if(!world.Intersects(guards[row],world.NormalizedCellBounds(hit.key))) continue;
+                    if(!world.Intersects(guards[row],world.NormalizedCellBounds(hit.key))) return;
                     auto [slot,inserted]=lookup.Add(hit.owner,hit.local);
                     if (inserted)
                     {
                         keys.push_back(hit.key);
                     }
                     hits[row].push_back(slot);
-                }
+                };
+                if (read)
+                    for (const auto &hit : read->View()[row]) consume(hit);
+                else
+                    overlay.VisitOwnedHits(materialRows[row], world, consume);
                 DNDS_check_throw_info(!hits[row].empty(),"FG guard has no BG trace support");
                 counters.guardIncidences+=hits[row].size();
             } });
@@ -278,7 +282,7 @@ namespace DNDS::Geom::TreeOverset
                 // of any node; adding the largest one-sided guard padding
                 // bounds its full moving/clearance guard. This simple bound
                 // is intentionally looser than a simplex Voronoi fill radius.
-                const auto bounds = world.NormalizedBounds(overlay.OwnedBounds()[materialRows[row]]);
+                const auto bounds = world.NormalizedBounds(overlay.Bounds()[materialRows[row]]);
                 real radius = 0;
                 for (int axis = 0; axis < dim; ++axis)
                 {

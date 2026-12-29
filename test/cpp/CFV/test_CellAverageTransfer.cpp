@@ -177,7 +177,7 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
     auto left = Fixture(world), right = Fixture(world);
     O::TreeOversetManager<2> manager(context);
     O::OversetSettings settings;
-    settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 4096};
+    settings.margins = {{.125, .125}, 1. / 128, 1. / 128};
     settings.margins.handoff.mode = O::CompetitionMode::Observe;
     settings.margins.handoff.additionalSites = [](const auto &cell)
     { return DNDS::CFV::TransferQuadrature{2, 2}.Sites(cell); };
@@ -197,7 +197,7 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
         body.path.translation = {sign * .109375, 0, 0};
         body.path.q1[2] = sign / 256;
     }
-    auto first = manager.PrepareInitial(tree, root, {{left.mesh, left.fields}, {right.mesh, right.fields}}, {},
+    auto first = manager.PrepareInitial(tree, root, {{left.mesh, left.fields}, {right.mesh, right.fields}},
                                         settings, motion, 0, 1, poses);
     const std::vector<std::vector<int32_t>> zones(2, {G::BC_ID_DEFAULT_FAR});
     const auto source = O::ActiveAssembly<2>::Build(first.Commit(false), zones);
@@ -255,7 +255,8 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
             const C::RootQueryGeometry<2> geometry(mesh.Root(), mesh.Topology().Topology().Height());
             return Affine(geometry.Sample(mesh.Topology().OwnedNode(i), 4));
         }
-        const auto xyz = epoch.Snapshots()[d]->cells.at(i).Geometry().Coordinates();
+        const auto cell = epoch.Snapshots()[d]->cells.at(i);
+        const auto xyz = cell.Geometry().Coordinates();
         const G::tPoint centroid = xyz.rowwise().mean();
         return Affine(frames[d].Apply(G::ElementsGeometry::GeometryPoint::FromCoordinates(centroid)).Approximate().value);
     };

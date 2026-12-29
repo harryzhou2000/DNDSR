@@ -199,8 +199,8 @@ namespace DNDS::Geom::TreeOverset
             }
         };
 
-        /// The independent solid and tree columns share count discovery,
-        /// but keep separate typed buffers, routes and Runtime tag leases.
+        /// The BG key transfer overlaps the independent native FG batch.
+        /// Unchanged cuts need no count exchange or payload reservation.
         /// This owner cannot move while MPI borrows the count buffer.
         class PlacementRound
         {
@@ -218,8 +218,7 @@ namespace DNDS::Geom::TreeOverset
                     MPI::Abort(_mpi.comm, "overset placement count discovery failed");
             }
 
-            std::vector<Route::KnownRows> columns;
-            Runtime::Array<uint64_t> solid, incomingSolid;
+            Route::KnownRows column;
             Runtime::Array<uint32_t> incomingKeys;
 
             explicit PlacementRound(const MPIInfo &mpi) : _mpi(mpi) {}
@@ -237,64 +236,54 @@ namespace DNDS::Geom::TreeOverset
 
             void Prepare(bool changed)
             {
-                columns.resize(changed ? 2 : 1);
-                _counts.resize(size_t(_mpi.size) * columns.size());
-                for (auto &column : columns)
-                    column.send.resize(size_t(_mpi.size));
+                if (!changed)
+                    return;
+                _counts.resize(size_t(_mpi.size));
+                column.send.resize(size_t(_mpi.size));
             }
 
             void PostCounts() noexcept
             {
-                const int width = int(columns.size());
+                if (_counts.empty())
+                    return;
                 for (int peer = 0; peer < _mpi.size; ++peer)
-                    for (int i = 0; i < width; ++i)
-                        _counts[size_t(peer) * width + i] = index(columns[i].send[peer].size());
-                if (MPI_Ialltoall(MPI_IN_PLACE, 0, DNDS_MPI_INDEX, _counts.data(), width,
+                    _counts[size_t(peer)] = index(column.send[peer].size());
+                if (MPI_Ialltoall(MPI_IN_PLACE, 0, DNDS_MPI_INDEX, _counts.data(), 1,
                                   DNDS_MPI_INDEX, _mpi.comm, &_pending) != MPI_SUCCESS)
                     MPI::Abort(_mpi.comm, "failed to post overset placement counts");
             }
 
-            /// Preserve incoming rank buckets and sender order, including
-            /// empty ranks. Leaf sender order is also global curve order.
             void CompleteCounts()
             {
-                for (size_t i = 0; i < columns.size(); ++i)
+                column.receive.resize(_counts.size());
+                for (size_t peer = 0; peer < _counts.size(); ++peer)
                 {
-                    auto &column = columns[i];
-                    column.receive.resize(size_t(_mpi.size));
-                    for (int peer = 0; peer < _mpi.size; ++peer)
-                    {
-                        const auto count = _counts[size_t(peer) * columns.size() + i];
-                        const auto begin = column.destinationRows;
-                        column.destinationRows = CheckedSize::Add(begin, count);
-                        column.receive[peer].resize(size_t(count));
-                        std::iota(column.receive[peer].begin(), column.receive[peer].end(), begin);
-                    }
+                    const auto begin = column.destinationRows;
+                    column.destinationRows = CheckedSize::Add(begin, _counts[peer]);
+                    column.receive[peer].resize(size_t(_counts[peer]));
+                    std::iota(column.receive[peer].begin(), column.receive[peer].end(), begin);
                 }
             }
 
             void Submit(const std::shared_ptr<Runtime::CommunicationContext> &coupling,
                         const Runtime::Array<uint32_t> &keys, std::optional<Route> &leaves)
             {
+                if (_counts.empty())
+                    return;
+                std::vector<Route::KnownRows> columns;
+                coupling->LocalStage([&]
+                                     { columns.emplace_back(std::move(column)); });
                 auto routes = Route::KnownBatch(coupling, std::move(columns));
                 Runtime::FixedBindingBatch::Requests requests;
                 coupling->LocalStage([&]
                                      {
                     requests.resize(1);
                     Runtime::TransferOptions options;
-                    options.channel = "overset-solid-ownership";
-                    incomingSolid = Runtime::Array<uint64_t>(Runtime::RowLayout::Dense(routes[0].DestinationRows(), MaterialPayload::SolidWords));
-                    requests[0].emplace_back(routes[0], solid, incomingSolid, Runtime::TransferTransport::Direct, options);
-                    if (routes.size() == 2)
-                    {
-                        leaves = routes[1];
-                        options.channel = "overset-leaf-ownership";
-                        incomingKeys = Runtime::Array<uint32_t>(Runtime::RowLayout::Dense(leaves->DestinationRows(), keys.Layout().Width()));
-                        requests[0].emplace_back(*leaves, keys, incomingKeys, Runtime::TransferTransport::Direct, options);
-                    } });
-                // Reserve distinct free tags on the inherited coupling
-                // namespace. Pending operations retain both reservations as
-                // the FG transition binds its own messages on this context.
+                    leaves = std::move(routes.front());
+                    options.channel = "overset-leaf-ownership";
+                    incomingKeys = Runtime::Array<uint32_t>(Runtime::RowLayout::Dense(leaves->DestinationRows(), keys.Layout().Width()));
+                    requests[0].emplace_back(*leaves, keys, incomingKeys, Runtime::TransferTransport::Direct, options); });
+                // A separate Runtime tag lease remains live through FG posting.
                 auto bindings = Runtime::FixedBindingBatch::Prepare(_mpi, requests);
                 _payload = Runtime::TransferGroup(coupling, std::move(bindings.front())).Begin();
             }
@@ -346,7 +335,7 @@ namespace DNDS::Geom::TreeOverset
         const bool changed = tree.Directory().Cuts() != proposal.Cuts();
         Setup::AgreeControl(coupling, std::array<uint64_t, 5>{dim, tree.Generation(), tree.Topology().Height(),
                                                               uint64_t(tree.Codec().Ordering()), changed});
-        UnifiedMigration result{tree, {}, {}, {}, {}, {}, {}};
+        UnifiedMigration result{tree, {}, {}, {}, {}};
         PlacementRound round(mpi);
         std::vector<uint64_t> cuts;
         coupling->LocalStage([&]
@@ -356,15 +345,9 @@ namespace DNDS::Geom::TreeOverset
                                   "invalid overset placement source or cut extent");
             cuts = proposal.Cuts();
             round.Prepare(changed);
-            auto &solid = round.columns[0];
-            std::vector<MaterialPayload::SolidRecord> records;
-            proposal.PackSolid(records, solid.send);
-            solid.sourceRows = CheckedSize::Cast<index>(records.size());
-            round.solid = Runtime::BuildArrayRows<uint64_t>(records.size(), [](size_t) { return MaterialPayload::SolidWords; },
-                [&](size_t i, auto row) { std::copy(records[i].begin(), records[i].end(), row.begin()); }, MaterialPayload::SolidWords);
             if (!changed) return;
             const DyadicTree::SfcPartition partition(cuts, tree.Topology().RootEnd());
-            auto &leaves = round.columns[1];
+            auto &leaves = round.column;
             leaves.sourceRows = tree.OwnedCount();
             for (index row = 0; row < tree.OwnedCount(); ++row)
             {
@@ -384,9 +367,8 @@ namespace DNDS::Geom::TreeOverset
         coupling->LocalStage([&]
                              {
             round.CompleteCounts();
-            result.solidMigration = Measure(round.columns[0], mpi.rank, MaterialPayload::SolidWords * sizeof(uint64_t));
             if (changed)
-                result.backgroundMigration = Measure(round.columns[1], mpi.rank, (dim + 1) * sizeof(uint32_t)); });
+                result.backgroundMigration = Measure(round.column, mpi.rank, (dim + 1) * sizeof(uint32_t)); });
         // Keep the retained leaf route on the original tree context even
         // when the controller uses a different preflight policy alias.
         round.Submit(tree.Context(), tree.OwnedKeys(), result.leaves);
@@ -398,8 +380,6 @@ namespace DNDS::Geom::TreeOverset
             foreground.Publish(PreparedMeshTransition::PrepareBatch(coupling, foreground.requests));
         round.WaitPayload();
 
-        coupling->LocalStage([&]
-                             { result.solid = proposal.UnpackSolid(round.incomingSolid); });
         if (changed)
         {
             result.tree = Tree::FromOwnedArray(tree.Context(), tree.Topology().Height(), tree.Codec().Ordering(),

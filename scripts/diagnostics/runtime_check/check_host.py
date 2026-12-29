@@ -341,6 +341,93 @@ def check_migrations(args, commands):
     return int(bool(effects))
 
 
+def check_fitted_surface(args, commands):
+    """Enforce local fitted predicates and the cross-body setup sequence."""
+    tree = Path('src/Geom/TreeOverset')
+    fg = tree / 'ForegroundSnapshot.cpp'
+    surface = tree / 'FittedSurface.cpp'
+    units = [checked_source(commands, path) for path in
+             (surface, fg, 'src/Cauchy/Geometry/StaticTreeOverset.cpp')]
+    geom = 'DNDS::Geom::TreeOverset::'
+    setup = 'DNDS::Geom::Setup::'
+    batch = setup + 'EntityHaloBatch::Exchange'
+    selected = geom + 'MaterialRows::SelectedFaces'
+    providers = {
+        selected: (fg, [batch]),
+        geom + 'ForegroundSnapshot::CaptureBatch': (fg, [setup + 'AgreeControl', batch]),
+    }
+    local = {}
+    for dim in (2, 3):
+        fitted = geom + f'FittedSurface<{dim}>::'
+        volume = geom + f'VolumeDonorPlan<{dim}>::'
+        overlay = geom + f'SpatialOverlay<{dim}>::'
+        sample = geom + f'FittedWallQuery<{dim}>::'
+        for member in ('Pack', 'Bind', 'Sample'):
+            local[sample + member] = tree / 'FittedWallSampling.hpp'
+        support = geom + f'SupportBoundary<{dim}>::'
+        assembly = geom + f'Assembly<{dim}>::'
+        # Topology, resolution and parent flags are whole-batch operations.
+        # Every new caller participates in the same order on empty ranks.
+        providers.update({
+            volume + 'Prepare': (tree / 'VolumeDonorPlan.hpp',
+                                 [setup + 'AgreeControl', 'DNDS::MPI::AllreduceValue', volume + 'LocateWindow',
+                                  'DNDS::Geom::DistributedDonorPointRoute::PrepareBatch']),
+            volume + 'LocateWindow': (tree / 'VolumeDonorPlan.hpp',
+                                      [f'DNDS::Geom::DyadicTree::DistributedDyadicTree<{dim}>::IntersectBoxes',
+                                       setup + 'ForBatches']),
+            fitted + 'Build': (surface, [setup + 'ControlRecord::Agree', 'DNDS::MPI::AllreduceInPlace',
+                                        fitted + 'Builder::ValidateTopology', fitted + 'Builder::Resolve']),
+            overlay + 'Build': (tree / 'SpatialOverlay.hpp', [overlay + 'IncomingCount', overlay + 'ImportRows',
+                                                                  overlay + 'IncomingCount', overlay + 'ReturnRemoteLeaves']),
+            overlay + 'IncomingCount': (tree / 'SpatialOverlay.hpp', ['DNDS::MPI::AllreduceInPlace']),
+            assembly + 'Prepare': (tree / 'Assembly.hpp', [setup + 'AgreeControl'] * 3 +
+                                    [fitted + 'Build', assembly + 'ScatterActivity']),
+            support + 'Publish': (tree / 'SupportBoundary.hpp', [selected, overlay + 'Share',
+                                             'DNDS::Runtime::TransferBinding::Begin',
+                                             'DNDS::Runtime::TransferOperation::Wait', overlay + 'Share']),
+        })
+        local.update({volume + 'Window::Pack': tree / 'VolumeDonorPlan.hpp',
+                      assembly + 'SampleModerator': tree / 'Assembly.hpp',
+                      overlay + 'CountExports': tree / 'SpatialOverlay.hpp',
+                      overlay + 'BuildIncidence': tree / 'SpatialOverlay.hpp',
+                      support + 'Evaluate': tree / 'SupportBoundary.hpp',
+                      fitted + 'Classify': surface, fitted + 'ContainsSolid': surface})
+        for member in ('Collect', 'ContactProbe', 'Discover', 'DiscoverRange', 'LocalParity',
+                       'OnPlane', 'Publish', 'Ray'):
+            local[fitted + 'Builder::' + member] = surface
+    files = set(local.values()) | {tree / 'FittedSurface.hpp'}
+    result = subprocess.run(
+        [str(args.checker.resolve()), '--annotated-only', '--jobs=3', '--phase-calls',
+         '-p', str(args.database.resolve()),
+         *('--root-file=' + str(path.resolve()) for path in sorted(files)),
+         *('--phase-owner=' + name for name in providers),
+         # VolumeDonorPlan::Prepare advances one communicator-wide mixed
+         # query window per round. Its loop axis is never a domain.
+         # IncomingCount has no loop. Its single common reduction and
+         # both outer invocations are pinned by the phase sequence.
+         *('--forbid-loop-waits=' + name for name in providers
+           if not name.endswith('::IncomingCount') and
+           not ('::VolumeDonorPlan<' in name and name.endswith('::Prepare'))),
+         *map(str, units)], text=True, stdout=subprocess.PIPE)
+    lines = result.stdout.splitlines()
+    if result.returncode:
+        print(result.stdout.partition('EFFECT-OWNER ')[0])
+        return result.returncode
+    if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
+        raise ValueError('missing fitted surface loop check')
+    check_phase_order(lines, providers, {'MPI_Wait', 'MPI_Waitall', 'DNDS::Runtime::TransferOperation::Wait'})
+    roots = {line.split(' ', 2)[2]: line.split(' ', 2)[1] for line in lines if line.startswith('ROOT ')}
+    for name, path in local.items():
+        if not roots.get(name, '').startswith(str(path.resolve()) + ':'):
+            raise ValueError(f'missing fitted surface operator {name} in {path}')
+    effects = [line for line in lines if line.startswith('EFFECT ')]
+    for line in lines:
+        if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'PHASE-SUMMARY ', 'EFFECT ')):
+            print(line)
+    print(f'FITTED-SURFACE-OPERATORS roots={len(local)} effects={len(effects)} sequences={len(providers)}')
+    return int(bool(effects))
+
+
 def check_tree_construction(args, commands):
     """Keep independent tree creation phase-major from Cauchy into Geom."""
     geom = Path('src/Geom')
@@ -741,7 +828,8 @@ def main():
                             ['--additional-root=::Pass::' + key for key in decisions])
         return (result or check_local_failures(args, commands)
                 or check_group_callbacks(args, commands) or check_migrations(args, commands)
-                or check_tree_construction(args, commands) or check_derived_geometry(args, commands))
+                or check_fitted_surface(args, commands) or check_tree_construction(args, commands)
+                or check_derived_geometry(args, commands))
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))
 

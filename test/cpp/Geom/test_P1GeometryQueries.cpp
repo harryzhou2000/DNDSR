@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
+#include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
 #include "Geom/Elements/Geometry/QuadFaceApproximation.hpp"
 #include "Geom/Elements/Geometry/MappedP1Geometry.hpp"
 #include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
@@ -19,6 +20,27 @@ static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
     for (const auto &point : points)
         result.col(column++) = point;
     return result;
+}
+
+TEST_CASE("Binary root bounds preserve exact endpoints and enclose underflow")
+{
+    G::tGPoint scale = G::tGPoint::Identity();
+    scale(0, 0) = 64;
+    scale(1, 1) = .25;
+    Q::AffinePreimageMap map(scale, G::tPoint::Zero());
+    const Q::QueryBox world{{-24., -1., 0.}, {32., .125, 1.}};
+    const auto scaled = map.Bounds(world);
+    CHECK(scaled.lower == G::tPoint(-.375, -4., 0.));
+    CHECK(scaled.upper == G::tPoint(.5, .5, 1.));
+    const Q::QueryBox tiny{{-std::numeric_limits<double>::denorm_min(), 0, 0},
+                           {std::numeric_limits<double>::denorm_min(), 0, 0}};
+    const auto interval = map.Bounds(tiny);
+    CHECK(interval.lower[0] < 0);
+    CHECK(interval.upper[0] > 0);
+    const Q::AffinePreimageMap translated(scale, G::tPoint(8., .25, 0.));
+    const auto general = translated.Bounds(world);
+    CHECK(general.lower == G::tPoint(-.5, -5., 0.));
+    CHECK(general.upper == G::tPoint(.375, -.5, 1.));
 }
 
 TEST_CASE("Filtered simplex contact agrees with volume clipping on closed spatial boxes")
@@ -633,6 +655,12 @@ TEST_CASE("Bounded mapped exclusion separates loose AABB candidates without inve
                                                                                                        : G::tPoint{.75, .75, .75};
         const auto query = Q::GeometryPoint::FromCoordinates(outside);
         CHECK(query.InBox(mapped.Bounds()));
+        const Q::P1GeometryView admitted(type, nodes.data(), nodes.cols());
+        CHECK(Q::P1Surface::ClassifyValidatedVolume(admitted, query) == Q::QueryStatus::Outside);
+        CHECK(Q::P1Surface::ClassifyValidatedVolume(admitted, admitted.NodeAverage()) == Q::QueryStatus::Inside);
+        for (int n = 0; n < nodes.cols(); ++n)
+            CHECK(Q::P1Surface::ClassifyValidatedVolume(admitted, Q::GeometryPoint::FromCoordinates(nodes.col(n))) ==
+                  Q::QueryStatus::Boundary);
         const auto exclusion = mapped.ExcludePoint(query);
         CHECK(exclusion.status == Q::QueryStatus::Outside);
         CHECK(exclusion.visitedBoxes <= 256);
@@ -1370,4 +1398,150 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     CHECK(Q::CertifySimplexUnionBox(views, inner, 3).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox({first}, cube, 3).status == Q::QueryStatus::Unsupported);
+}
+
+TEST_CASE("Fitted parity uses the original bilinear wall for either diagonal")
+{
+    // (u,v,uv), so the true height at the middle is exactly 1/4.
+    auto nodes = Coordinates({{0, 0, 0}, {1, 0, 0}, {1, 1, 1}, {0, 1, 0}});
+    const auto point = [](double z)
+    { return Q::GeometryPoint::FromCoordinates({.5, .5, z}); };
+    // The exact transformed point exceeds the displacement budget even
+    // though its nearest FP64 coordinate rounds back to the endpoint.
+    const auto beyond = point(1).AffineImage(G::tGPoint::Identity(), {0, 0, 0x1p-56});
+    CHECK(beyond.Rounded()[2] == 1);
+    CHECK(point(1).WithinMaxDistance(point(0), 1));
+    CHECK_FALSE(beyond.WithinMaxDistance(point(0), 1));
+    CHECK_FALSE(point(0).WithinMaxDistance(beyond, 1));
+    CHECK_THROWS(point(0).WithinMaxDistance(point(0), -1));
+    for (int order = 0; order < 8; ++order)
+    {
+        const Q::P1GeometryView face(E::Quad4, nodes.data(), 4);
+        for (double z : {-.5, 0., .125, .25, .375, .5, 2.})
+        {
+            const auto p = point(z);
+            const auto up = Q::P1Surface::RayParity(face, p, 2, 1);
+            const auto down = Q::P1Surface::RayParity(face, p, 2, -1);
+            CHECK(up.originOnSurface == (z == .25));
+            CHECK(down.originOnSurface == (z == .25));
+            CHECK(up.crosses == (z < .25));
+            CHECK(down.crosses == (z > .25));
+            const auto delta = Q::P1Surface::SegmentParity(face, point(1), p);
+            CHECK(delta.originOnSurface == (z == .25));
+            CHECK(delta.crosses == (z < .25));
+        }
+        const Q::PosedGeometryView world(face, {});
+        CHECK(Q::P1Surface::MayIntersect(world, {{.49, .49, .249}, {.51, .51, .251}}, true));
+        CHECK_FALSE(Q::P1Surface::MayIntersect(world, {{.49, .49, .42}, {.51, .51, .5}}));
+        CHECK(Q::P1Surface::BoxContact(world, {{.49, .49, .42}, {.51, .51, .5}}, false, 0) ==
+              Q::QueryStatus::Uncertain);
+        // z <= min(u,v) and z >= u+v-1 on the control hull. The
+        // coordinate boxes overlap but each oblique cut separates.
+        CHECK_FALSE(Q::P1Surface::MayIntersect(world, {{.1, .75, .25}, {.2, .8, .4}}, false, 0));
+        CHECK_FALSE(Q::P1Surface::MayIntersect(world, {{.8, .8, .2}, {.9, .9, .5}}, false, 0));
+        const Q::QueryBox tangent{{.25, .75, .5}, {.5, 1.25, .75}};
+        CHECK(Q::P1Surface::MayIntersect(world, tangent, false, 0));
+        CHECK_FALSE(Q::P1Surface::MayIntersect(world, tangent, true, 0));
+        CHECK(Q::P1Surface::RayParity(face, Q::GeometryPoint::FromCoordinates({1, .5, .5}), 0, 1).originOnSurface);
+        nodes.col(0).swap(nodes.col(1));
+        nodes.col(1).swap(nodes.col(2));
+        nodes.col(2).swap(nodes.col(3));
+        if (order == 3)
+            nodes.col(0).swap(nodes.col(2));
+    }
+}
+
+TEST_CASE("Fitted surfaces distinguish closed contacts and open-box crossing")
+{
+    const auto xy = Coordinates({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+    for (auto type : {E::Line2, E::Tri3})
+    {
+        const bool line = type == E::Line2;
+        const Q::P1GeometryView face(type, xy.data(), line ? 2 : 3);
+        const Q::PosedGeometryView world(face, {});
+        Q::QueryBox box{{0, 0, 0}, {1, 1, line ? 0. : 1.}};
+        CHECK(Q::P1Surface::MayIntersect(world, box));
+        CHECK_FALSE(Q::P1Surface::MayIntersect(world, box, true));
+        box.lower[line ? 1 : 2] = -.25;
+        CHECK(Q::P1Surface::MayIntersect(world, box, true));
+        const auto a = Q::GeometryPoint::FromCoordinates({.5, line ? -.2 : .125, line ? 0. : -.5});
+        const auto b = Q::GeometryPoint::FromCoordinates({.25, .25, line ? 0. : .3});
+        CHECK(Q::P1Surface::SegmentParity(face, a, b).crosses);
+        CHECK(Q::P1Surface::SegmentParity(face, b, a).crosses);
+        CHECK_FALSE(Q::P1Surface::SegmentParity(face, b, b).crosses);
+    }
+}
+
+TEST_CASE("Closed-cell membership retains exact warped faces through dyadic edge ties")
+{
+    G::tSmallCoords vertices(3, 8);
+    vertices << 0, 1, 1, 0, 0, 1, 1, 0,
+        0, 0, 1, 1, 0, 0, 1, 1,
+        0, 0, 0, 0, 1, 1, 1.25, 1;
+    const Q::P1GeometryView cell(E::Hex8, vertices.data(), 8);
+    REQUIRE(Q::ValidateP1Geometry(cell) == Q::QueryStatus::Inside);
+    for (int i = -1; i <= 9; ++i)
+        for (int j = -1; j <= 9; ++j)
+        {
+            const double x = i / 8., y = j / 8., z = 1 + x * y / 4;
+            for (const auto h : {-.25, 0., .5, std::nextafter(z, 0.), z, std::nextafter(z, 2.)})
+            {
+                const bool outside = x < 0 || x > 1 || y < 0 || y > 1 || h < 0 || h > z;
+                const bool face = x == 0 || x == 1 || y == 0 || y == 1 || h == 0 || h == z;
+                const auto expected = outside ? Q::QueryStatus::Outside : face ? Q::QueryStatus::Boundary
+                                                                               : Q::QueryStatus::Inside;
+                const auto p = Q::GeometryPoint::FromCoordinates({x, y, h});
+                CHECK(Q::P1Surface::ClassifyValidatedVolume(cell, p) == expected);
+            }
+        }
+}
+
+TEST_CASE("Fitted volume filter agrees with exact face rays across shape, scale and pose")
+{
+    // Compose the reference answer without the volume filter or its AABB
+    // rejection. Non-dyadic rotations exercise exact points between doubles.
+    const auto pose = Q::RigidPose::FromQuaternion({10., 2., 3., 4.}, G::tPoint::Zero());
+    const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
+    for (const auto type : {E::Tet4, E::Prism6, E::Pyramid5, E::Hex8})
+        for (const double scale : {0x1p-220, 0x1p-80, 1., 0x1p100, 0x1p220})
+        {
+            auto xyz = E::GetStandardCoord(type);
+            for (int i = 0; i < xyz.cols(); ++i)
+            {
+                xyz(2, i) += .0625 * xyz(0, i) * (type == E::Prism6 ? xyz(2, i) : xyz(1, i));
+                xyz(0, i) += .125 * xyz(2, i);
+            }
+            xyz *= scale;
+            const Q::P1GeometryView cell(type, xyz.data(), xyz.cols());
+            REQUIRE(Q::ValidateP1Geometry(cell) == Q::QueryStatus::Inside);
+            E::Element element{type};
+            const auto check = [&](const Q::GeometryPoint &q)
+            {
+                bool wall = false, inside = false;
+                for (int slot = 0; slot < element.GetNumFaces(); ++slot)
+                {
+                    std::array<int, 4> ids{};
+                    element.ExtractFaceNodes(slot, identity, ids);
+                    const auto face = element.ObtainFace(slot);
+                    G::tSmallCoords controls(3, face.GetNumNodes());
+                    for (int j = 0; j < controls.cols(); ++j)
+                        controls.col(j) = xyz.col(ids[j]);
+                    const auto hit = Q::P1Surface::RayParity(
+                        Q::P1GeometryView(face.type, controls.data(), controls.cols()), q, 0, 1);
+                    wall |= hit.originOnSurface;
+                    inside ^= hit.crosses;
+                }
+                const auto expected = wall ? Q::QueryStatus::Boundary : inside ? Q::QueryStatus::Inside
+                                                                               : Q::QueryStatus::Outside;
+                CHECK(Q::P1Surface::ClassifyValidatedVolume(cell, q) == expected);
+            };
+            check(cell.NodeAverage());
+            for (int i = 0; i < xyz.cols(); ++i)
+                check(Q::GeometryPoint::FromCoordinates(xyz.col(i)));
+            for (int i = 0; i < 96; ++i)
+            {
+                G::tPoint p{double((i * 31) % 97 - 48), double((i * 7) % 97 - 48), double((i * 53) % 97 - 48)};
+                check(pose.Apply(Q::GeometryPoint::FromCoordinates(p * (scale / 32))));
+            }
+        }
 }

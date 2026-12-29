@@ -14,7 +14,7 @@ namespace DNDS::Geom::TreeOverset
         /// One active FG cell costs 1024 units and a BG leaf costs 3/4 as much.
         real backgroundBase = 48, backgroundActive = 720;
         real foregroundBase = 64, foregroundActive = 960;
-        real solidBase = 32, foregroundIncidence = 1, solidIncidence = 1;
+        real foregroundIncidence = 1;
         void Validate() const;
     };
 
@@ -23,12 +23,11 @@ namespace DNDS::Geom::TreeOverset
         std::vector<real> rankWork;
         real imbalance = 0, rho = 0, rhoAnchor = 0;
         uint64_t foregroundIncidences = 0, remoteForegroundIncidences = 0, anchorRemoteForegroundIncidences = 0;
-        uint64_t solidIncidences = 0, remoteSolidIncidences = 0;
     };
 
     struct MigrationEstimate
     {
-        uint64_t foreground = 0, background = 0, solid = 0;
+        uint64_t foreground = 0, background = 0;
         uint64_t Total() const;
     };
 

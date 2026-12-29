@@ -757,10 +757,12 @@ Two controllers schedule the work around these dependencies.
    Both mesh kinds submit their parent routes together.
 2. During joint fitted placement, [UnifiedMigration](../../src/Geom/TreeOverset/NativeMigration.cpp)
    posts the BG counts while preparing all FG requests. Once counts
-   arrive it posts solid records and any changed leaf keys, runs the
-   batched FG transition, then joins the payloads. The tree manager
-   reassembles activity and checks the motion interval on the candidate
-   partition before publication. Retained placement skips this recut.
+   arrive it submits any changed leaf keys, runs the batched native FG
+   transition, then joins the tree payload. Physical walls follow their
+   real FG parents. The tree manager rebuilds the compact spatial overlay,
+   surface classifications and selected support on the candidate owners
+   and checks the motion interval before publishing the new activity.
+   Retained placement skips this recut.
    All domains in a weighted SFC cut share the same ordered ranks.
 
 A fitted overset epoch uses the BG owners as an ordered prefix of the

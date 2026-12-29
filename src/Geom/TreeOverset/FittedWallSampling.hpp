@@ -13,80 +13,138 @@ namespace DNDS::Geom::TreeOverset
         Separate
     };
 
-    /// Freeze the local FG to BG sampler on the overlay's own interval-origin
-    /// poses, including on replay. All material support participates, including
-    /// inactive cells. Only a distinct no-slip field needs a value exchange.
+    /// Frozen epoch data. Read local values from the native node field and
+    /// use the existing geometry handles for the sparse imported suffix.
+    template <int dim>
+    struct FittedWallQuery
+    {
+        SpatialOverlay<dim> overlay;
+        std::vector<NumericalWallSet> selection;
+        Runtime::Array<index>::ReadLease support;
+        std::optional<Runtime::Array<real>::ReadLease> numerical;
+
+        FittedWallQuery(SpatialOverlay<dim> source, std::vector<NumericalWallSet> sets)
+            : overlay(std::move(source)), selection(std::move(sets)), support(overlay.ReadLeafSupport()) {}
+
+        /// Zero width means there is no additional numerical payload for
+        /// this source. A row requested by several peers is packed once.
+        DNDS_LOCAL_OPERATOR Runtime::Array<real> Pack() const
+        {
+            const auto &owned = overlay.Owned();
+            std::vector<size_t> widths(owned.size());
+            for (const auto &peer : overlay.SourceToGeometry().SendRows())
+                for (index row : peer)
+                    if (selection.at(owned.Body(size_t(row))) == NumericalWallSet::Separate)
+                        widths.at(size_t(row)) = 16;
+            Runtime::Array<real> values(Runtime::RowLayout::Ragged(widths));
+            {
+                auto write = values.Write();
+                for (size_t i = 0; i < widths.size(); ++i)
+                    if (widths[i])
+                    {
+                        const auto field = owned.NumericalDistance(i);
+                        std::copy(field.begin(), field.end(), write.View().Row(i));
+                    }
+            }
+            return values;
+        }
+
+        DNDS_LOCAL_OPERATOR void Bind(const Runtime::Array<real> &remote)
+        {
+            DNDS_check_throw_info(remote.RowCount() == overlay.HandleCount(), "missing fitted distance rows");
+            for (size_t i = overlay.Owned().size(); i < remote.RowCount(); ++i)
+            {
+                const bool separate = selection.at(overlay.Body(index(i))) == NumericalWallSet::Separate;
+                DNDS_check_throw_info(remote.Layout().RowSize(i) == (separate ? 16 : 0),
+                                      "incomplete imported numerical distance");
+            }
+            numerical.emplace(remote.Read());
+        }
+
+        /// Sampling is local, including on dislocated ranks. A material
+        /// miss gives the caller's explicit uncovered-distance warning.
+        DNDS_LOCAL_OPERATOR std::optional<real> Sample(index leaf, const tPoint &point) const
+        {
+            std::optional<real> minimum;
+            const ElementsGeometry::QueryBox query{point, point};
+            for (const auto entry : support.BorrowRow(size_t(leaf)))
+            {
+                const auto field = selection.at(overlay.Body(entry));
+                if (field == NumericalWallSet::Empty ||
+                    !RootGeometry<dim>::Intersects(query, overlay.Bounds().at(size_t(entry))))
+                    continue;
+                auto cell = overlay.Cell(entry);
+                const auto located = overlay.Geometry(cell).PointCell(point);
+                if (located.status == ElementsGeometry::QueryStatus::Outside)
+                    continue;
+                DNDS_check_throw_info(located.Contained(), "unresolved fitted distance on background leaf " + std::to_string(leaf));
+                if (field == NumericalWallSet::Separate)
+                {
+                    const auto unpack = [&](const auto &values)
+                    {
+                        std::copy_n(values.begin(), 8, cell.distance.begin());
+                        std::copy_n(values.begin() + 8, 8, cell.nodalError.begin());
+                    };
+                    if (size_t(entry) < overlay.Owned().size())
+                        unpack(overlay.Owned().NumericalDistance(size_t(entry)));
+                    else
+                        unpack(numerical.value().BorrowRow(size_t(entry)));
+                }
+                real nominal = 0;
+                ElementsGeometry::InterpolateScalar(located, cell.distance.data(), cell.nodalError.data(),
+                                                    located.count, cell.interpolationError, &nominal);
+                DNDS_check_throw_info(std::isfinite(nominal) && nominal >= 0, "invalid fitted wall interpolation");
+                minimum = minimum ? std::min(*minimum, nominal) : nominal;
+            }
+            return minimum;
+        }
+    };
+
+    /// Controller over all fitted bodies on the coupling group. Freeze the
+    /// sampler at interval origin, including on replay. A separate numerical
+    /// field reuses the unique import route with zero-width local slots.
     template <int dim>
     std::shared_ptr<WallDistanceSampling> PrepareWallSampling(
         SpatialOverlay<dim> overlay, const std::vector<std::optional<ForegroundSnapshot>> &snapshots,
         std::vector<NumericalWallSet> selection)
     {
-        const auto &context = overlay.Tree().Context();
+        const auto context = overlay.Tree().Context();
+        std::shared_ptr<FittedWallQuery<dim>> query;
+        Setup::ControlRecord controls;
         const bool separate = std::find(selection.begin(), selection.end(), NumericalWallSet::Separate) != selection.end();
-        using Rows = std::vector<std::array<real, 16>>;
-        auto data = std::make_shared<Rows>();
-        context->Preflight(selection.size() == snapshots.size() && selection.size() == overlay.Poses().size(),
-                           "inconsistent fitted material descriptors");
+        context->LocalStage([&]
+                            {
+            DNDS_check_throw_info(selection.size() == snapshots.size() && selection.size() == overlay.Poses().size(),
+                                  "inconsistent fitted material descriptors");
+            size_t rows = 0;
+            for (size_t b = 0; b < snapshots.size(); ++b)
+            {
+                DNDS_check_throw_info(selection[b] == NumericalWallSet::Empty || selection[b] == NumericalWallSet::Competition ||
+                                          selection[b] == NumericalWallSet::Separate, "invalid fitted distance source");
+                controls.Append(uint64_t(selection[b]));
+                if (!snapshots[b]) continue;
+                const auto &material = snapshots[b]->cells;
+                const auto offset = overlay.Owned().Offset(uint32_t(b), material);
+                DNDS_check_throw_info(offset == rows, "wrong FG material order for the numerical wall field");
+                rows += material.size();
+                if (selection[b] == NumericalWallSet::Separate && !material.empty())
+                    (void)material.NumericalDistance(0);
+            }
+            DNDS_check_throw_info(rows == overlay.Owned().size(), "incomplete material publication for wall sampling");
+            query = std::make_shared<FittedWallQuery<dim>>(std::move(overlay), std::move(selection)); });
+        controls.Agree(context);
         if (separate)
         {
             Runtime::Array<real> own;
             context->LocalStage([&]
-                                {
-                own = Runtime::Array<real>(Runtime::RowLayout::Dense(overlay.Owned().size(),16));
-                auto write = own.Write();
-                std::vector<size_t> next(selection.size());
-                for (size_t i = 0; i < overlay.Owned().size(); ++i)
-                {
-                    const auto &cell = overlay.Owned()[i];
-                    auto dst = write.View().Row(i);
-                    std::fill_n(dst,16,0.);
-                    if (cell.role != MaterialRole::Foreground || selection.at(cell.body) != NumericalWallSet::Separate)
-                        continue;
-                    const auto &snapshot = snapshots.at(cell.body).value();
-                    const auto row = next[cell.body]++;
-                    DNDS_check_throw_info(snapshot.cells.at(row).persistentId == cell.persistentId,
-                                          "wrong FG material order for the numerical wall field");
-                    const auto &values = snapshot.numericalDistance.at(row);
-                    std::copy(values.begin(),values.end(),dst);
-                } });
-            const Runtime::PayloadPlan payload(overlay.SourceToGeometry(), own.Layout(), Runtime::ElementSchema::Arithmetic<real>());
-            Runtime::Array<real> remote(payload.DestinationLayout());
-            auto binding = payload.Bind(own, remote);
-            binding.Begin().Wait();
+                                { own = query->Pack(); });
+            const auto remote = Setup::Transfer(query->overlay.SourceToGeometry(), own);
             context->LocalStage([&]
-                                {
-                data->resize(remote.RowCount());
-                const auto read = remote.Read();
-                for (size_t i = 0; i < data->size(); ++i)
-                    std::copy_n(read.View().Row(i),16,(*data)[i].data()); });
+                                { query->Bind(remote); });
         }
         auto result = std::make_shared<WallDistanceSampling>();
-        auto support = std::make_shared<decltype(overlay.ReadLeafSupport())>(overlay.ReadLeafSupport());
-        result->sample = [overlay = std::move(overlay), data, support,
-                          selection = std::move(selection)](index leaf, const tPoint &point)
-        {
-            std::optional<real> minimum;
-            for (auto entry : support->View()[leaf])
-            {
-                const auto &incidence = overlay.Support()[entry];
-                const auto &cell = incidence.material;
-                if (cell.role != MaterialRole::Foreground || selection[cell.body] == NumericalWallSet::Empty)
-                    continue;
-                const auto located = overlay.Geometry(cell).PointCell(point);
-                DNDS_check_throw_info(located.status != ElementsGeometry::QueryStatus::Uncertain,
-                                      "unresolved fitted distance on background leaf " + std::to_string(leaf));
-                if (!located.Contained())
-                    continue;
-                const auto separate = selection[cell.body] == NumericalWallSet::Separate;
-                const auto *values = separate ? data->at(incidence.geometryRow).data() : cell.distance.data();
-                const auto *errors = separate ? values + 8 : cell.nodalError.data();
-                real nominal = 0;
-                ElementsGeometry::InterpolateScalar(located, values, errors, located.count, cell.interpolationError, &nominal);
-                DNDS_check_throw_info(std::isfinite(nominal) && nominal >= 0, "invalid fitted wall interpolation");
-                minimum = minimum ? std::min(*minimum, nominal) : nominal;
-            }
-            return minimum;
-        };
+        result->sample = [query = std::move(query)](index leaf, const tPoint &point)
+        { return query->Sample(leaf, point); };
         return result;
     }
 }

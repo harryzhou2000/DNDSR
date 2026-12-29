@@ -133,6 +133,51 @@ FG-to-BG interpolation uncertainty. Infinity tags for solid/exterior regions
 are not valid numeric interpolation inputs; classification and finite values
 must remain separate in TreeOverset.
 
+## Original fitted surfaces
+
+`P1Surface` exposes exact point ties, symbolic ray and segment parity
+and conservative open or closed box contact on an original Bar2, Tri3
+or Quad4. Segment tests combine two consistent crossing counts in a
+common projection. For bilinear faces the diagonal construction accounts
+for the original mapped patch. Ambiguous box contacts at the subdivision
+limit remain possible. `ClassifyValidatedVolume` uses parity through the
+registered faces of an already certified volume. It returns membership
+without computing interpolation coordinates. Keep the mapped inverse
+for nodal interpolation and its error enclosure.
+
+`GeometryPoint::WithinMaxDistance` compares two exact represented points
+against a closed maximum-coordinate displacement bound. It preserves
+exact ties. Fitted motion uses it to check the reach of an inverse point
+before tracing a segment inside the padded query region.
+
+For a nonplanar quadrilateral the unique affine coordinates `a,b,c,d` of
+a point in the control hull have `a*c == b*d` exactly on the bilinear
+patch. At fixed `u=b+c`, `v=c+d`, the patch has `c=u*v`. The two diagonal
+triangulations bound this value above and below. Ray parity selects the
+diagonal on the opposite side from the query. The continuous deformation
+fixes the four edges and avoids the point. A single fixed diagonal would
+give incorrect point sides for some warped faces.
+
+For a certified 3D cell, a filtered +x ray can use diagonal 02 directly
+when all cyclic triple determinants about the exact query have the same
+strict sign. A point inside the nonplanar control hull cannot satisfy
+that condition. The filter bounds translated vertex components from the
+query enclosure. It retries with rational arithmetic for uncertain
+determinants, projected edge ties, exceptional scales and boundary cases.
+The tests compare against an unfiltered ray through every original face.
+
+`BoxContact` returns `Outside`, `Intersects` or `Uncertain`. It clips planar
+faces exactly. A bilinear subpatch lies in the convex hull of its four
+control points. At the depth limit, test the hull's face normals and
+edge cross box-axis directions by exact projection after the coordinate
+tests. For open box coverage, a separating projection can include equality.
+For closed discovery, equality retains contact. A surviving hull overlap
+without a witness is uncertain and cannot authorize a hole.
+
+[TreeOverset](TreeOverset.md#assembly-phases) uses a single per-body
+support frontier and an interior witness. The standalone union queries
+below remain available to other callers.
+
 ## Local union coverage
 
 `PlanarCoverIndex` accelerates repeated XY queries against subsets of a

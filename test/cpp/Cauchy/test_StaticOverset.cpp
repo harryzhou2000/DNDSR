@@ -495,8 +495,6 @@ TEST_CASE("Fitted sizing follows the archived tree on initial assembly and updat
     auto input = T::Input(mpi.size, false, false);
     auto &group = input["treeOverset"];
     group["overlap"] = .004;
-    for (int b = 0; b < 2; ++b)
-        group["foreground"][b]["solidPoint"] = {b ? .0825 : -.0825, 0., 0.};
     auto &cart = input["domains"][0]["overrides"]["mesh"]["cartesian"];
     std::vector<Signature> expected;
     for (int variant : {0, 1, 2})
@@ -783,8 +781,20 @@ TEST_CASE("Static overset rejects unresolved walls and invalid joint placement c
     input["treeOverset"]["foreground"][0]["domain"] = "missing";
     CHECK_THROWS_WITH_AS(C::SimulationConfig::Resolve(input, mpi.size), doctest::Contains("unknown treeOverset foreground"), std::exception);
     input = T::Input(mpi.size, false, false);
+    input["treeOverset"]["maximumOverlayBytesPerRank"] = -1;
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["treeOverset"]["maximumOverlayBytesPerRank"] = 1;
+    const auto tooSmall = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    CHECK_THROWS(C::Simulation(tooSmall, mpi.comm, T::Geometry));
+    input["treeOverset"].erase("maximumOverlayBytesPerRank");
+    const auto withoutSeed = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     input["treeOverset"]["foreground"][0]["solidPoint"] = {1., 0., 0.};
-    CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));
+    const auto legacy = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    CHECK(legacy.Root() == withoutSeed.Root());
+    CHECK_NOTHROW(C::Simulation(legacy, mpi.comm, T::Geometry));
+    input = T::Input(mpi.size, false, false);
+    input["treeOverset"]["foreground"][0]["symmetrySide"] = 0;
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
     input = T::Input(mpi.size, false, false);
     input["treeOverset"]["overlap"] = 2.;
     CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));

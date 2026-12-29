@@ -63,8 +63,7 @@ namespace DNDS::Cauchy
             }
             slots.resize(ids.size() - 1);
             for (size_t i = 0; i < owned.size(); ++i)
-                if (owned[i].role != O::MaterialRole::Solid)
-                    slots.at(owned[i].body).push_back(i);
+                slots.at(owned.Body(i)).push_back(i);
 
             const Geom::DyadicTree::SfcCodec<dim> morton(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
             empty = {R::Array<index>(R::RowLayout::Dense(0, 1)), R::Array<index>(R::RowLayout::Dense(0, 2))};

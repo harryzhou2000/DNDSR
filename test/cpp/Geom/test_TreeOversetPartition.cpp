@@ -44,6 +44,21 @@ namespace
     };
     thread_local MigrationTrace placementTrace;
 
+    // EntityHaloBatch publishes six index words per slot and compiles
+    // one request table on the coupling communicator for all parent flags.
+    struct ParentTrace
+    {
+        MPI_Comm comm = MPI_COMM_NULL;
+        int separate = 0, combined = 0, requests = 0;
+    };
+    thread_local ParentTrace parentTrace;
+
+    struct TraceParents
+    {
+        explicit TraceParents(MPI_Comm comm) { parentTrace = ParentTrace{comm}; }
+        ~TraceParents() { parentTrace = {}; }
+    };
+
     // The joined recut posts one transient two-way FG activity payload.
     // Both Cartesian row request tables must be built before its first
     // receive retires. No assumption about MPI progress or wall time.
@@ -85,6 +100,11 @@ extern "C" int MPI_Allgather(const void *send, int sendCount, MPI_Datatype sendT
                              MPI_Datatype receiveType, MPI_Comm comm)
 {
     placementTrace.Membership(comm);
+    if (parentTrace.comm == comm && sendType == DNDS::DNDS_MPI_INDEX)
+    {
+        parentTrace.separate += sendCount == 6;
+        parentTrace.combined += sendCount == 12;
+    }
     return PMPI_Allgather(send, sendCount, sendType, receive, receiveCount, receiveType, comm);
 }
 
@@ -123,6 +143,8 @@ extern "C" int MPI_Alltoallv(const void *send, const int sendCounts[], const int
 {
     if (handoffTrace.comm == comm && handoffTrace.first != MPI_REQUEST_NULL)
         ++handoffTrace.routes;
+    if (parentTrace.comm == comm)
+        ++parentTrace.requests;
     return PMPI_Alltoallv(send, sendCounts, sendOffsets, sendType, receive, receiveCounts, receiveOffsets, receiveType, comm);
 }
 
@@ -477,11 +499,11 @@ TEST_CASE("Partition policy never hides a hard violation behind cadence or a mig
     current.rho = .4;
     candidate.imbalance = .04;
     candidate.rho = .08;
-    CHECK(policy.Decide(current, candidate, {1, 2, 3}, 3, 2).action == O::PartitionAction::Repartition);
+    CHECK(policy.Decide(current, candidate, {3, 3}, 3, 2).action == O::PartitionAction::Repartition);
     policy.maximumMovedEntities = 5;
-    CHECK(policy.Decide(current, candidate, {1, 2, 3}, 3, 2).action == O::PartitionAction::Reject);
+    CHECK(policy.Decide(current, candidate, {3, 3}, 3, 2).action == O::PartitionAction::Reject);
     policy.hardLoad = policy.hardLocality = false;
-    const auto soft = policy.Decide(current, candidate, {1, 2, 3}, 3, 2);
+    const auto soft = policy.Decide(current, candidate, {3, 3}, 3, 2);
     CHECK(soft.action == O::PartitionAction::Retain);
     CHECK(soft.degraded);
     CHECK(soft.reason == O::PartitionReason::DeferredSoftTarget);
@@ -506,13 +528,12 @@ static O::MaterialCell AnchorQuad(DNDS::index id, double x, double y)
 TEST_CASE("Unified partition anchors use continuous node means and only true SFC ties")
 {
     const auto context = R::CommunicationContext::Duplicate(world.comm);
-    auto corner = AnchorQuad(1, .5, .75), solid = AnchorQuad(4, .875, .875);
-    corner.role = solid.role = O::MaterialRole::Solid;
+    auto corner = AnchorQuad(1, .5, .75), endCell = AnchorQuad(4, .875, .875);
     auto nearFace = AnchorQuad(2, .5, .125);
     // The exact mean lies 1/4 ulp above .5 even though rounding it to double gives .5.
     nearFace.coordinates[3] = std::nextafter(nearFace.coordinates[3], 1.);
     std::vector<O::MaterialCell> cells;
-    for (const auto &cell : {AnchorQuad(0, .375, .375), corner, nearFace, AnchorQuad(3, .75, .375), solid})
+    for (const auto &cell : {AnchorQuad(0, .375, .375), corner, nearFace, AnchorQuad(3, .75, .375), endCell})
         if (cell.persistentId % world.size == world.rank)
             cells.push_back(cell);
     for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
@@ -603,28 +624,15 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         const auto snapshot = Capture(fixture);
         const auto context = R::CommunicationContext::Duplicate(world.comm);
         const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 4, order);
-        const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 256, 4096};
-        auto material = snapshot.cells;
-        if (world.rank == world.size - 1)
-            for (int part = 0; part < 2; ++part)
-            {
-                O::MaterialCell solid;
-                solid.body = 1;
-                solid.role = O::MaterialRole::Solid;
-                solid.type = G::Elem::Tri3;
-                solid.persistentId = 999 + part;
-                const G::tPoint a{.90625, .40625, 0}, b{.953125, .40625, 0}, c{.953125, .453125, 0}, d{.90625, .453125, 0};
-                const std::array<G::tPoint, 3> points{a, part ? c : b, part ? d : c};
-                for (size_t j = 0; j < 3; ++j)
-                    for (size_t k = 0; k < 3; ++k)
-                        solid.coordinates[3 * j + k] = points[j][k];
-                material.push_back(solid);
-            }
-        const std::vector<double> padding{margins.SupportRadius(0), margins.SupportRadius(1)};
-        const auto initial = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(tree, {}, material, padding, 1), margins);
-        // Independent small test oracle only. Nearby foreign solid reservation
-        // can legitimately remove FG cells; repartition must preserve each ID's
-        // decision, rather than make every FG cell active.
+        const O::AssemblyMargins margins{{1. / 256}, 1. / 512, 1. / 256, 6};
+        const auto material = snapshot.cells;
+        const std::vector<double> padding{margins.SupportRadius(0)};
+        // Move the real FG away from the centered tie so a recut moves BG
+        // keys even at two ranks. The same pose is used after migration.
+        const auto shift = order == D::SfcOrdering::Hilbert ? 1. / 16 : 0.;
+        const std::vector<G::ElementsGeometry::RigidPose> poses{
+            G::ElementsGeometry::RigidPose::FromQuaternion({1, 0, 0, 0}, {shift, 0, 0})};
+        const auto initial = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(tree, {}, material, padding, 1, poses), margins);
         std::array<int, 32> initialActivity{};
         {
             const auto read = initial.ReadForegroundActive();
@@ -633,10 +641,6 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         }
         DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(initialActivity, world.comm);
         O::PartitionWeights weights;
-        // Break the centered fixture's symmetry on the second pass to
-        // guarantee real BG migration for every multi-rank run.
-        if (order == D::SfcOrdering::Hilbert)
-            weights.solidBase = 1000000;
         const auto proposal = O::UnifiedPartition<2>::Prepare(initial, weights);
         if (order == D::SfcOrdering::Hilbert && world.size > 1)
             REQUIRE(proposal.Cuts() != tree.Directory().Cuts());
@@ -669,12 +673,11 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         CHECK(measuredOnly.Cuts().empty());
         const auto expected = nActiveFG * activeFG + (32 - nActiveFG) * weights.foregroundBase +
                               nActiveBG * activeBG + (256 - nActiveBG) * weights.backgroundBase +
-                              2 * weights.solidBase + placement.foregroundIncidences * weights.foregroundIncidence +
-                              placement.solidIncidences * weights.solidIncidence;
+                              placement.foregroundIncidences * weights.foregroundIncidence;
         CHECK(std::accumulate(placement.rankWork.begin(), placement.rankWork.end(), 0.) == expected);
-        const auto uniform = O::UnifiedPartition<2>::Prepare(initial, {1, 0, 1, 0, 1, 0, 0}, false);
+        const auto uniform = O::UnifiedPartition<2>::Prepare(initial, {1, 0, 1, 0, 0}, false);
         const auto &counts = uniform.Current().rankWork;
-        CHECK(std::accumulate(counts.begin(), counts.end(), 0.) == 256 + 32 + 2);
+        CHECK(std::accumulate(counts.begin(), counts.end(), 0.) == 256 + 32);
         O::PartitionPolicy policy;
         policy.hardLoad = policy.hardLocality = false;
         CHECK(proposal.Decide(policy, 0, {}, true).action == O::PartitionAction::Repartition);
@@ -701,10 +704,9 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
                 if (phase == "cloned")
                     placementTrace.captured = true; });
             CHECK(placementTrace.captured);
-            CHECK(placementTrace.membershipInFlight);
-            CHECK(placementTrace.width == 1 + int(bool(result.leaves)));
-            const int starts = int(result.solidMigration.issuedRows > 0) + int(!result.solid.empty()) +
-                               int(result.backgroundMigration.issuedRows > 0) + int(result.leaves && result.tree.OwnedCount());
+            CHECK(placementTrace.membershipInFlight == bool(result.leaves));
+            CHECK(placementTrace.width == int(bool(result.leaves)));
+            const int starts = int(result.backgroundMigration.issuedRows > 0) + int(result.leaves && result.tree.OwnedCount());
             CHECK(placementTrace.starts == starts);
             CHECK(placementTrace.earlyWaits == 0);
             return result;
@@ -721,22 +723,7 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         CheckFields(next);
         const auto nextSnapshot = Capture(next);
         auto nextMaterial = nextSnapshot.cells;
-        G::Setup::ExchangeCounters solidCost, treeCost;
-        const auto nextSolid = proposal.MigrateSolid(&solidCost);
-        REQUIRE(nextSolid.size() == joined.solid.size());
-        for (size_t i = 0; i < nextSolid.size(); ++i)
-            CHECK(O::MaterialPayload::EncodeSolid(nextSolid[i]) == O::MaterialPayload::EncodeSolid(joined.solid[i]));
-        CHECK(joined.solidMigration.issuedRows == solidCost.issuedRows);
-        CHECK(joined.solidMigration.sentBytes == solidCost.sentBytes);
-        CHECK(joined.solidMigration.receivedBytes == solidCost.receivedBytes);
-        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(nextSolid.size()), world.comm) == 2);
-        for (const auto &cell : nextSolid)
-        {
-            CHECK(cell.body == 1);
-            CHECK(cell.persistentId >= 999);
-            CHECK(cell.persistentId <= 1000);
-        }
-        nextMaterial.insert(nextMaterial.end(), nextSolid.begin(), nextSolid.end());
+        G::Setup::ExchangeCounters treeCost;
         std::optional<R::RowTransferPlan> route;
         const auto nextTree = tree.Repartition(proposal.Cuts(), &route, &treeCost);
         REQUIRE(bool(joined.leaves) == bool(route));
@@ -755,14 +742,12 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         }
         else
             CHECK(joined.tree.PublicationIdentity() == tree.PublicationIdentity());
-        const auto rebuilt = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(nextTree, {}, nextMaterial, padding, 2), margins);
+        const auto rebuilt = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(nextTree, {}, nextMaterial, padding, 2, poses), margins);
         const auto measured = O::UnifiedPartition<2>::Prepare(rebuilt, weights, false);
         CHECK(measured.Current().rankWork == proposal.Candidate().rankWork);
         CHECK(measured.Current().foregroundIncidences == proposal.Current().foregroundIncidences);
         CHECK(measured.Current().remoteForegroundIncidences == proposal.Candidate().remoteForegroundIncidences);
         CHECK(measured.Current().rho == measured.Current().rhoAnchor);
-        CHECK(measured.Current().solidIncidences > 0);
-        CHECK(measured.Current().solidIncidences == proposal.Current().solidIncidences);
         CHECK_THROWS(proposal.ValidateFor(rebuilt));
         const auto fg = rebuilt.ReadForegroundActive();
         for (size_t row = 0; row < nextSnapshot.cells.size(); ++row)
@@ -889,6 +874,39 @@ TEST_CASE("Two distributed recuts use independent leader maps and preserve both 
         split[i] = int(i % world.size);
     const auto first = O::PrepareNativeMigrations(coupling, {{0, a.mesh, a.fields, split}, {1, b.mesh, b.fields, split}});
     REQUIRE(first.size() == 2);
+    // The two diagonal halves of every square have opposite persistent
+    // ID parity. Even and odd material rows went to different owners.
+    // Body 0 keeps one half, body 1 the other. Every face of a selected
+    // triangle is exposed, including the shared edge on a remote owner.
+    {
+        std::vector<O::ForegroundSnapshot::Input> inputs;
+        for (uint32_t body = 0; body < 2; ++body)
+        {
+            const auto &part = first[body];
+            inputs.push_back({std::ref(*part.mesh), body, std::cref(*part.fields.Get<double>(*part.mesh, "distance")), std::cref(*part.fields.Get<double>(*part.mesh, "error")), 1, {}, {}, {}});
+        }
+        const auto snapshots = O::ForegroundSnapshot::CaptureBatch(coupling, inputs);
+        O::MaterialRows parents;
+        for (const auto &snapshot : snapshots)
+            parents.Append(snapshot.value().cells);
+        const auto flags = R::BuildArrayRows<uint8_t>(parents.size(), [](size_t)
+                                                      { return 1; }, [&](size_t i, auto dst)
+                                                      {
+            const auto parent = parents[i];
+            dst[0] = (parent.persistentId % 2) == parent.body; }, 1);
+        const TraceParents trace(coupling->Communicator());
+        const R::Array<uint8_t> malformed(R::RowLayout::Dense(parents.size(), 2));
+        CHECK_THROWS(parents.SelectedFaces(coupling, 2, world.rank == 0 ? malformed : flags));
+        CHECK(parentTrace.combined + parentTrace.separate + parentTrace.requests == 0);
+        const auto masks = parents.SelectedFaces(coupling, 2, flags);
+        CHECK(parentTrace.separate == 0);
+        CHECK(parentTrace.combined == 1);
+        CHECK(parentTrace.requests == 1);
+        const auto read = flags.Read();
+        REQUIRE(masks.size() == parents.size());
+        for (size_t i = 0; i < masks.size(); ++i)
+            CHECK(masks[i] == (read.View()(i, 0) ? 7 : 0));
+    }
     std::vector<int> left(size_t(first[0].mesh->NumCell()), 0);
     std::vector<int> right(size_t(first[1].mesh->NumCell()), world.size - 1);
     const auto second = O::PrepareNativeMigrations(coupling, {{0, first[0].mesh, first[0].fields, left},
@@ -940,8 +958,7 @@ TEST_CASE("Foreground routes retain reversed disjoint groups with empty members 
             std::vector<R::RowTransferPlan> routes;
             const auto moved = O::PrepareNativeMigrations(coupling, slots, {}, 1, std::ref(routes));
             REQUIRE(routes.size() == 2);
-            std::vector<O::MaterialCell> from(1), to(2);
-            from[0].role = to[0].role = to[1].role = O::MaterialRole::Solid;
+            std::vector<O::MaterialCell> from, to;
             const auto append = [](auto &cells, const auto &mesh, int b)
             {
                 if (!mesh)
@@ -977,7 +994,7 @@ TEST_CASE("Foreground routes retain reversed disjoint groups with empty members 
                     auto pending = begin();
                     coupling->LocalStage([&]
                                          { DNDS_check_throw_info(world.rank != 0, "reject background overlap"); }); }());
-                if (from.size() > 1 || to.size() > 2)
+                if (!from.empty() || !to.empty())
                     CHECK(handoffTrace.retired);
             }
             const auto changes = begin().Wait();
@@ -1205,8 +1222,8 @@ TEST_CASE("Pending publication agrees on manager, preparation, operation and con
     CHECK_NOTHROW(context->Reserve(2));
     O::OversetSettings settings;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
-    const auto source = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1).Commit(false);
-    const auto otherSource = other.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1).Commit(false);
+    const auto source = manager.PrepareInitial(tree, {}, {}, settings, {}, 0, 1).Commit(false);
+    const auto otherSource = other.PrepareInitial(tree, {}, {}, settings, {}, 0, 1).Commit(false);
     auto first = manager.PrepareNext({}, 2);
     auto second = manager.PrepareNext({}, 2);
     auto later = manager.PrepareNext({}, 3);
@@ -1266,7 +1283,7 @@ TEST_CASE("Epoch publication always votes even with optional transport preflight
     O::TreeOversetManager<2> manager(context);
     O::OversetSettings settings;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
-    auto pending = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1);
+    auto pending = manager.PrepareInitial(tree, {}, {}, settings, {}, 0, 1);
     bool ready = true;
     pending.AttachConsumer(std::make_shared<const int>(1), [&]
                            { DNDS_check_throw_info(ready, "consumer rejected publication"); });
@@ -1300,7 +1317,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     O::TreeOversetManager<2> manager(context);
     O::OversetSettings settings;
     settings.backgroundZones = {11, 12, 13, 14};
-    settings.margins = {{1. / 64}, 1. / 512, 1. / 256, 4096};
+    settings.margins = {{1. / 64}, 1. / 512, 1. / 256, 6};
     // Small indivisible fixture bundles need a looser load target than the
     // large-demo preset. The policy's exact 10%/20% logic is tested separately.
     settings.partition.loadTolerance = .5;
@@ -1310,7 +1327,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     motion.path.center = {.5, .5, 0};
     motion.referenceRadius = .6;
     motion.path.translation = {1. / 512, 0, 0};
-    auto initial = manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1);
+    auto initial = manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, settings, {motion}, 0, 1);
     CHECK_FALSE(manager.Current());
     CHECK_THROWS(initial.Commit()); // explicit consumer contract
     auto token = std::make_shared<const int>(42);
@@ -1407,8 +1424,16 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
                         queries.back().id = firstId + DNDS::index(i);
                     }
                 constexpr size_t reply = 6 * sizeof(DNDS::index) + 4 * sizeof(DNDS::real);
+                size_t largest = 0;
+                for (const auto &q : queries)
+                    largest = std::max(largest, q.point.CanonicalEncoding().size());
+                const size_t budget = 3 * sizeof(DNDS::index) +
+                                      DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(uint64_t(largest), world.comm);
                 const auto batch = O::VolumeDonorPlan<2>::Prepare(active, std::move(queries), lambda, 101, layout.Id(),
-                                                                  65536, true, 65536 + 3 * sizeof(DNDS::index), reply);
+                                                                  65536, true, budget, reply);
+                CHECK(batch.Counters().windows >= 2);
+                CHECK(batch.Counters().maxEncodedBytes <= budget);
+                CHECK(batch.Counters().maxWindowPoints < 3);
                 CHECK(batch.Counters().traffic.rounds >= 3);
                 CHECK(batch.Counters().traffic.peakRequests <= 1);
                 CHECK(batch.Counters().traffic.peakServed <= 1);
@@ -1446,7 +1471,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
         CHECK_THROWS(O::VolumeDonorPlan<2>::Prepare(active, std::move(missing), 0, 100, 19));
     }
     CHECK_THROWS(initial.Commit(false));
-    CHECK_THROWS(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1));
+    CHECK_THROWS(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, settings, {motion}, 0, 1));
 
     CHECK_THROWS(manager.PrepareNext({motion}, 2, {}, {}, [&](const char *phase)
                                      {
@@ -1590,7 +1615,7 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = fal
     auto left = Fixture(world), right = Fixture(world);
     O::TreeOversetManager<2> manager(context);
     O::OversetSettings settings;
-    settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 4096};
+    settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 6};
     settings.margins.handoff.mode = mode;
     settings.forceIntervalPartition = recut;
     if (mode != O::CompetitionMode::Disabled)
@@ -1610,7 +1635,7 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = fal
         body.path.translation = {sign * .109375, 0, 0};
         body.path.q1[2] = sign / 256;
     }
-    auto first = manager.PrepareInitial(tree, root, {{left.mesh, left.fields}, {right.mesh, right.fields}}, {},
+    auto first = manager.PrepareInitial(tree, root, {{left.mesh, left.fields}, {right.mesh, right.fields}},
                                         settings, motion, 0, 1, poses);
     const std::vector<std::vector<int32_t>> zones(2, {G::BC_ID_DEFAULT_FAR});
     const auto source = O::ActiveAssembly<2>::Build(first.Commit(false), zones);
@@ -1726,14 +1751,14 @@ TEST_CASE("Shared 3D overset checks edge balance and promotes face-only adaptati
     O::OversetSettings settings;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
     O::TreeOversetManager<3> manager(context);
-    CHECK_THROWS(manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1));
+    CHECK_THROWS(manager.PrepareInitial(tree, {}, {}, settings, {}, 0, 1));
     CHECK_FALSE(manager.Current().has_value());
     O::BackgroundSizeUpdate sizing;
     sizing.settings.minimumSide = 1. / 8;
     sizing.settings.maximumLevel = 3;
     sizing.settings.allowCoarsening = false;
     sizing.settings.balanceRoundLimit = 4;
-    auto first = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1, {}, sizing);
+    auto first = manager.PrepareInitial(tree, {}, {}, settings, {}, 0, 1, {}, sizing);
     const auto epoch = first.Commit(false);
     CHECK(epoch.Counters().size.tree.balance.mode == D::BalanceMode::FaceEdge);
     CHECK(epoch.Masks().Overlay().Tree().IsBalanced(D::BalanceMode::FaceEdge));
@@ -1766,7 +1791,7 @@ TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multipl
     }
     O::TreeOversetManager<3> manager(context);
     O::OversetSettings settings;
-    settings.margins = {{1. / 128}, 1. / 256, 1. / 64, 4096};
+    settings.margins = {{1. / 128}, 1. / 256, 1. / 64, 6};
     settings.geometry.faces.maximumDeviation = 1. / 1024;
     // One indivisible cell deliberately tests dislocated service and empty
     // owners. Load/locality controls are exercised by the multi-cell fixtures.
@@ -1779,7 +1804,7 @@ TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multipl
     { return DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(value, world.comm); };
     for (uint64_t step = 0; step < 2; ++step)
     {
-        auto update = step == 0 ? manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1) : manager.PrepareNext({motion}, step + 1);
+        auto update = step == 0 ? manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, settings, {motion}, 0, 1) : manager.PrepareNext({motion}, step + 1);
         const auto candidate = update.Candidate();
         CheckFields({candidate.Foreground()[0].mesh, candidate.Foreground()[0].fields});
         CHECK(sum(candidate.Masks().Counters().activeForeground) == 1);
@@ -1793,7 +1818,7 @@ TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multipl
             const auto &donors = plan.Donors();
             CHECK(donors.Counters().fluidQueries == layout.Samples().size());
             CHECK(donors.Counters().solidQueries == 0);
-            CHECK(donors.Counters().preparedPointGeometries <= candidate.Masks().Overlay().SupportGeometry().size());
+            CHECK(donors.Counters().preparedPointGeometries <= candidate.Masks().Overlay().HandleCount());
             for (size_t row = 0; row < layout.Samples().size(); ++row)
             {
                 const auto &located = donors.Locations()[row];
@@ -1824,7 +1849,7 @@ TEST_CASE("Overset manager checks domain membership before domain capture and pi
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 5, 3, D::SfcOrdering::Morton);
     auto fixture = Fixture(world);
     O::OversetSettings settings;
-    settings.margins = {{0}, 0, 0, 4096};
+    settings.margins = {{0}, 0, 0, 6};
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
     O::BodyMotion motion;
     motion.path.dimension = 2;
@@ -1836,10 +1861,10 @@ TEST_CASE("Overset manager checks domain membership before domain capture and pi
         O::NativeForeground incomplete;
         if (world.rank != 0)
             incomplete = {fixture.mesh, fixture.fields};
-        CHECK_THROWS(manager.PrepareInitial(tree, {}, {incomplete}, {}, settings, {motion}, 0, 1));
+        CHECK_THROWS(manager.PrepareInitial(tree, {}, {incomplete}, settings, {motion}, 0, 1));
     }
     std::optional<O::TreeOversetManager<2>> temporary(std::in_place, context);
-    auto pending = temporary->PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1);
+    auto pending = temporary->PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, settings, {motion}, 0, 1);
     if (!world.rank)
         temporary.reset();
     CHECK_THROWS(pending.Commit(false));
@@ -1847,7 +1872,7 @@ TEST_CASE("Overset manager checks domain membership before domain capture and pi
         CHECK_FALSE(temporary->Current());
     pending.Discard();
     CHECK_FALSE(manager.Current());
-    CHECK(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1).Commit(false).Id() == 0);
+    CHECK(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, settings, {motion}, 0, 1).Commit(false).Id() == 0);
 }
 
 TEST_CASE("Published consumers may retain active geometry without ownership cycles")
@@ -1859,7 +1884,7 @@ TEST_CASE("Published consumers may retain active geometry without ownership cycl
         O::TreeOversetManager<2> manager(context);
         O::OversetSettings settings;
         settings.partition.loadEnabled = settings.partition.localityEnabled = false;
-        auto update = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1);
+        auto update = manager.PrepareInitial(tree, {}, {}, settings, {}, 0, 1);
         auto active = std::make_shared<const O::ActiveAssembly<2>>(O::ActiveAssembly<2>::Build(update.Candidate(), {}));
         geometry = update.Candidate().Publication();
         consumer = active;

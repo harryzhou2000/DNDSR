@@ -1,4 +1,5 @@
 #include "PreparedCartesianWall.hpp"
+#include "WallComponents.hpp"
 #include "WallContactBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
@@ -216,33 +217,6 @@ namespace DNDS::Geom::Cartesian
             }
         }
 
-        /// Traverse clear material-space components. Periodic adjacency
-        /// cannot certify parity across a translated copy of the wall.
-        template <class Visit>
-        void Flood(const CartesianMeshView<dim> &view, size_t seed, std::vector<uint8_t> &visited,
-                   std::vector<index> &rows, Visit visit) const
-        {
-            rows.clear();
-            rows.push_back(index(seed));
-            visited[seed] = 1;
-            for (size_t head = 0; head < rows.size(); ++head)
-            {
-                const auto row = rows[head];
-                visit(size_t(row));
-                for (const auto face : view.CellFaces(row))
-                {
-                    if (view.IsPeriodicFace(face))
-                        continue;
-                    const index other = view.OtherCell(row, face);
-                    if (other >= 0 && size_t(other) < owned && !visited[size_t(other)])
-                    {
-                        visited[size_t(other)] = 1;
-                        rows.push_back(other);
-                    }
-                }
-            }
-        }
-
         void BlockContacts(index body, std::vector<uint8_t> &visited) const
         {
             OMP::ForSetupRows(0, index(owned), [&](index row)
@@ -290,8 +264,8 @@ namespace DNDS::Geom::Cartesian
                     if (!visited[seed])
                     {
                         const auto id = queries.size();
-                        Flood(view, seed, visited, rows, [&](size_t row)
-                              { if(!singleBodyLabels.empty()) singleBodyLabels[row]=id; });
+                        VisitClearComponent(view, seed, visited, rows, [&](size_t row)
+                                            { if(!singleBodyLabels.empty()) singleBodyLabels[row]=id; });
                         queries.push_back({body.id, geometry.ExactSample(tree.OwnedNode(index(seed)), 1u << dim), parityAxis, parityDirection});
                         representatives.push_back(seed);
                     }
@@ -399,7 +373,7 @@ namespace DNDS::Geom::Cartesian
                         BlockContacts(body.id, visited);
                         started = true;
                     }
-                    Flood(view, representatives[id], visited, rows, record);
+                    VisitClearComponent(view, representatives[id], visited, rows, record);
                 }
                 for (size_t row = 0; row < singleBodyLabels.size(); ++row)
                     if (singleBodyLabels[row] != SIZE_MAX && relations[singleBodyLabels[row]] == BoundaryPointRelation::Inside)

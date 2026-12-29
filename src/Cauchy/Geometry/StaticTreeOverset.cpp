@@ -26,38 +26,6 @@ namespace DNDS::Cauchy
         namespace R = Runtime;
         using Sources = std::vector<std::optional<PreparedDomainGeometry>>;
 
-        // A wall patch and a visible interior point form one solid simplex
-        // (or pyramid). The FG cell and the seed must be on opposite sides.
-        O::MaterialCell SolidPiece(int dim, uint32_t body, index parent, index slot,
-                                   Geom::tSmallCoords face, Geom::tPoint fluid, Geom::tPoint seed)
-        {
-            O::MaterialCell piece;
-            piece.body = body;
-            piece.role = O::MaterialRole::Solid;
-            DNDS_check_throw_info(slot >= 0 && slot < 8 && parent >= 0 && parent <= (INT64_MAX - slot) / 8,
-                                  "invalid persistent wall parent");
-            piece.persistentId = parent * 8 + slot;
-            const auto count = face.cols();
-            DNDS_check_throw_info(dim == 2 ? count == 2 : count == 3 || count == 4, "expected P1 wall facets");
-            piece.type = dim == 2 ? Geom::Elem::Tri3 : count == 3 ? Geom::Elem::Tet4
-                                                                  : Geom::Elem::Pyramid5;
-            const Geom::tPoint edge = face.col(1) - face.col(0);
-            Geom::tPoint normal(-edge[1], edge[0], 0);
-            if (dim == 3)
-                normal = edge.cross(Geom::tPoint(face.col(2) - face.col(0)));
-            const real sign = normal.dot(seed - face.col(0));
-            DNDS_check_throw_info(sign * normal.dot(fluid - face.col(0)) < 0,
-                                  "treeOverset solidPoint must see every wall facet from inside the solid");
-            if (sign < 0)
-                face.col(0).swap(face.col(count == 4 ? 3 : 1));
-            if (sign < 0 && count == 4)
-                face.col(1).swap(face.col(2));
-            std::copy_n(face.data(), 3 * count, piece.coordinates.data());
-            std::copy_n(seed.data(), 3, piece.coordinates.data() + 3 * count);
-            piece.Validate(dim);
-            return piece;
-        }
-
         std::vector<int> NumericalWalls(const DomainSettings &domain)
         {
             std::vector<int> result;
@@ -115,10 +83,10 @@ namespace DNDS::Cauchy
             return empty;
         }
 
-        DNDS_LOCAL_OPERATOR O::NativeForeground PrepareForeground(ssp<Geom::UnstructuredMesh> mesh, int dim,
+        DNDS_LOCAL_OPERATOR O::NativeForeground PrepareForeground(ssp<Geom::UnstructuredMesh> mesh,
                                                                   const TreeForegroundSettings &settings,
-                                                                  uint32_t body, std::vector<O::MaterialCell> &solid, R::Array<real> nodal,
-                                                                  index *counts, ssp<Geom::EntityField<real>> sizes)
+                                                                  R::Array<real> nodal,
+                                                                  std::vector<index> &counts, size_t offset, ssp<Geom::EntityField<real>> sizes)
         {
             const auto wall = [&](int zone)
             { return std::find(settings.wallZones.begin(), settings.wallZones.end(), zone) != settings.wallZones.end(); };
@@ -131,7 +99,6 @@ namespace DNDS::Cauchy
                 const auto lease = mesh->AcquireRead(requirements);
                 const auto view = lease.HostView();
                 auto e = error.Write();
-                const Geom::tPoint seed = Eigen::Map<const Geom::tPoint>(settings.solidPoint.data());
                 for (index cell = 0; cell < cells.NumOwned(); ++cell)
                 {
                     Geom::tSmallCoords coords;
@@ -152,16 +119,10 @@ namespace DNDS::Cauchy
                         const auto face = faces[slot];
                         const int zone = view.GetFaceZone(face);
                         if (wall(zone))
-                        {
-                            ++counts[std::find(settings.wallZones.begin(), settings.wallZones.end(), zone) - settings.wallZones.begin()];
-                            Geom::tSmallCoords facet;
-                            view.GetCoordsOnFace(face, facet);
-                            solid.push_back(SolidPiece(dim, body, mesh->OriginalEntityId(Geom::EntityKind::Cell, cell),
-                                                       slot, facet, coords.rowwise().mean(), seed));
-                        }
+                            ++counts[offset + (std::find(settings.wallZones.begin(), settings.wallZones.end(), zone) - settings.wallZones.begin())];
                         const auto far = std::find(settings.farZones.begin(), settings.farZones.end(), zone);
                         if (far != settings.farZones.end())
-                            ++counts[settings.wallZones.size() + (far - settings.farZones.begin())];
+                            ++counts[offset + settings.wallZones.size() + (far - settings.farZones.begin())];
                     }
                 }
             }
@@ -264,6 +225,75 @@ namespace DNDS::Cauchy
                 return current->end > current->begin ? current->end : std::numeric_limits<real>::infinity();
             }
 
+            Json GeometryReport() const override
+            {
+                const auto &masks = current->active.AssemblyEpoch().Masks();
+                const auto &index = masks.Overlay();
+                const auto &hits = index.Counters();
+                const auto &support = masks.Counters();
+                const auto &wall = support.surface;
+                Json result;
+                result["overlay"] = {
+                    {"ownedPrimitives", hits.ownedPrimitives},
+                    {"requestedIncidences", hits.requestedIncidences},
+                    {"servedIncidences", hits.servedIncidences},
+                    {"remoteRequestedIncidences", hits.remoteRequestedIncidences},
+                    {"remoteServedIncidences", hits.remoteServedIncidences},
+                    {"remoteGeometryReceivedRows", hits.remoteGeometryReceivedRows},
+                    {"remoteGeometrySentRows", hits.remoteGeometrySentRows},
+                    {"incidenceBytes", hits.incidenceBytes},
+                    {"reverseBytes", hits.reverseBytes},
+                    {"importedBytes", hits.importedBytes},
+                    {"geometrySentBytes", hits.geometrySentBytes},
+                    {"geometryReceivedBytes", hits.geometryReceivedBytes},
+                    {"peakPendingRows", hits.peakPendingRows},
+                    {"peakReceivedRows", hits.peakReceivedRows}};
+                result["wall"] = {
+                    {"ownedFaces", wall.ownedFaces},
+                    {"wallFaces", wall.wallFaces},
+                    {"localContacts", wall.localContacts},
+                    {"contactLeaves", wall.contactLeaves},
+                    {"bodyLeafScans", wall.bodyLeafScans},
+                    {"components", wall.components},
+                    {"sideRecords", wall.sideRecords},
+                    {"materialAnchors", wall.materialAnchors},
+                    {"parityQueries", wall.parityQueries},
+                    {"remoteRays", wall.remoteRays},
+                    {"sentBytes", wall.sentBytes},
+                    {"receivedBytes", wall.receivedBytes},
+                    {"peakQueuedBytes", wall.peakQueuedBytes},
+                    {"maxCandidates", wall.maxCandidates},
+                    {"faceBoxTests", wall.faceBoxTests},
+                    {"seamError", wall.seamError}};
+                result["support"] = {
+                    {"activeForeground", support.activeForeground},
+                    {"activeBackground", support.activeBackground},
+                    {"selectedFaces", support.selectedFaces},
+                    {"solidOnlyCovers", support.solidOnlyCovers},
+                    {"coverQueries", support.coverQueries},
+                    {"coverProcessedCells", support.coverProcessedCells},
+                    {"residualFaceTests", support.residualFaceTests},
+                    {"witnessTests", support.witnessTests},
+                    {"frontierRejects", support.frontierRejects},
+                    {"uncertainCovers", support.uncertainCovers},
+                    {"peakPredicateCache", support.peakPredicateCache},
+                    {"localModeratorSeconds", support.localModeratorSeconds},
+                    {"localCoverSeconds", support.localCoverSeconds}};
+                result["overlay"]["boundsBytes"] = hits.boundsBytes;
+                result["overlay"]["retainedTableBytes"] = hits.TableBytes();
+                result["overlay"]["peakQueuedBytes"] = hits.peakQueuedBytes;
+                result["overlay"]["boxScratchBytes"] = hits.boxScratchBytes;
+                result["overlay"]["lengthScratchBytes"] = hits.lengthScratchBytes;
+                result["overlay"]["requestScratchBytes"] = hits.requestScratchBytes;
+                result["overlay"]["uniqueSupportGeometry"] = hits.uniqueSupportGeometry;
+                result["overlay"]["routeNodeVisits"] = hits.treeQueries.routeNodeVisits;
+                result["overlay"]["reverseSentBytes"] = hits.treeQueries.exchange.sentBytes;
+                result["support"]["surfaceDepth"] = masks.Margins().surfaceDepth;
+                result["overlay"]["localNodeVisits"] = hits.treeQueries.localNodeVisits;
+                result["overlay"]["headerBytes"] = hits.headers.sentBytes;
+                return result;
+            }
+
             Json Checkpoint(const SimulationConfig &config, real time) const override
             {
                 const auto &epoch = current->active.AssemblyEpoch();
@@ -291,6 +321,12 @@ namespace DNDS::Cauchy
                     fields.push_back({{"domain", fg.domain}, {"competition", zones}, {"noSlip", NumericalWalls(config.Domains()[ids[i]].settings)}, {"additionalError", fg.nodalDistanceError}});
                 }
                 header["wallFields"] = std::move(fields);
+                // A logical seam changes the closed region even when the
+                // original wall coordinates and all material IDs are unchanged.
+                // Old closed-body checkpoints never declared such a seam.
+                for (const auto &fg : config.TreeOverset()->foreground)
+                    if (fg.symmetrySide >= 0)
+                        header["fittedSymmetry"].push_back({{"body", fg.domain}, {"side", fg.symmetrySide}, {"zone", fg.symmetryZone}, {"tolerance", fg.symmetryTolerance}});
                 if (!legacySizing)
                 {
                     const auto &group = *config.TreeOverset();
@@ -328,6 +364,7 @@ namespace DNDS::Cauchy
                         const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
                         auto &motion = result.emplace_back();
                         motion.referenceRadius = body.motionRadius;
+                        motion.preservesSymmetry = body.symmetrySide >= 0;
                         motion.path.dimension = dim;
                         const auto start = provider.Sample(begin);
                         std::copy_n(start.center.begin(), dim, motion.path.center.data());
@@ -550,7 +587,9 @@ namespace DNDS::Cauchy
                     diagnostics.overlayBytes += pass.headers.sentBytes + pass.geometrySentBytes;
                 for (const auto &pass : counters.partitionPasses)
                     diagnostics.partitionBytes += pass.anchorWeights.sentBytes + pass.anchorCodeSentBytes;
-                diagnostics.solidAndBackgroundBytes = counters.solidMigration.sentBytes + counters.backgroundMigration.sentBytes;
+                diagnostics.backgroundMigrationBytes = counters.backgroundMigration.sentBytes;
+                for (const auto &pass : counters.assemblyPasses)
+                    diagnostics.surfaceBytes += pass.surface.sentBytes;
 
                 // A large requested overlap can make the whole-cell cover
                 // certificate fail even deep inside a body. Reject an unresolved
@@ -568,37 +607,19 @@ namespace DNDS::Cauchy
                                               "repeated FG deferral for domain " + group.foreground.at(cell.body).domain +
                                               " material cell " + std::to_string(cell.persistentId));
                     }
-                    const auto membership=overlay.ReadLeafSupport();
                     const auto cells=active.Background().AcquireRead();
-                    const auto mesh=epoch.Background().AcquireRead();
                     const auto activeView=cells.HostView();
-                    const auto meshView=mesh.HostView();
                     const O::RootGeometry<dim> world(overlay.Root(),overlay.Tree().Topology().Height());
+                    const auto &regions = epoch.Masks().Regions();
                     for (index i=0;i<activeView.ownedCells;++i)
                     {
-                        if (!activeView.IsActive(i)) continue;
-                        for (auto entry:membership.View()[i])
-                        {
-                            const auto &cell=overlay.Support()[entry].material;
-                            if (cell.role!=O::MaterialRole::Solid) continue;
-                            if (group.motionInterval>0)
-                            {
-                                // No IBM closure is available. Exclude the
-                                // complete swept solid, including sub-cell
-                                // intersections missed by a center test.
-                                const auto box=world.CellBounds(overlay.Tree().OwnedNode(i));
-                                const auto padded=world.Expand(box,group.foreground[cell.body].displacement);
-                                DNDS_check_throw_info(overlay.Geometry(cell).ClipCellBox(padded).status==Geom::ElementsGeometry::QueryStatus::Outside,
-                                                      "active BG leaf may intersect a swept solid. Refine the fitted overlap");
-                                continue;
-                            }
-                            const auto center=meshView.CellCenter(i);
-                            Geom::tPoint point=Geom::tPoint::Zero();
-                            std::copy_n(center.begin(),dim,point.data());
-                            DNDS_check_throw_info(cell.Geometry().PointCell(epoch.Masks().Overlay().Poses()[cell.body].Inverse(Geom::ElementsGeometry::GeometryPoint::FromCoordinates(point))).status==Geom::ElementsGeometry::QueryStatus::Outside,
-                                "active BG center in unresolved solid of foreground "+std::to_string(cell.body)+
-                                " at local leaf "+std::to_string(i)+". Refine the background or reduce the overlap");
-                        }
+                        if (!activeView.IsActive(i) || !regions.Reserved(i)) continue;
+                        DNDS_check_throw_info(group.motionInterval <= 0,
+                                              "active BG leaf may intersect a swept solid. Refine the fitted overlap");
+                        const auto center = world.ExactSample(overlay.Tree().OwnedNode(i), 1u << dim);
+                        DNDS_check_throw_info(!regions.ContainsSolid(i, center, overlay.Poses()),
+                                              "active BG center in unresolved solid at local leaf " + std::to_string(i) +
+                                              ". Refine the background or reduce the overlap");
                     } });
                 auto layout = O::FaceSamplingLayout<dim>::Build(active, 1, [&](uint32_t d, const auto &, Geom::Elem::ElemType type)
                                                                 {
@@ -808,7 +829,6 @@ namespace DNDS::Cauchy
             const auto limits = AdmitOversetSizing(config, background, description.root.side, description.height);
             auto tree = Tree::FromOwnedArray(context, description.height, description.ordering, std::move(keys));
             std::vector<O::NativeForeground> foreground(bodies);
-            std::vector<O::MaterialCell> solid;
             std::vector<std::vector<int32_t>> farZones;
             std::vector<O::BodyMotion> stationary(bodies);
             std::vector<std::optional<CT::MaterialSizeInput>> sizing(bodies);
@@ -860,9 +880,30 @@ namespace DNDS::Cauchy
                 for (size_t b = 0; b < bodies; ++b)
                 {
                     DNDS_check_throw_info(zoneStart[b+1] > zoneStart[b], "foreground has no wall or far zones");
-                    if (!nodal[b]) continue;
-                    foreground[b] = PrepareForeground(std::move(meshes[b]), dim, group.foreground[b], uint32_t(b),
-                        solid, std::move(*nodal[b]), counts.data() + zoneStart[b], std::move(sizes[b]));
+                    const auto &cfg = group.foreground[b];
+                    if (nodal[b])
+                        foreground[b] = PrepareForeground(std::move(meshes[b]), cfg, std::move(*nodal[b]),
+                                                          counts, zoneStart[b], std::move(sizes[b]));
+                    foreground[b].boundary = {cfg.wallZones, {cfg.symmetrySide, cfg.symmetryZone, cfg.symmetryTolerance}};
+                    if (cfg.symmetrySide >= 0)
+                    {
+                        const auto side = size_t(cfg.symmetrySide);
+                        const auto &bc = config.Domains()[background].settings.boundaries;
+                        const auto found = bc.find(std::to_string(description.zones.at(side)));
+                        DNDS_check_throw_info(!description.periodic.at(side / 2) && found != bc.end() && found->second.kind == "slipWall",
+                                              "fitted symmetry requires a nonperiodic BG slipWall side");
+                        if (group.motionInterval > 0)
+                        {
+                            const auto &motion = config.Domains()[ids[b]].settings.motion;
+                            bool fixed = !motion.trajectory && motion.translationVelocity[side / 2] == 0;
+                            for (size_t j = 0; j < 3; ++j)
+                            {
+                                if (j != side / 2) fixed &= motion.angularVelocity[j] == 0;
+                                if (j < dim) fixed &= description.root.axes[j][side / 2] == real(j == side / 2);
+                            }
+                            DNDS_check_throw_info(fixed, "fitted symmetry needs a plane-preserving constant rigid motion");
+                        }
+                    }
                 } });
             if (!counts.empty())
                 MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{counts.data(), counts.size()}, control.comm);
@@ -881,7 +922,9 @@ namespace DNDS::Cauchy
             settings.margins.displacement.assign(bodies, 0);
             settings.margins.backgroundMinActiveIntervals = uint32_t(group.backgroundMinActiveIntervals);
             settings.margins.overlap = group.overlap;
+            settings.maximumOverlayBytesPerRank = uint64_t(group.maximumOverlayBytesPerRank);
             settings.margins.clearance = group.clearance;
+            settings.margins.retainUncontestedTrace = false;
             settings.margins.buildErodedPermission = group.foregroundPolicy == "A";
             if (settings.margins.buildErodedPermission)
                 settings.margins.foregroundPolicy = O::ForegroundPolicy::Staircase;
@@ -974,7 +1017,7 @@ namespace DNDS::Cauchy
                 owner->AddPassive(config, begin, end, *size);
             }
             auto prepared = owner->manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
-                                                          std::move(solid), settings, std::move(stationary), id, id + 1, std::move(initial), size, {}, restore);
+                                                          settings, std::move(stationary), id, id + 1, std::move(initial), size, {}, restore);
             using Frame = typename RuntimeOwner<dim>::Frame;
             if (size && std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP"))
                 CT::ReportConstruction("fitted", cart, prepared.Candidate().Counters().size.tree, MPIInfo(context->Communicator()).rank);

@@ -22,17 +22,17 @@ namespace DNDS::Geom::TreeOverset
     }
     void PartitionWeights::Validate() const
     {
-        DNDS_check_throw_info(backgroundBase > 0 && foregroundBase > 0 && solidBase > 0,
+        DNDS_check_throw_info(backgroundBase > 0 && foregroundBase > 0,
                               "indivisible mesh bundles require positive maintenance weights");
-        for (real value : {backgroundBase, backgroundActive, foregroundBase, foregroundActive, solidBase, foregroundIncidence, solidIncidence})
+        for (real value : {backgroundBase, backgroundActive, foregroundBase, foregroundActive, foregroundIncidence})
             DNDS_check_throw_info(std::isfinite(value) && value >= 0, "invalid mesh work weight");
     }
     uint64_t MigrationEstimate::Total() const
     {
         const auto limit = std::numeric_limits<uint64_t>::max();
-        DNDS_check_throw_info(foreground <= limit - background && foreground + background <= limit - solid,
+        DNDS_check_throw_info(foreground <= limit - background,
                               "migration entity count overflow");
-        return foreground + background + solid;
+        return foreground + background;
     }
     real WorkImbalance(const std::vector<real> &rankWork)
     {

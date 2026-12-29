@@ -159,7 +159,7 @@ namespace StaticOversetTest
         {
             const std::string name = i ? "right" : "left";
             input["domains"].push_back({{"name", name}, {"ranks", fg}, {"overrides", {{"boundaries", {{"101", {{"kind", "slipWall"}}}}}}}});
-            settings.foreground.push_back({name, {101}, {102}, {i ? 1.65 : -1.65, 0, 0}});
+            settings.foreground.push_back({name, {101}, {102}});
             settings.foreground.back().wallDistanceSource = "preprocess";
         }
         input["treeOverset"] = settings;
@@ -173,7 +173,6 @@ namespace StaticOversetTest
         auto input = Input(ranks, false, false);
         input["domains"].erase(2);
         input["treeOverset"]["foreground"].erase(1);
-        input["treeOverset"]["foreground"][0]["solidPoint"] = {0, 0, 0};
         input["defaults"]["mesh"]["dimension"] = 3;
         C::CartesianMeshSettings mesh;
         mesh.origin = {-4, -4, -4};

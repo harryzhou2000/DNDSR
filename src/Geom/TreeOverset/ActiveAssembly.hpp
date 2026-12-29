@@ -2,7 +2,6 @@
 
 #include "ActiveCellFaces.hpp"
 #include "TreeOversetManager.hpp"
-#include <unordered_map>
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -20,7 +19,6 @@ namespace DNDS::Geom::TreeOverset
             ActiveCellFaces background;
             Cartesian::CellActivity backgroundActivity;
             std::vector<std::optional<ActiveCellFaces>> foreground;
-            Runtime::Array<index> supportNativeRows;
             State(Epoch source, ActiveCellFaces bg, Cartesian::CellActivity activity)
                 : epoch(std::move(source)), background(std::move(bg)), backgroundActivity(std::move(activity)) {}
         };
@@ -36,23 +34,12 @@ namespace DNDS::Geom::TreeOverset
             epoch = epoch.GeometryOnly();
             const auto context = epoch.Masks().Overlay().Tree().Context();
             epoch.AgreeActiveBuild(farZones.size());
-            std::vector<std::unordered_map<index, uint8_t>> activity;
             std::vector<uint8_t> bgActive;
             std::optional<Cartesian::CellActivity> backgroundActivity;
             context->LocalStage([&]
                                 {
                 epoch.Validate();
                 DNDS_check_throw_info(farZones.size() == epoch.Foreground().size(), "far-zone sets must name every FG body");
-                activity.resize(farZones.size());
-                const auto fg = epoch.Masks().ReadForegroundActive();
-                const auto &owned = epoch.Masks().Overlay().Owned();
-                for (size_t row=0; row<owned.size(); ++row)
-                    if (owned[row].role == MaterialRole::Foreground)
-                    {
-                        DNDS_check_throw_info(owned[row].body < activity.size(), "unknown FG body in active overlay");
-                        DNDS_check_throw_info(activity[owned[row].body].emplace(owned[row].persistentId,fg.View()(row,0)).second,
-                                              "duplicate owned FG identity in active overlay");
-                    }
                 const auto bg = epoch.Masks().ReadBackgroundActive();
                 bgActive.resize(size_t(epoch.BackgroundCells().Cells().NumOwned()));
                 for (size_t row = 0; row < bgActive.size(); ++row)
@@ -63,6 +50,8 @@ namespace DNDS::Geom::TreeOverset
             std::vector<std::optional<ActiveCellFaces::Input>> slots(farZones.size() + 1);
             context->LocalStage([&]
                                 {
+                const auto fgFlags = epoch.Masks().ReadForegroundActive();
+                const auto &owned = epoch.Masks().Overlay().Owned();
                 for(size_t body = 0; body < farZones.size(); ++body)
                 {
                     const auto &fg = epoch.Foreground()[body];
@@ -73,14 +62,10 @@ namespace DNDS::Geom::TreeOverset
                         DNDS_check_throw_info(capture && capture->source == fg.mesh->CurrentNativeState() &&
                                               capture->cellSpace.SameOrder(fg.mesh->Entities(EntityKind::Cell)),
                                               "active FG capture belongs to another mesh order");
-                        DNDS_check_throw_info(activity[body].size() == capture->cells.size(), "active FG source set is incomplete");
+                        const size_t first = owned.Offset(uint32_t(body), capture->cells);
                         mask.reserve(capture->cells.size());
-                        for (const auto &cell : capture->cells)
-                        {
-                            const auto found=activity[body].find(cell.persistentId);
-                            DNDS_check_throw_info(found != activity[body].end(), "native FG cell missing from active overlay");
-                            mask.push_back(found->second);
-                        }
+                        for (size_t row = 0; row < capture->cells.size(); ++row)
+                            mask.push_back(fgFlags.View()(first + row, 0));
                         reads[body].emplace(fg.mesh->AcquireRead(MeshReadRequirements::CellFlux()));
                         const auto domain = capture->source->PreparationCommunication();
                         auto cells = domain ? capture->cellSpace.WithCommunication(domain) : capture->cellSpace;
@@ -88,7 +73,7 @@ namespace DNDS::Geom::TreeOverset
                             reads[body]->HostView().CellFaceIncidences(), std::move(mask),
                             capture->source, epoch.Masks().Publication(), [epoch]{epoch.Validate();}});
                     }
-                    else DNDS_check_throw_info(activity[body].empty(), "absent native domain owns FG overlay cells");
+                    else DNDS_check_throw_info(!epoch.Snapshots()[body], "absent native domain owns FG overlay cells");
                 }
                 slots.back().emplace(ActiveCellFaces::Input{context->Communicator(),
                      epoch.BackgroundCells().Cells().WithCommunication(context), backgroundRead.HostView().Incidence(),
@@ -101,26 +86,6 @@ namespace DNDS::Geom::TreeOverset
                 result = std::make_shared<State>(epoch,std::move(*faces.back()),std::move(*backgroundActivity));
                 faces.pop_back();
                 result->foreground = std::move(faces); });
-            reads.clear();
-            Runtime::Array<index> nativeRows;
-            context->LocalStage([&]
-                                {
-                std::vector<std::unordered_map<index,index>> native(activity.size());
-                for (size_t body=0;body<native.size();++body)
-                    if (const auto &capture=epoch.Snapshots()[body])
-                        for (size_t row=0;row<capture->cells.size();++row)
-                            DNDS_check_throw_info(native[body].emplace(capture->cells[row].persistentId,index(row)).second,
-                                                  "duplicate native FG persistent identity");
-                const auto &owned=epoch.Masks().Overlay().Owned();
-                nativeRows=Runtime::BuildArrayRows<index>(owned.size(),[](size_t) { return size_t(1); },
-                    [&](size_t row, auto out) { out[0]=owned[row].role==MaterialRole::Foreground ?
-                        native[owned[row].body].at(owned[row].persistentId) : UnInitIndex; },1); });
-            const auto &route = epoch.Masks().Overlay().SourceToSupport();
-            const Runtime::PayloadPlan payload(route, nativeRows.Layout(), Runtime::ElementSchema::Arithmetic<index>());
-            context->LocalStage([&]
-                                { result->supportNativeRows = Runtime::Array<index>(payload.DestinationLayout()); });
-            auto binding = payload.Bind(nativeRows, result->supportNativeRows);
-            binding.Begin().Wait();
             return ActiveAssembly(std::move(result));
         }
         /// Reclassify inactive BG neighbors on the numerical communicator.
@@ -164,8 +129,7 @@ namespace DNDS::Geom::TreeOverset
         }
         const auto &Foreground() const { return _state->foreground; }
         /// Incidence-ordered native donor rows, resolved once per epoch from
-        /// authoritative body/persistent IDs. Solid entries are explicitly absent.
-        auto ReadSupportNativeRows() const { return _state->supportNativeRows.Read(); }
+        /// authoritative body and persistent IDs. Every material row has a native parent.
         void Validate() const
         {
             _state->epoch.Validate();

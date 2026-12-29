@@ -253,7 +253,7 @@
               "motionRadius": {
                 "type": "number",
                 "default": 0.0,
-                "description": "Radius about the reference center enclosing all FG and solid sites"
+                "description": "Radius of the motion envelope containing the FG and its closed wall"
               },
               "displacement": {
                 "type": "number",
@@ -263,21 +263,27 @@
               "wallZones": {
                 "type": "array",
                 "default": [],
-                "description": "Closed wall enclosing the solid kernel point"
+                "description": "Physical wall zones, closed relative to the declared symmetry side"
               },
               "farZones": {
                 "type": "array",
                 "default": [],
                 "description": "Exterior faces receiving background values"
               },
-              "solidPoint": {
-                "type": "array",
-                "default": [
-                  0.0,
-                  0.0,
-                  0.0
-                ],
-                "description": "Interior point visible from every wall facet"
+              "symmetrySide": {
+                "type": "integer",
+                "default": -1,
+                "description": "Logical symmetry on a BG root side, lower then upper per axis. -1 requires a closed wall"
+              },
+              "symmetryZone": {
+                "type": "integer",
+                "default": 0,
+                "description": "FG slip zone on the declared symmetry side"
+              },
+              "symmetryTolerance": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Nonnegative maximum FG seam error in physical length units"
               },
               "nodalDistanceError": {
                 "type": "number",
@@ -375,6 +381,11 @@
           "type": "number",
           "default": 0.0,
           "description": "Stationary BG collar width"
+        },
+        "maximumOverlayBytesPerRank": {
+          "type": "integer",
+          "default": 0,
+          "description": "Per-rank cap on retained FG index tables per publication, excluding mesh, transfer and transient storage. Zero disables the cap."
         },
         "transferOrder": {
           "type": "integer",

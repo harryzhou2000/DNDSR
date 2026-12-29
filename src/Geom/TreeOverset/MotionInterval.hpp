@@ -14,6 +14,9 @@ namespace DNDS::Geom::TreeOverset
         std::function<ElementsGeometry::RigidPose(real)> absolutePose;
         real travelUpper = 0;
         uint64_t revision = 0;
+        /// Provider guarantees that every pose maps the declared symmetry
+        /// half-domain to itself. A sampled endpoint alone cannot certify it.
+        bool preservesSymmetry = false;
     };
 
     /// Admitted continuous motion over one immutable reference assembly. This
@@ -60,6 +63,23 @@ namespace DNDS::Geom::TreeOverset
                     const real bound = motion.absolutePose ? motion.travelUpper : motion.path.DisplacementUpper(motion.referenceRadius);
                     DNDS_check_throw_info(std::isfinite(bound) && bound >= 0 && bound <= assembly.Margins().displacement[body],
                                           "continuous rigid motion exceeds the predefined displacement budget");
+                    const auto &seam = assembly.Overlay().Symmetry()[body];
+                    if (seam.Enabled() && bound > 0)
+                    {
+                        bool preserves = motion.absolutePose && motion.preservesSymmetry;
+                        if (!motion.absolutePose)
+                        {
+                            const int normal = seam.side / 2;
+                            preserves = motion.path.translation[normal] == 0;
+                            for (int j = 0; j < dim; ++j)
+                                preserves &= assembly.Overlay().Root().axes[j][normal] == real(j == normal);
+                            for (int j = 0; j < 3; ++j)
+                                if (j != normal)
+                                    preserves &= motion.path.q0[j] == 0 && motion.path.q1[j] == 0;
+                        }
+                        DNDS_check_throw_info(preserves, "motion lacks an interval-wide fitted symmetry certificate");
+                    }
+                    controls.Append(motion.preservesSymmetry);
                     controls.Append(RealBits(motion.referenceRadius));
                     for (const auto &v : {motion.path.center, motion.path.q0, motion.path.q1, motion.path.translation})
                         for (int axis = 0; axis < 3; ++axis)
@@ -71,16 +91,22 @@ namespace DNDS::Geom::TreeOverset
                 const auto &overlay = assembly.Overlay();
                 for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
-                    const auto &cell = overlay.Owned()[row];
-                    const auto &motion = bodies.at(cell.body);
+                    const auto &motion = bodies.at(overlay.Owned().Body(row));
                     // A protruding box can still enclose an admissible cell.
-                    if (overlay.OwnedBounds()[row].CertifiedInsideBall(motion.path.center, motion.referenceRadius))
+                    if (overlay.Bounds()[row].CertifiedInsideBall(motion.path.center, motion.referenceRadius))
                         continue;
-                    const auto coordinates = cell.Geometry().Coordinates();
-                    for (index node = 0; node < coordinates.cols(); ++node)
-                        DNDS_check_throw_info(overlay.Poses()[cell.body].PointInBall(
-                                                  coordinates.col(node), motion.path.center, motion.referenceRadius),
-                                              "represented FG/solid support exceeds the admitted reference ball");
+                    const auto check = [&](const MaterialCell &cell)
+                    {
+                        const auto coordinates = cell.Geometry().Coordinates();
+                        for (index node = 0; node < coordinates.cols(); ++node)
+                            DNDS_check_throw_info(overlay.Poses()[cell.body].PointInBall(
+                                                      coordinates.col(node), motion.path.center, motion.referenceRadius),
+                                                  "material support exceeds the admitted reference ball");
+                    };
+                    const auto cell = overlay.Owned()[row];
+                    check(cell);
+                    if (overlay.Symmetry()[cell.body].tolerance)
+                        check(overlay.SupportCell(index(row)));
                 } });
             controls.Agree(context);
             std::shared_ptr<const State> state;

@@ -426,6 +426,8 @@ namespace DNDS::Geom::ElementsGeometry
                 Rational lower = offset[row], upper = offset[row];
                 for (int col = 0; col < 3; ++col)
                 {
+                    if (matrix[row][col] == 0)
+                        continue;
                     const Rational a = matrix[row][col] * Rational(box.lower[col]);
                     const Rational b = matrix[row][col] * Rational(box.upper[col]);
                     lower += std::min(a, b);
@@ -1037,6 +1039,8 @@ namespace DNDS::Geom::ElementsGeometry
         const ExactPoint offset;
         const tPoint originalOffset;
         const bool identity, diagonal;
+        bool binaryScale = false;
+        std::array<int, 3> powers{};
         ExactPoint translated{};
 
         Data(const tGPoint &matrix, const tPoint &translation)
@@ -1044,8 +1048,14 @@ namespace DNDS::Geom::ElementsGeometry
               identity((matrix.array() == tGPoint::Identity().array()).all()),
               diagonal((matrix.array() == matrix.diagonal().asDiagonal().toDenseMatrix().array()).all())
         {
+            binaryScale = diagonal && (translation.array() == 0).all();
             for (int row = 0; row < 3; ++row)
+            {
+                int exponent = 0;
+                binaryScale &= std::frexp(matrix(row, row), &exponent) == .5;
+                powers[row] = 1 - exponent;
                 translated[row] = -Dot(inverse[row], offset);
+            }
         }
     };
 
@@ -1081,6 +1091,29 @@ namespace DNDS::Geom::ElementsGeometry
         DNDS_check_throw_info(_data, "affine map was moved");
         if (_data->identity)
             return AffineImageBounds(world, tGPoint::Identity(), -_data->originalOffset);
+        // For a positive power-of-two diagonal and zero translation each
+        // endpoint is exact unless its exponent leaves the representable
+        // range. Use the rational enclosure on any underflow or overflow.
+        if (_data->binaryScale && GradualUnderflow())
+        {
+            world.Validate();
+            QueryBox scaled;
+            bool exact = true;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                auto scale = [&](real value)
+                {
+                    const auto result = std::scalbn(value, _data->powers[axis]);
+                    exact &= value == 0 || (std::isnormal(result) &&
+                                            std::abs(result) > std::numeric_limits<real>::min());
+                    return result;
+                };
+                scaled.lower[axis] = scale(world.lower[axis]);
+                scaled.upper[axis] = scale(world.upper[axis]);
+            }
+            if (exact)
+                return scaled;
+        }
         return AffineBounds(world, _data->inverse, _data->translated);
     }
 
@@ -1403,6 +1436,249 @@ namespace DNDS::Geom::ElementsGeometry
             return 0;
         }
     }
+    namespace
+    {
+        // Both the prepared simplex index and transient fitted faces must
+        // use the very same symbolic perturbation at vertices and edges.
+        BoundaryRayContribution SimplexCrossing(const std::array<ExactPoint, 3> &nodes, const ExactPoint &normal,
+                                                const ExactPoint &query, int dimension, unsigned axis, int direction)
+        {
+            if (dimension == 2)
+            {
+                const unsigned transverse = 1 - axis;
+                const auto &a = nodes[0], &b = nodes[1];
+                const int aSide = InfinitesimalSign({a[transverse] - query[transverse], Rational(-1), Rational(0)});
+                const int bSide = InfinitesimalSign({b[transverse] - query[transverse], Rational(-1), Rational(0)});
+                if (aSide == bSide)
+                    return {};
+                const Rational denominator = b[transverse] - a[transverse];
+                const auto delta = Subtract(b, a);
+                const std::array<Rational, 3> distanceNumerator{
+                    denominator * (a[axis] - query[axis]) + delta[axis] * (query[transverse] - a[transverse]),
+                    delta[axis], Rational(0)};
+                return {false, InfinitesimalSign(distanceNumerator) == direction * (denominator > 0 ? 1 : -1)};
+            }
+            const Rational denominator = normal[axis];
+            if (denominator == 0)
+                return {}; // Formal transverse displacement misses a parallel plane.
+            const int orientation = denominator > 0 ? 1 : -1;
+            const unsigned first = (axis + 1) % 3, second = (axis + 2) % 3;
+            std::array<Rational, 3> distanceNumerator{};
+            for (int vertex = 0; vertex < 3; ++vertex)
+            {
+                const auto &a = nodes[size_t((vertex + 1) % 3)];
+                const auto &b = nodes[size_t((vertex + 2) % 3)];
+                const Rational u = b[first] - a[first], v = b[second] - a[second];
+                const std::array<Rational, 3> numerator{
+                    u * (query[second] - a[second]) - v * (query[first] - a[first]), -v, u};
+                if (InfinitesimalSign(numerator) != orientation)
+                    return {};
+                for (unsigned degree = 0; degree < 3; ++degree)
+                    distanceNumerator[degree] += numerator[degree] * (nodes[size_t(vertex)][axis] - query[axis]);
+            }
+            return {false, InfinitesimalSign(distanceNumerator) == direction * orientation};
+        }
+
+        BoundaryRayContribution SurfaceCrossing(const Polygon &v, const ExactPoint &q, unsigned axis, int direction)
+        {
+            if (v.size() == 2)
+            {
+                const auto d = Subtract(v[1], v[0]), r = Subtract(q, v[0]);
+                const auto length = Dot(d, d), t = Dot(r, d);
+                DNDS_check_throw_info(length > 0 && v[0][2] == 0 && v[1][2] == 0 && q[2] == 0, "invalid planar wall segment");
+                if (Cross(d, r)[2] == 0 && t >= 0 && t <= length)
+                    return {true, false};
+                return SimplexCrossing({v[0], v[1], {}}, {}, q, 2, axis, direction);
+            }
+
+            // For noncoplanar corners the unique affine weights are
+            // (a,b,c,d). On the bilinear patch a*c == b*d, a,b,c,d >= 0.
+            // At fixed (u,v) = (b+c,c+d) the free coordinate c is u*v
+            // on the patch, min(u,v) on diagonal 02, max(0,u+v-1) on 13.
+            // Choose the diagonal on the other side of the patch from q.
+            // The straight homotopy fixes all edges and never passes q.
+            size_t start = 0;
+            if (v.size() == 4)
+            {
+                const auto det = Determinant(v[0], v[1], v[2], v[3]);
+                if (det != 0)
+                {
+                    const auto a = Determinant(q, v[1], v[2], v[3]);
+                    const auto b = Determinant(v[0], q, v[2], v[3]);
+                    const auto c = Determinant(v[0], v[1], q, v[3]);
+                    const auto d = det - a - b - c;
+                    const auto same = [&](const Rational &w)
+                    { return det > 0 ? w >= 0 : w <= 0; };
+                    if (same(a) && same(b) && same(c) && same(d))
+                    {
+                        const auto side = a * c - b * d;
+                        if (side == 0)
+                            return {true, false};
+                        start = side > 0;
+                    }
+                }
+            }
+            BoundaryRayContribution result;
+            for (size_t k = 1; k + 1 < v.size(); ++k)
+            {
+                const auto &a = v[start], &b = v[(start + k) % v.size()], &c = v[(start + k + 1) % v.size()];
+                const auto u = Subtract(b, a), w = Subtract(c, a), r = Subtract(q, a);
+                const auto n = Cross(u, w);
+                const auto nn = Dot(n, n);
+                DNDS_check_throw_info(nn > 0, "degenerate fitted boundary face");
+                if (Dot(n, r) == 0)
+                {
+                    const auto first = Dot(Cross(r, w), n), second = Dot(Cross(u, r), n);
+                    if (first >= 0 && second >= 0 && first + second <= nn)
+                        return {true, false};
+                }
+                result.crosses ^= SimplexCrossing({a, b, c}, n, q, 3, axis, direction).crosses;
+            }
+            return result;
+        }
+
+        /// Fast, sufficient +X crossing test for an already admitted volume
+        /// face. Keep the rational symbolic ray for all edge and plane ties.
+        /// If every cyclic triple has the same strict determinant sign, q is
+        /// outside the four-point hull (the opposite fourth vertices alternate
+        /// sides). Deformation to diagonal 02 is then safe even for a warp.
+        template <class Coordinates>
+        std::optional<bool> FilteredFaceCrossing(const Coordinates &xyz, const std::array<int, 4> &ids,
+                                                 int n, const QueryBox &q)
+        {
+            static_assert(std::numeric_limits<real>::is_iec559 && std::numeric_limits<real>::digits == 53);
+            std::array<tPoint, 4> r;
+            real scale = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                r[i] = xyz.col(ids[i]) - q.lower;
+                scale = std::max(scale, r[i].cwiseAbs().maxCoeff());
+            }
+            if (!(scale >= 0x1p-200 && scale <= 0x1p200) ||
+                (q.upper - q.lower).maxCoeff() > 0x1p-38 * scale)
+                return {};
+            // In this range, each translated component differs from its
+            // exact value by < 2^-37 scale, including the query enclosure.
+            // A determinant sums at most six products of three components.
+            // Perturbing each product costs < 4*2^-37 scale^3. Rounding
+            // the products and sum costs < 2^-45 scale^3. The 2x2 bound
+            // is smaller. Underflow is negligible even at the minimum scale.
+            const real areaError = 0x1p-30 * scale * scale;
+            const real volumeError = areaError * scale;
+            const auto area = [&](int i, int j)
+            { return r[i][1] * r[j][2] - r[i][2] * r[j][1]; };
+            int side = 0;
+            bool crosses = false;
+            for (int a = 0; a < (n == 3 ? 1 : 4); ++a)
+            {
+                const int b = (a + 1) % n, c = (a + 2) % n;
+                const auto ab = area(a, b), bc = area(b, c), ca = area(c, a);
+                const real det = r[a][0] * bc + r[b][0] * ca + r[c][0] * ab;
+                if (!(std::abs(det) > volumeError))
+                    return {};
+                if (side && (side > 0) != (det > 0))
+                    return {};
+                side = det > 0 ? 1 : -1;
+                if (a == 1 || a == 3)
+                    continue;
+                if (!(std::min({std::abs(ab), std::abs(bc), std::abs(ca)}) > areaError))
+                    return {};
+                // The projected barycentric numerators must have one sign
+                // and the axial distance must be positive.
+                crosses ^= (side * ab > 0 && side * bc > 0 && side * ca > 0);
+            }
+            return crosses;
+        }
+
+        int SurfaceDimension(Elem::ElemType type)
+        {
+            DNDS_check_throw_info(type == Elem::Line2 || type == Elem::Tri3 || type == Elem::Quad4, "expected a P1 boundary face");
+            return type == Elem::Line2 ? 2 : 3;
+        }
+    }
+
+    BoundaryRayContribution P1Surface::RayParity(P1GeometryView face, const GeometryPoint &point, unsigned axis, int direction)
+    {
+        const int dim = SurfaceDimension(face.Type());
+        DNDS_check_throw_info(axis < unsigned(dim) && (direction == 1 || direction == -1), "invalid fitted parity ray");
+        return SurfaceCrossing(Nodes(face), point._data->coordinates, axis, direction);
+    }
+
+    QueryStatus P1Surface::ClassifyValidatedVolume(P1GeometryView cell, const GeometryPoint &point)
+    {
+        const auto caps = cell.GetCapabilities();
+        DNDS_check_throw_info(caps.firstOrder && (caps.dimension == 2 || caps.dimension == 3) && caps.nodes <= 8,
+                              "expected a certified P1 volume");
+        Elem::Element element{cell.Type()};
+        const auto xyz = cell.Coordinates();
+        const auto q = point.Bounds();
+        DNDS_check_throw_info(caps.dimension == 3 || (q.lower[2] == 0 && q.upper[2] == 0),
+                              "expected a planar point for a planar P1 cell");
+        const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
+        bool inside = false;
+        for (int slot = 0; slot < element.GetNumFaces(); ++slot)
+        {
+            std::array<int, 4> ids{};
+            element.ExtractFaceNodes(slot, identity, ids);
+            const int n = element.ObtainFace(slot).GetNumNodes();
+            // A bilinear face lies in its vertex hull. Keep all ties for
+            // the common symbolic positive-X ray, including wall origins.
+            tPoint lo = xyz.col(ids[0]), hi = lo;
+            for (int k = 1; k < n; ++k)
+            {
+                lo = lo.cwiseMin(xyz.col(ids[k]));
+                hi = hi.cwiseMax(xyz.col(ids[k]));
+            }
+            if ((hi.array() < q.lower.array()).any() || lo[1] > q.upper[1] || lo[2] > q.upper[2])
+                continue;
+            if (caps.dimension == 3)
+                if (const auto hit = FilteredFaceCrossing(xyz, ids, n, q))
+                {
+                    inside ^= *hit;
+                    continue;
+                }
+            Polygon face(n);
+            for (int k = 0; k < n; ++k)
+                face[k] = Exact(xyz.col(ids[k]));
+            const auto hit = SurfaceCrossing(face, point._data->coordinates, 0, 1);
+            if (hit.originOnSurface)
+                return QueryStatus::Boundary;
+            inside ^= hit.crosses;
+        }
+        return inside ? QueryStatus::Inside : QueryStatus::Outside;
+    }
+
+    BoundaryRayContribution P1Surface::SegmentParity(P1GeometryView face, const GeometryPoint &anchor, const GeometryPoint &target)
+    {
+        const int dim = SurfaceDimension(face.Type());
+        const auto &a = anchor._data->coordinates;
+        const auto v = Subtract(target._data->coordinates, a);
+        int axis = 0;
+        while (axis < dim && v[axis] == 0)
+            ++axis;
+        if (axis == dim)
+            return {};
+        // Exact shear sends the common segment to the axis. The two
+        // positive rays have identical transverse symbolic coordinates.
+        const auto shear = [&](const ExactPoint &p)
+        {
+            auto r = Subtract(p, a);
+            for (int j = 0; j < dim; ++j)
+                if (j != axis)
+                    r[j] -= r[axis] * v[j] / v[axis];
+            return r;
+        };
+        auto nodes = Nodes(face);
+        for (auto &p : nodes)
+            p = shear(p);
+        const auto from = SurfaceCrossing(nodes, {}, axis, 1);
+        DNDS_check_throw_info(!from.originOnSurface, "segment parity needs an off-wall anchor");
+        auto to = SurfaceCrossing(nodes, shear(target._data->coordinates), axis, 1);
+        if (!to.originOnSurface)
+            to.crosses ^= from.crosses;
+        return to;
+    }
+
     BoundaryRayContribution PreparedBoundarySimplex::RayParity(const GeometryPoint &point, int dimension, unsigned axis, int direction) const
     {
         DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");
@@ -1416,40 +1692,7 @@ namespace DNDS::Geom::ElementsGeometry
         }
         if (_data->Contains(query))
             return {true, false};
-        if (dimension == 2)
-        {
-            const unsigned transverse = 1 - axis;
-            const auto &a = _data->nodes[0], &b = _data->nodes[1];
-            const int aSide = InfinitesimalSign({a[transverse] - query[transverse], Rational(-1), Rational(0)});
-            const int bSide = InfinitesimalSign({b[transverse] - query[transverse], Rational(-1), Rational(0)});
-            if (aSide == bSide)
-                return {};
-            const Rational denominator = b[transverse] - a[transverse];
-            const auto delta = Subtract(b, a);
-            const std::array<Rational, 3> distanceNumerator{
-                denominator * (a[axis] - query[axis]) + delta[axis] * (query[transverse] - a[transverse]),
-                delta[axis], Rational(0)};
-            return {false, InfinitesimalSign(distanceNumerator) == direction * (denominator > 0 ? 1 : -1)};
-        }
-        const Rational denominator = _data->normal[axis];
-        if (denominator == 0)
-            return {}; // Formal transverse displacement misses a parallel plane.
-        const int orientation = denominator > 0 ? 1 : -1;
-        const unsigned first = (axis + 1) % 3, second = (axis + 2) % 3;
-        std::array<Rational, 3> distanceNumerator{};
-        for (int vertex = 0; vertex < 3; ++vertex)
-        {
-            const auto &a = _data->nodes[size_t((vertex + 1) % 3)];
-            const auto &b = _data->nodes[size_t((vertex + 2) % 3)];
-            const Rational u = b[first] - a[first], v = b[second] - a[second];
-            const std::array<Rational, 3> numerator{
-                u * (query[second] - a[second]) - v * (query[first] - a[first]), -v, u};
-            if (InfinitesimalSign(numerator) != orientation)
-                return {};
-            for (unsigned degree = 0; degree < 3; ++degree)
-                distanceNumerator[degree] += numerator[degree] * (_data->nodes[size_t(vertex)][axis] - query[axis]);
-        }
-        return {false, InfinitesimalSign(distanceNumerator) == direction * orientation};
+        return SimplexCrossing(_data->nodes, _data->normal, query, dimension, axis, direction);
     }
 
     GeometryPoint GeometryPoint::FromCoordinates(const tPoint &point)
@@ -1531,6 +1774,18 @@ namespace DNDS::Geom::ElementsGeometry
         for (int axis = 0; axis < 3; ++axis)
             if (_data->coordinates[axis] < Rational(box.lower[axis]) || _data->coordinates[axis] > Rational(box.upper[axis]))
                 return false;
+        return true;
+    }
+    bool GeometryPoint::WithinMaxDistance(const GeometryPoint &other, real radius) const
+    {
+        DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "expected a finite nonnegative point radius");
+        const Rational limit(radius);
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const Rational delta = _data->coordinates[axis] - other._data->coordinates[axis];
+            if (delta < -limit || delta > limit)
+                return false;
+        }
         return true;
     }
     GeometryPoint GeometryPoint::AffineImage(const tGPoint &matrix, const tPoint &offset) const
@@ -1701,6 +1956,151 @@ namespace DNDS::Geom::ElementsGeometry
             return result;
         }
     };
+    namespace
+    {
+        /// A bilinear subpatch is contained in the convex hull of its four
+        /// control points. The coordinate tests already ran. Test the hull
+        /// face normals and cross products of its edges with the box axes.
+        /// Accept only an exact separating projection. Touching excludes an
+        /// open box but counts as contact with a closed one.
+        bool SeparatedControlHull(const Polygon &v, const ExactPoint &lo, const ExactPoint &hi, bool interior)
+        {
+            const auto separates = [&](const ExactPoint &n)
+            {
+                if (n[0] == 0 && n[1] == 0 && n[2] == 0)
+                    return false;
+                Rational lower = 0, upper = 0;
+                for (int j = 0; j < 3; ++j)
+                {
+                    const bool positive = n[j] >= 0;
+                    lower += n[j] * (positive ? lo[j] : hi[j]);
+                    upper += n[j] * (positive ? hi[j] : lo[j]);
+                }
+                bool before = true, after = true;
+                for (const auto &point : v)
+                {
+                    const auto value = Dot(n, point);
+                    before &= interior ? value <= lower : value < lower;
+                    after &= interior ? value >= upper : value > upper;
+                    if (!before && !after)
+                        return false;
+                }
+                return true;
+            };
+            for (size_t a = 0; a < 4; ++a)
+                if (separates(Cross(Subtract(v[(a + 1) % 4], v[a]), Subtract(v[(a + 2) % 4], v[a]))))
+                    return true;
+            for (size_t a = 0; a < 4; ++a)
+                for (size_t b = a + 1; b < 4; ++b)
+                {
+                    const auto edge = Subtract(v[b], v[a]);
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        ExactPoint unit{};
+                        unit[axis] = 1;
+                        if (separates(Cross(edge, unit)))
+                            return true;
+                    }
+                }
+            return false;
+        }
+
+        QueryStatus SurfaceBox(const Polygon &v, const ExactPoint &lo, const ExactPoint &hi,
+                               int dim, bool interior, unsigned depth)
+        {
+            const auto separated = [&](const Polygon &points)
+            {
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    bool low = true, high = true;
+                    for (const auto &p : points)
+                    {
+                        low &= interior ? p[axis] <= lo[axis] : p[axis] < lo[axis];
+                        high &= interior ? p[axis] >= hi[axis] : p[axis] > hi[axis];
+                    }
+                    if (low || high)
+                        return true;
+                }
+                return false;
+            };
+            if (separated(v))
+                return QueryStatus::Outside;
+            if (v.size() != 4 || Determinant(v[0], v[1], v[2], v[3]) == 0)
+            {
+                auto clipped = v;
+                for (int j = 0; j < dim && !clipped.empty(); ++j)
+                {
+                    ExactPoint normal{};
+                    normal[j] = 1;
+                    clipped = ClipPolygon(clipped, {normal, -lo[j]});
+                    normal[j] = -1;
+                    clipped = ClipPolygon(clipped, {normal, hi[j]});
+                }
+                // The clipped convex set meets the open box iff it is
+                // nonempty and not entirely in any of the bounding planes.
+                return !clipped.empty() && (!interior || !separated(clipped))
+                           ? QueryStatus::Intersects
+                           : QueryStatus::Outside;
+            }
+            for (const auto &p : v)
+            {
+                bool hit = true;
+                for (int j = 0; j < dim; ++j)
+                    hit &= interior ? lo[j] < p[j] && p[j] < hi[j] : lo[j] <= p[j] && p[j] <= hi[j];
+                if (hit)
+                    return QueryStatus::Intersects;
+            }
+            if (!depth)
+                return SeparatedControlHull(v, lo, hi, interior) ? QueryStatus::Outside : QueryStatus::Uncertain;
+            // Each restricted bilinear map lies inside the coordinate
+            // bounds of its four exact control points.
+            std::array<ExactPoint, 4> mid{};
+            ExactPoint center{};
+            for (size_t i = 0; i < 4; ++i)
+                for (size_t j = 0; j < 3; ++j)
+                {
+                    mid[i][j] = (v[i][j] + v[(i + 1) % 4][j]) / 2;
+                    center[j] += v[i][j] / 4;
+                }
+            for (size_t i = 0; i < 4; ++i)
+            {
+                const auto contact = SurfaceBox({v[i], mid[i], center, mid[(i + 3) % 4]}, lo, hi, dim, interior, depth - 1);
+                if (contact != QueryStatus::Outside)
+                    return contact;
+            }
+            return QueryStatus::Outside;
+        }
+    }
+
+    QueryStatus P1Surface::BoxContact(const PosedGeometryView &face, const QueryBox &box, bool interior, unsigned depth)
+    {
+        box.Validate();
+        const int dim = SurfaceDimension(face.Reference().Type());
+        DNDS_check_throw_info(depth <= 16 && (dim == 3 || (box.lower[2] == 0 && box.upper[2] == 0 && face.Pose().PreservesXY())),
+                              "invalid fitted face box query");
+        // For unposed faces the control points are represented exactly.
+        // A separated hull or an interior vertex needs no rational clip.
+        if (face.Pose().IsIdentity())
+        {
+            const auto xyz = face.Reference().Coordinates();
+            const auto bounds = face.Reference().Bounds();
+            for (int j = 0; j < dim; ++j)
+                if (interior ? bounds.upper[j] <= box.lower[j] || bounds.lower[j] >= box.upper[j]
+                             : bounds.upper[j] < box.lower[j] || bounds.lower[j] > box.upper[j])
+                    return QueryStatus::Outside;
+            for (index k = 0; k < xyz.cols(); ++k)
+            {
+                bool hit = true;
+                for (int j = 0; j < dim; ++j)
+                    hit &= interior ? box.lower[j] < xyz(j, k) && xyz(j, k) < box.upper[j]
+                                    : box.lower[j] <= xyz(j, k) && xyz(j, k) <= box.upper[j];
+                if (hit)
+                    return QueryStatus::Intersects;
+            }
+        }
+        return SurfaceBox(face.Pose()._data->Transform(face.Reference()), Exact(box.lower), Exact(box.upper), dim, interior, depth);
+    }
+
     RigidPose::RigidPose(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
     RigidPose::RigidPose()
     {

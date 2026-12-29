@@ -48,7 +48,7 @@ namespace DNDS::Cauchy
         uint64_t migratedForegroundCells = 0;
         /// Rank-local logical sends in measured Geom phases, excluding
         /// collectives, headers outside these phases and native mesh rebuilds.
-        uint64_t overlayBytes = 0, partitionBytes = 0, solidAndBackgroundBytes = 0;
+        uint64_t overlayBytes = 0, partitionBytes = 0, backgroundMigrationBytes = 0, surfaceBytes = 0;
         index owned = 0, active = 0, receivers = 0, solidSamples = 0;
         bool repartitioned = false;
         uint64_t epoch = 0, copies = 0, restrictions = 0, prolongations = 0;

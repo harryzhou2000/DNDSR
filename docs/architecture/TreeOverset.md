@@ -149,28 +149,60 @@ unchanged. Explicit HDF5 sidecars and the optional distributed BVH still
 use their original mesh groups. They run before the joint validation,
 with archive writes deferred until all results have passed.
 
-`ForegroundSnapshot::Capture` copies owned cells from an `UnstructuredMesh`,
-retaining their native entity order and source publication. It consumes
-an `EntityField<real>` with nodal value/error columns and another with one cell
-interpolation-error column. Required node values use the existing sparse halo
-route. Padded field storage is accepted. A descriptor from another entity kind
-or order is rejected even if its row counts match. The detached material copy
-does not hold a mutable facade read across later stationary mesh updates.
+`ForegroundSnapshot::CaptureBatch` pins each immutable mesh publication,
+records the owned entity order and freezes field data per node. The nodal
+value/error columns and cell interpolation error must belong to the matching
+entity spaces. Required ghost nodes use the existing sparse halo route.
+`MaterialRows` indexes the captured blocks. A local element view is
+materialized on demand. It has one body, a persistent native ID, its P1 type,
+coordinates, field values and boundary face masks. No native interior element
+is added to represent the solid. The native mesh owns the original face
+ordering, wall zones and parent adjacency.
 
-Standalone capture is collective on the FG communicator. The manager
-uses `ForegroundSnapshot::CaptureBatch` on the coupling communicator.
-Nonmembers submit empty slots. A submitted record's owner is its **coupling rank**
-and submitted local row. No domain-rank number is reused on another communicator.
-Ranks with no FG, no BG or no queries enter every matching assembly phase.
+Standalone capture uses the FG communicator. The Cauchy controller supplies
+one slot per body on the coupling communicator, empty on nonmembers. The
+owner in the overlay is the **coupling rank** and the submitted row. The
+native cell row is separate. Empty ranks still serve every common round.
 
-`MaterialCell` distinguishes foreground volume cells and solid volume support.
-The current single-record path requires the solid support union to equal the
-solid defined by the original FG wall. Deriving that union from a general
-distributed nonconvex wall is a region-adapter obligation; an arbitrary fan,
-a negative distance tag or an outer solid approximation is not a hole witness.
-A future adapter may separately provide complete outer reservation support and
-certified inner cover support. Body IDs name an agreed ordered contract list.
-Material persistent IDs are unique within each body's role and native mesh.
+### Physical region
+
+The oriented fitted walls define one closed solid per body relative to the
+computational domain. The input must be embedded, consistently oriented and
+conforming. Material cell interiors within each FG must be disjoint and
+lie outside its solid. Self-intersection testing is an optional ingress
+check. Positive P1 certificates and the distributed vertex-link check do
+not prove all of those global hypotheses. A wall-free mesh has no solid.
+
+`FittedSurface` routes directed vertex links to deterministic owners. Each
+link must be one cycle, or a path ending on a declared symmetry seam. The
+2D equivalent checks oriented endpoint pairs. The seam lies on a nonperiodic
+slip side and supplies logical closure only. A nonzero tolerance requires a
+fixed, representable material coordinate plane. Support predicates use
+its common projected image, with validation of the resulting cells.
+Numerical donor data stay on the original geometry. Inputs needing actual
+cutting or repair must be prepared before import.
+
+A possible wall intersection blocks the clear-leaf flood. Clear components
+are formed locally over nonperiodic face neighbors, including 2:1 junctions.
+The same component traversal is used in Cartesian wall preparation. One
+representative per local component gets a side from ray parity against
+the distributed original faces. A rank-local BVH and exchanged rank boxes
+limit these queries. A rank with no requests can still own wall facets.
+No whole wall is replicated. These components have no bearing on ACM
+pressure anchors.
+
+In a contact leaf, use a certified off-wall probe. A material hit, including
+an inactive parent, certifies exterior there. A miss requires parity.
+At an actual query site, transform back to the body's reference pose and
+test the segment from this probe using the complete padded local facet
+handles. For a moving pose, a point inside the solid must have a reference
+position within the admitted displacement of that very site. Check the
+exact maximum coordinate displacement before using segment parity. Both
+segment endpoints then lie in the convex padded leaf, including for a
+rotated root. Crossing parity changes the side. A point on the physical wall
+is always solid for donor eligibility. A swept-clear certificate can answer
+for a whole leaf. Solid, BG hole and missing donor are three distinct
+outcomes.
 
 Distance values are never regenerated or extrapolated into a solid or outside
 the FG collar. The sparse BG stack stores the `2^d` corner samples per locally
@@ -194,7 +226,8 @@ nodal/FE errors and mapped inverse-weight enclosures still apply separately.
 ```mermaid
 flowchart TD
     F[Owned native FG cells and supplied fields] --> S[Complete padded FG-to-BG incidence route]
-    R[Distributed represented solid support] --> S
+    S --> R[Original wall contacts and clear-region labels]
+    R --> D
     T[Owned BG leaves and SFC directory] --> S
     S --> D[Tagged field samples and solid reservations]
     D --> P[Base permission from reservation or distance priority]
@@ -205,28 +238,51 @@ flowchart TD
     Q --> B
     V --> A[Fetch selected activity through the retained route]
     B --> A
-    A --> H[Certify padded BG box in selected FG union solid]
+    A --> W[Exchange selected parent bits and extract support boundary]
+    W --> H[Certify padded BG box against one body]
     H --> L[Apply optional minimum active lifetime]
     L --> E[Immutable masks, stack, witnesses and counters]
 ```
 
-`SpatialOverlay::Build` locates complete padded cell boxes through the BG tree.
-It sends arithmetic headers to touched BG owners, then sends geometry/error
-payload once per unique `(source rank, source row)` requested on each BG rank.
-`MaterialPayload` encodes 24 coordinate slots, eight distances, eight nodal
-errors and one cell interpolation error. All 41 real slots survive a round
-trip, including unused P1 slots. Solid migration prefixes body, element type
-and persistent ID as three 64-bit words and copies each real's bit pattern.
-This gives 328 bytes per routed geometry row and 352 per migrated solid.
-All leaf incidences remain present and borrow the corresponding immutable
-geometry row; retain the overlay when copying an incidence descriptor. Cached
-posed bounds likewise use unique geometry rows. The separate full incidence
-route is retained for reverse minimum votes and forward active masks. Counters
-charge both route setups and distinguish unique geometry rows from incidences.
-Storage contains owned material, unique requested geometry and compact received
-incidences, never a copy of the global FG or BG mesh. Complete padded
-material enclosures must fit inside the root. This is a checked, deliberately
-stronger input condition for this adapter.
+`SpatialOverlay::Build` traverses the BG tree directory for the padded box
+of every real FG cell, including inactive cells. Each touched remote rank
+receives one row per source. The wire record contains seven integer words
+and 41 reals (24 coordinate slots, eight distances, eight nodal errors
+and one cell interpolation error). A local source borrows its native row
+and sends no geometry to itself. A count pass and fill pass build the
+leaf-to-handle CSR without staging a flat hit list. Remote hits return
+through bounded rounds. The owner stores a compact reverse pair per remote
+hit with one record per distinct remote leaf. It can revisit its local hits
+directly. The retained Runtime route connects unique imported rows to
+their owners for masks and votes. A pose, partition or mesh change creates
+a new overlay. The full search envelope must fit the root except at the
+explicit symmetry closure.
+
+Two coupling-wide rank count vectors size the imports and reverse references.
+They are independent of the number of domain slots. The controller reduces
+each vector once. The local directory walk and CSR count and fill never
+post traffic. Every receiving rank checks its import count and every owner
+checks the returned incidence count before publication. A rejected build
+leaves the prior epoch intact.
+
+`OversetSettings::maximumOverlayBytesPerRank` applies to one publication on
+one rank. The retained table charge is the sum of the capacities of the
+posed bounds, imports, remote leaf records and reverse pairs, plus the
+forward CSR offsets and handle values. Zero disables this optional cap.
+The pending packet count, queued bytes, box, length and request scratch
+are reported separately. None of these counters bounds total RSS. The
+source mesh, node fields, temporary topology, Runtime route internals,
+numerical solver and simultaneous old and candidate publications also
+consume memory.
+
+Only a distinct numerical wall set needs field values beyond the original
+geometry packet. `PrepareWallSampling` validates publication identity and
+agrees the field selector for all foregrounds. Local samples gather the
+second field directly from the original nodes. A ragged transfer on the
+existing unique-row route packs a row only for a requested distinct field.
+Unrequested local slots have zero width. The result retains the read
+lease through the sample callback. Shared selections use the original
+competition field without a second payload.
 
 The coupling context also keeps one contract/pose/domain entry per global body.
 For B bodies, replicated control storage is O(P+B), not O(P) independently of B.
@@ -266,22 +322,37 @@ bound for `s+mu_i`.
    permission for categorical leaves and the shared finite gap bounds
    elsewhere. Its guard includes half the clearance. Step 2 supplies
    diagnostics for B.
-4. A BG cell becomes a hole only if an exact union certificate covers its
-   containing world box, padded by `s+mu_i`, inside one body's actual selected
-   FG union represented solid. Duplicates cannot fake coverage. A resource
-   cap returns uncertainty and keeps BG active. The optional
+4. Blank a BG cell only when the padded leaf is covered by **one**
+   body's closed support, the union of its solid and selected material.
+   Apply competition and the optional
    [minimum active lifetime](#minimum-active-lifetime-for-background-leaves)
-   can defer a certified overlap hole.
+   after geometric certification. A proven solid-only box takes priority.
 
-For planar patches, a local index first cancels opposite selected edges and
-checks the residual contour and probe multiplicity. Its certificate and
-fallback conditions are described in [P1 geometry queries](P1GeometryQueries.md).
-For remaining simplex/planar patches the union kernel tries an exact clipped-measure certificate with checked
-local disjointness; overlapping support uses convex subtraction. This avoids
-repeated subtraction fragments for ordinary mesh partitions without treating
-a duplicate or an overlap-plus-gap as covered. Both paths certify the same
-selected FG/solid union. Counters distinguish box pair comparisons, exact
-overlap tests, partition certificates and subtraction work.
+`SupportBoundary::Publish` consumes the final FG candidate flags after
+handoff or replay. One batched native halo supplies the other parent at
+partition cuts. Occupancy is one on the solid side, zero in exterior
+space and equal to the selection flag in a material cell. A face remains
+exactly when its parent bits differ. Opposite selected parents cancel.
+This removes an attached wall from the support boundary while keeping it
+in the physical classification service. Deleting a wall-adjacent cell
+exposes its original wall again. The same rule handles disconnected
+selections, internal pockets and a completely active shell. Standalone
+cell fixtures lacking native incidence join coincident original faces
+by body and oriented vertex order and return the cancellation bits.
+
+`SupportBoundary::Evaluate` rejects any possible residual face intersection
+with the **open interior** of the padded leaf using an outward world box.
+Positive witnesses must belong to the actual query. A solid or wall
+center and a selected cell containing the exact center qualify. The
+vertex shortcut requires an exactly represented axis-aligned lattice
+and a vertex strictly inside the unpadded leaf. An overfetched parent
+can have a vertex in a corner of a rotated leaf's world box while its
+whole patch misses the leaf. The routed list need only cover the actual
+padded leaf. A connected interior disjoint from the support
+frontier and meeting the closed support lies entirely inside it. Closure
+includes exact tangencies. On a symmetry side the same argument applies
+relative to the root. A rotated world enclosure or unresolved bilinear
+contact can keep extra BG cells active. Neither case grants a hole.
 
 Within one assembly, repeated material-cell/lattice-corner queries share the
 same tag, persistent donor, represented score and interpolation-error interval.
@@ -301,22 +372,15 @@ base row once per serving peer. Topology, ownership, root or clearance changes
 rebuild the neighborhood. Scratch and retained support scale with the
 material and leaves owned, requested or served on that rank.
 
-A patch containing mapped volumes instead uses exact original-face cancellation,
-certified residual-boundary exclusion and an interior witness. Matching curved
-faces can cancel despite different enclosure levels. Mapped preparation and
-point geometry are cached once per unique received cell (and requested time
-for donors). Pure simplex patches retain their existing fast path. Tet4 boundary
-preparation needed by a mixed mapped patch is cached on first use. No global
-geometry list or BVH is introduced.
-
-`OversetSettings::geometry` supplies the mapped Jacobian, boundary-error,
-triangle and bounded exclusion budgets. The overlay agrees these settings
-across coupling ranks and retains them for every phase. Error refines a query
-enclosure; it does not change the original wall, overlap or motion budgets.
-Counters expose prepared boundary vertices/triangles, exclusion boxes,
-conservative reservations and original-patch cover work. Mapped donor
-classification must resolve as inside, boundary or outside; an unresolved
-candidate rejects the required plan rather than becoming fluid or a donor.
+Mapped geometry is admitted through `OversetSettings::geometry`. Contact
+with a warped Quad4 uses conservative subdivision of the original map.
+At the depth bound a separating projection can still exclude the control
+hull. An inconclusive result keeps the possible contact. Point classification
+uses original P1 face crossings. Interpolation still requires the mapped
+inverse and its error bounds. A bounded cache limits predicate scratch.
+A single uncontested B foreground can omit unused corner traces when gap
+diagnostics are off. That choice leaves physical classification, retained
+masks, handoff and support certification in place.
 
 Steps 1--3 give foreign-solid exclusion and strict FG separation for every
 admitted displacement. Step 4 gives fluid coverage and overlap when forward
@@ -356,9 +420,11 @@ the entire path has displacement at most
 `2*|q1-q0|*r + |v|`.
 
 The scalar calculation rounds upward. Admission verifies every supplied
-FG/solid vertex lies in the reference ball, which covers the complete convex
-P1 simplex. It requires the bound to be no larger than the already fixed
-`mu_i`; it never widens that margin. Since each `T_lambda` is an isometry,
+FG vertex lies in the reference ball. Nonnegative P1 shape weights bound
+the complete material map, including each physical wall. The maximum
+radius of an enclosed solid is attained on its boundary. A planar seam
+closure is contained in the convex hull of its rim. The admitted motion
+must preserve this closure and respect the predefined `mu_i`. Since each `T_lambda` is an isometry,
 `|T_lambda^-1(x)-x| = |T_lambda(x)-x|` at the same reference point, so this also
 provides the required bounded-support inverse displacement. The hypotheses
 hold for every time, independently of any finite pose sampling.
@@ -377,13 +443,13 @@ Its point queries accept only `lambda` in `[0,1]`.
 are identities. The pose is an immutable exact rational isometry. Material
 nodes, persistent IDs and supplied distance/error coefficients remain in their
 original mesh frame. Bounds used for routing enclose the posed cell, while
-point tests, solid clipping and union-cover witnesses use the exact posed
+point tests, physical side tests and support witnesses use the exact posed
 geometry. Independently rounding transformed vertices would change the wall
 and could open cracks; those coordinates are never certificate input.
 
 At the next stationary update, pass `interval.Poses(1)` to the new overlay.
 This composes the admitted world-frame motion with the existing body pose.
-`MotionInterval::Admit` checks the **currently posed** FG/solid vertices against
+`MotionInterval::Admit` checks the **currently posed** FG vertices against
 the new world-space reference ball. The new displacement allowance is measured
 from that current assembly, not from the original material frame. Material
 geometry is never numerically rebased by this path. Poses must preserve XY in
@@ -421,8 +487,9 @@ locality and checks hard targets again. Weighted load is a work proxy, not
 measured CPU time; exact arithmetic can cost more for one body's represented
 pose than another's. Every body communicator is validated against coupling
 membership before domain-only capture begins. Native fields follow the native
-mesh transition, including nodes/faces/ghost closure; represented solid records
-follow the same curve separately. Targets outside a fixed domain communicator
+mesh transition, including nodes, faces and ghost closure. Wall identities
+follow the native topology. The new epoch reconstructs local surface
+certificates before publication. Targets outside a fixed domain communicator
 still reject. Publication does not mutate the source mesh facade or field slots.
 
 `PreparedOversetUpdate::Candidate()` supplies the final geometry/distribution
@@ -488,7 +555,7 @@ BG refinement and missing communicator members at np1/2/4/8.
 ## Work and communication contract
 
 `UnifiedPartition::Prepare` evaluates positive weighted bundles on the current
-BG curve. Each owned FG/solid record deposits its weight at the BG leaf
+BG curve. Each owned FG cell deposits its weight at the BG leaf
 containing the arithmetic mean of its material nodes after posing. Each BG
 leaf also contributes maintenance, activity and serviced-incidence work.
 
@@ -511,9 +578,8 @@ estimate. An active record pays its base plus its active increment.
 |---|---:|---:|---:|
 | FG cell | 64 | 960 | 1024 |
 | BG leaf | 48 | 720 | 768 |
-| Solid support cell | 32 | 0 | — |
 
-Each serviced FG or solid incidence adds one unit to its BG leaf, including
+Each serviced FG incidence adds one unit to its BG leaf, including
 support for inactive material. A hole retains 1/16 of the corresponding
 active cell cost before incidence charges. Scaling the two active increments
 together changes the assumed number of sweeps per update. Set the two
@@ -525,8 +591,7 @@ calibrating it.
 `Current()` measures actual rank work and FG-only `rho`, the fraction of FG-BG
 incidences crossing ranks. `rhoAnchor` predicts that fraction if FG records
 follow their anchors under the current cuts. `Candidate()` predicts both work
-and locality under the proposed cuts. Auxiliary solid incidence and migration
-counts are separate. The work model includes inactive maintenance and can be
+and locality under the proposed cuts. The work model includes inactive maintenance and can be
 configured; its load balance is not a measured wall-clock balance guarantee.
 No global cell list is collected: anchor routing, weight deposits and returned
 codes use the tree and retained Runtime routes, with O(P) rank/cut metadata.
@@ -564,8 +629,7 @@ retaining the current schema and storage. Migration publishes only to private
 candidate slots and preserves table strides, padded capacity or CSR layout.
 Source field handles remain associated with their original mesh. Forking is
 not a deep value copy: finish writers before preparing and publishing a
-transition. `MigrateSolid` moves auxiliary solid records; it is not a substitute
-for authoritative native FG mesh/field migration.
+transition. The material overlay is derived from the migrated FG publications.
 
 The returned native migration is a prepared candidate. The caller must still
 rebuild final ownership-dependent assembly/routes, verify accepted metrics and
@@ -574,18 +638,20 @@ mesh preparation alone is not that transaction. Tests cover predicted versus
 actual weighted work/locality, persistent-ID mask and field preservation,
 reversed subgroup ranks, empty owners and injected preparation rejection.
 
-Let `N_r` be owned BG leaves, `M_r` owned material, `I_r` sent/received material
-incidences, `J_r` requested/served BG-neighborhood incidences and `K` maximum
-local cover support. Work includes explicit tree visits, `I_r` point/box tests,
-`J_r` gap tests and reported union-cover work. Preparation scans local BG leaves;
-no surface-only or strict changed-set total cost is claimed.
+For `N_r` owned BG leaves, `M_r` owned material rows, `I_r` local or
+remote incidences and `J_r` requested/served gap neighbors, count tree
+visits, material point and box tests, residual face tests and `J_r` gap
+tests separately. There is one local clear-leaf scan per wall-bearing
+body using O(`N_r`) reusable scratch. Charge the wall-link sort, local
+BVH, local component representatives, ambiguous probes and their
+actual ray fanout and candidate counts separately. A fragmented
+distribution can increase these costs. The implementation makes no
+surface-area-only or changed-set-only claim.
 
 Bounds on aspect ratio, local FG size variation, both BG size bands, motion
 radius relative to mesh size, body multiplicity and served-owner work can make
 `K` and per-entity incidence constant. 2:1 face balance alone is insufficient.
-Exact arithmetic also has a bit-operation cost: support and piece caps bound
-combinatorial work, not arbitrary numerical bit growth under unspecified input
-representations. Geometry/size admission remains required before quoting a
+Exact arithmetic also depends on the bit lengths of the represented input. Geometry/size admission remains required before quoting a
 regular-regime bound.
 
 Pose preparation stores twelve exact scalar coefficients per body, plus small
@@ -601,15 +667,10 @@ Payload bytes count remote logical arithmetic data only; loopback, MPI framing
 and Runtime control exchanges are separate. O(P) directories/count metadata
 are allowed; no global-entity-sized production array is used.
 
-When a union query's cells share the same immutable exact rigid pose, simplex
-pair separation is proved in their original material frame. A common isometry
-preserves intersection and zero volume, so this avoids repeated arithmetic on
-large rotated rational coefficients. World-space clipping/measure certificates
-are unchanged; fallback constructs world halfspaces lazily. Distinct poses use
-world separation, and 2D material separation also requires the XY plane. The
-`coverMaterialFramePairs` counter identifies uses of this optimization. An
-exactly identity Cartesian root similarly uses its binary-representable dyadic
-coordinates directly; other roots retain conservative affine evaluation.
+For common aligned roots, positive binary scales preserve exponent-safe
+bounds exactly. Extreme endpoints fall back to rational enclosure, as do
+general affine maps. Repeated rigid motion uses the represented pose
+without rebasing material vertices.
 
 Maintained tests include isolated-collar preservation, solid interior holes,
 near-contact reservations/gaps, fixed-mask translations, independent finite
@@ -673,8 +734,13 @@ row transfer facilities; numerical donor coordinates carry an explicit
 Euclidean conversion-error bound. This coordinate bound is separate from the
 supplied distance interpolation-error certificate used by the moderator.
 
-The underlying `VolumeDonorPlan` queries all closed-contact BG leaves, then
-tests only their requested support at the selected time. All active FG receiver
+`VolumeDonorPlan` processes mixed-domain windows of up to 32,768 sites
+under the configured request byte budget. A coupling-wide maximum
+announces whether any rank has more work. Each window queries every
+closed-contact BG leaf, including exact ties. Credited Runtime exchanges
+carry the canonical points and return explicit matched, missing or
+solid answers. Local workers touch distinct reply rows and keep bounded
+predicate caches. A solid answer dominates all matches. All active FG receiver
 points seek active BG; BG receivers seek active FG. No FG-FG donor search is
 performed. Native FG donor rows are resolved from authoritative body/persistent
 IDs once per active assembly. A represented solid point is recorded explicitly
@@ -697,29 +763,21 @@ moderation, gap, selection, hole certification, motion and placement boundaries.
 Observers must not communicate or mutate sources. All ranks agree whether an
 observer is present. A repeated initial/repartition phase must be accumulated
 by timing clients. Counters and observers do not change the geometry rules.
-The hole phase reuses cached outward support bounds to discard cells strictly
-separated from its expanded coverage box before exact clipping. Closed contacts
-remain included. `coverBoxRejects` counts this local pruning separately from
-`coverProcessedCells`; complete routed incidences and all-hit FG votes remain
-unchanged. A wider search envelope therefore adds candidates without changing
-the geometric coverage certificate.
+The hole phase skips residual faces outside the expanded coverage box
+using cached outward bounds. `residualFaceTests` counts face queries.
+`frontierRejects` counts blocked body candidates. Its subset
+`uncertainCovers` counts cases where the first blocking test stopped at
+the bilinear subdivision budget without proving either intersection or
+separation. It does not count incorrect mask entries. A later facet or
+subpatch might independently prove an intersection. Only proven exclusion
+of the entire frontier and a positive witness permit a hole.
 
-One `PreparedSimplex` snapshot per unique received geometry row is reused
-through the moderator and hole phase of `Assembly::Prepare`. Validation,
-material halfspaces, exact transformed vertices, outward bounds and supported
-volume measures are prepared once. These immutable snapshots are released
-when preparation returns; no update history or global geometry cache grows.
-Query-specific clipping scratch remains local to each coverage call. Exact
-identity poses and whole-contained simplexes avoid redundant arithmetic and
-box-plane clips without changing closed-contact or coverage rules.
-
-`preparedSimplexes`, `coverBoxPlaneClips` and `coverWholeContainedCells`
-expose this work. `localModeratorSeconds` and `localCoverSeconds` end inside
-the local preparation stage, before collective error agreement, allowing
-clients to distinguish local work imbalance from time waiting for other ranks.
-They measure wall time, so OS scheduling still contributes. These observations
-never enter geometric decisions or silently replace the configured load model.
-
+The moderator uses bounded point predicates and corner results, released
+after evaluation. `preparedSimplexes` counts preparation of simplex point
+predicates on that path. Coverage needs no per-incidence volume objects.
+`localModeratorSeconds` and `localCoverSeconds` end inside the local
+preparation stage before collective error agreement. These clocks include
+OS scheduling and never enter geometric decisions or load estimates.
 
 ## Minimum active lifetime for background leaves
 

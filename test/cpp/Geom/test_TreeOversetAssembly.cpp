@@ -40,13 +40,12 @@ TEST_CASE("Unique row fetch serves repeated and sparse requests collectively")
         CHECK(read.View()(0, 0) == mpi.size - 1 + 10);
 }
 
-static O::MaterialCell Triangle(uint32_t body, DNDS::index id, O::MaterialRole role,
+static O::MaterialCell Triangle(uint32_t body, DNDS::index id,
                                 const G::tPoint &a, const G::tPoint &b, const G::tPoint &c)
 {
     O::MaterialCell result;
     result.body = body;
     result.persistentId = id;
-    result.role = role;
     result.type = G::Elem::Tri3;
     Eigen::Map<G::tSmallCoords> coordinates(result.coordinates.data(), 3, 3);
     coordinates.col(0) = a;
@@ -67,10 +66,8 @@ TEST_CASE("Material wire layout preserves inactive slots and field error bits")
 {
     using Payload = O::MaterialPayload;
     static_assert(Payload::Width == 41);
-    static_assert(Payload::SolidWords == 44);
-    for (auto role : {O::MaterialRole::Solid, O::MaterialRole::Foreground})
     {
-        auto cell = Triangle(3, INT64_MAX, role, {0, 0, 0}, {1, 0, 0}, {0, 1, 0});
+        auto cell = Triangle(3, INT64_MAX, {0, 0, 0}, {1, 0, 0}, {0, 1, 0});
         // This is a wire-format test. Fast math may fold signed-zero
         // arithmetic, so inject and inspect its IEEE-754 representation.
         const uint64_t negativeZero = uint64_t(1) << 63;
@@ -89,20 +86,30 @@ TEST_CASE("Material wire layout preserves inactive slots and field error bits")
         CHECK(std::memcmp(packed.data(), roundTrip.data(), sizeof(packed)) == 0);
         CHECK_THROWS(Payload::Decode(std::vector<double>{}, restored));
         CHECK_THROWS(Payload::Decode(std::vector<double>(42), restored));
-        if (role == O::MaterialRole::Solid)
+    }
+}
+
+/// Mark only actual wall traces on a box collar. For the warped 3D case
+/// first invert the given shear independently at each face node.
+static void MarkWall(O::MaterialCell &cell, const G::tPoint &lo, const G::tPoint &hi, bool shear = false)
+{
+    const auto dim = cell.Geometry().GetCapabilities().dimension;
+    cell.faces.wall = 0;
+    for (int f = 0; f < G::Elem::Element{cell.type}.GetNumFaces(); ++f)
+    {
+        const auto face = cell.Face(f);
+        G::tSmallCoords xyz = face.Geometry().Coordinates();
+        if (shear)
+            for (int i = 0; i < xyz.cols(); ++i)
+                xyz(0, i) -= (xyz(1, i) - .5) * (xyz(2, i) - .5) / 8;
+        bool on = false, within = true;
+        for (int axis = 0; axis < dim; ++axis)
         {
-            const auto record = Payload::EncodeSolid(cell);
-            const auto decoded = Payload::DecodeSolid(record, 4);
-            CHECK(decoded.persistentId == cell.persistentId);
-            CHECK(decoded.type == cell.type);
-            CHECK(decoded.body == cell.body);
-            CHECK(decoded.role == role);
-            CHECK(Payload::EncodeSolid(decoded) == record);
-            CHECK_THROWS(Payload::DecodeSolid(record, 3));
-            CHECK_THROWS(Payload::DecodeSolid(std::vector<uint64_t>{}, 4));
+            on |= (xyz.row(axis).array() == lo[axis]).all() || (xyz.row(axis).array() == hi[axis]).all();
+            within &= xyz.row(axis).minCoeff() >= lo[axis] && xyz.row(axis).maxCoeff() <= hi[axis];
         }
-        else
-            CHECK_THROWS(Payload::EncodeSolid(cell));
+        if (within && on)
+            cell.faces.wall |= O::MaterialFaces::Bit(f);
     }
 }
 
@@ -116,19 +123,22 @@ static std::vector<O::MaterialCell> SquareCollar(uint32_t body, int x0, int x1, 
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x)
         {
-            const auto role = x >= sx0 && x < sx1 && y >= sy0 && y < sy1 ? O::MaterialRole::Solid : O::MaterialRole::Foreground;
+            if (x >= sx0 && x < sx1 && y >= sy0 && y < sy1)
+                continue;
             const double h = 1. / resolution;
             const G::tPoint a{x * h, y * h, 0}, b{(x + 1) * h, y * h, 0};
             const G::tPoint c{(x + 1) * h, (y + 1) * h, 0}, d{x * h, (y + 1) * h, 0};
-            result.push_back(Triangle(body, DNDS::index(result.size()), role, a, b, c));
-            result.push_back(Triangle(body, DNDS::index(result.size()), role, a, c, d));
+            result.push_back(Triangle(body, DNDS::index(result.size()), a, b, c));
+            result.push_back(Triangle(body, DNDS::index(result.size()), a, c, d));
+            for (size_t i = result.size() - 2; i < result.size(); ++i)
+                MarkWall(result[i], {sx0 * h, sy0 * h, 0}, {sx1 * h, sy1 * h, 0});
         }
     return result;
 }
 
 static int Owner(const O::MaterialCell &cell, bool scattered)
 {
-    return scattered ? int((cell.persistentId + 3 * cell.body) % mpi.size) : (cell.role == O::MaterialRole::Solid ? mpi.size - 1 : int(cell.body % uint32_t(mpi.size)));
+    return scattered ? int((cell.persistentId + 3 * cell.body) % mpi.size) : int(cell.body % uint32_t(mpi.size));
 }
 
 static std::vector<O::MaterialCell> Owned(const std::vector<O::MaterialCell> &oracle, bool scattered)
@@ -173,6 +183,125 @@ static std::vector<int> GlobalBGActivity(const O::Assembly<2> &assembly, unsigne
     }
     DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{result.data(), result.size()}, mpi.comm);
     return result;
+}
+
+TEST_CASE("Compact overlay matches both directions of an independent adaptive leaf enumeration")
+{
+    using Id = DNDS::index;
+    using Key = D::DyadicNodeKey<2>;
+    using Pair = std::pair<uint64_t, Id>;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    // Represent the independent oracle in integer multiples of 1/256.
+    // One level-two box splits into four. The padding includes exact ties.
+    std::vector<Key> leaves;
+    for (unsigned y = 0; y < 256; y += 64)
+        for (unsigned x = 0; x < 256; x += 64)
+        {
+            const unsigned size = x == 64 && y == 64 ? 32 : 64;
+            for (unsigned v = y; v < y + 64; v += size)
+                for (unsigned u = x; u < x + 64; u += size)
+                {
+                    Key key;
+                    key.anchor = {u, v};
+                    key.level = size == 32 ? 3 : 2;
+                    leaves.push_back(key);
+                }
+        }
+    const auto complete = SquareCollar(0, 1, 3, 1, 3, 0, 0, 0, 0, 4);
+    const O::RootGeometry<2> world({}, 8);
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 2, order);
+        std::vector<uint8_t> flags(size_t(tree.OwnedCount()));
+        for (Id i = 0; i < tree.OwnedCount(); ++i)
+            flags[size_t(i)] = tree.OwnedNode(i).anchor == std::array<uint32_t, 2>{64, 64};
+        tree = tree.RefineOwned(flags);
+        for (bool scattered : {false, true})
+        {
+            auto owned = Owned(complete, scattered);
+            if (scattered)
+                std::reverse(owned.begin(), owned.end());
+            const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, owned, {.125}, 1, {}, {}, {}, 1);
+            std::set<Pair> expected, reverse, actual, back;
+            std::set<Id> imports;
+            for (const auto &key : leaves)
+            {
+                const uint64_t code = tree.Codec().Interval(key).begin;
+                const auto consumer = tree.Directory().Owner(code);
+                const int size = 256 >> key.level;
+                for (const auto &cell : complete)
+                {
+                    const Id id = cell.persistentId;
+                    const int x = (1 + (id / 2) % 2) * 64, y = (1 + id / 4) * 64;
+                    const int u = int(key.anchor[0]), v = int(key.anchor[1]);
+                    if (x - 32 > u + size || x + 96 < u || y - 32 > v + size || y + 96 < v)
+                        continue;
+                    const auto producer = Owner(cell, scattered);
+                    if (consumer == mpi.rank)
+                    {
+                        expected.emplace(code, id);
+                        if (consumer != producer)
+                            imports.insert(id);
+                    }
+                    if (producer == mpi.rank)
+                        reverse.emplace(code, id);
+                }
+            }
+            overlay.VisitSupport([&](Id leaf, Id h)
+                                 {
+                const auto code = tree.Codec().Interval(tree.OwnedNode(leaf)).begin;
+                const auto cell = overlay.Cell(h);
+                CHECK(actual.emplace(code, cell.persistentId).second);
+                CHECK(overlay.Owner(h) == Owner(cell, scattered));
+                CHECK((size_t(h) < owned.size()) == (overlay.Owner(h) == mpi.rank));
+                CHECK(cell.nodalError == complete.at(size_t(cell.persistentId)).nodalError);
+                CHECK(cell.distance == complete.at(size_t(cell.persistentId)).distance); });
+            for (size_t row = 0; row < owned.size(); ++row)
+                overlay.VisitOwnedHits(row, world, [&](const auto &hit)
+                                       {
+                    const auto code = tree.Codec().Interval(hit.key).begin;
+                    CHECK(tree.Directory().Owner(code) == hit.owner);
+                    CHECK(back.emplace(code, owned[row].persistentId).second); });
+            CHECK(actual == expected);
+            CHECK(back == reverse);
+            const auto &count = overlay.Counters();
+            CHECK(count.remoteGeometryReceivedRows == imports.size());
+            CHECK(count.routeRequestRows == imports.size());
+            CHECK(count.servedIncidences == expected.size());
+            CHECK(count.requestedIncidences == reverse.size());
+            CHECK(count.peakPendingRows <= 1);
+            CHECK(count.peakReceivedRows <= 1);
+            const auto assembly = O::Assembly<2>::Prepare(overlay, {{0}, 0, 0, 6});
+            auto active = assembly.ReadForegroundActive();
+            for (size_t row = 0; row < owned.size(); ++row)
+                CHECK(active.View()(row, 0) == 1);
+            for (Id row = 0; row < tree.OwnedCount(); ++row)
+            {
+                const auto &stack = assembly.DistanceStack().at(size_t(row));
+                REQUIRE(stack.size() == 1);
+                const auto key = tree.OwnedNode(row);
+                for (unsigned j = 0; j < 4; ++j)
+                {
+                    const int x = int(key.anchor[0]) + (j & 1 ? 256 >> key.level : 0);
+                    const int y = int(key.anchor[1]) + (j & 2 ? 256 >> key.level : 0);
+                    const auto &sample = stack.front().samples[j];
+                    if (x < 64 || x > 192 || y < 64 || y > 192)
+                    {
+                        CHECK(sample.tag == O::DistanceTag::Exterior);
+                        continue;
+                    }
+                    // Lower persistent ID wins both diagonal and intercell ties.
+                    const int column = x > 128, line = y > 128;
+                    const Id id = 4 * line + 2 * column + (y - line * 64 > x - column * 64);
+                    CHECK(sample.donorId == id);
+                    CHECK(sample.tag == O::DistanceTag::Finite);
+                    CHECK(sample.nominal == x / 256.);
+                    CHECK(sample.value.lower == doctest::Approx(x / 256. - .046875));
+                    CHECK(sample.value.upper == doctest::Approx(x / 256. + .046875));
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("Competition requires a strict physical win over every reachable rival")
@@ -260,11 +389,11 @@ TEST_CASE("Competition suppression prevents foreign-only takeover across FG migr
         O::HandoffSettings observe;
         observe.mode = Mode::Observe;
         CHECK_NOTHROW(O::HandoffDetail::ValidateIdentities(ctx, old.Owned()));
-        auto duplicate = old.Owned();
+        std::vector<O::MaterialCell> duplicate(old.Owned().begin(), old.Owned().end());
         if (mpi.rank == mpi.size - 1)
             duplicate.push_back(material.front());
         CHECK_THROWS(O::HandoffDetail::ValidateIdentities(ctx, duplicate));
-        auto changed = next.Owned();
+        std::vector<O::MaterialCell> changed(next.Owned().begin(), next.Owned().end());
         for (auto &cell : changed)
             if (cell.body == 0 && cell.persistentId == 0)
                 cell.persistentId = INT64_MAX;
@@ -330,7 +459,7 @@ TEST_CASE("Competition defers the whole FG gain for one unsupported site away fr
 {
     const auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 4, D::SfcOrdering::Hilbert);
-    const auto tri = Triangle(0, 10, O::MaterialRole::Foreground, {.125, .125, 0}, {.875, .125, 0}, {.125, .875, 0});
+    const auto tri = Triangle(0, 10, {.125, .125, 0}, {.875, .125, 0}, {.125, .875, 0});
     const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned({tri}, false), {0}, 1);
     const auto rows = overlay.Owned().size();
     const auto uniform = [](size_t n, uint8_t value)
@@ -461,7 +590,7 @@ TEST_CASE("Physical gap labels and FG masks do not depend on logical tree addres
             auto context = R::CommunicationContext::Duplicate(mpi.comm);
             const auto tree = D::DistributedDyadicTree<2>::Uniform(context, height, 3, order);
             const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {0, 0}, 1);
-            const auto assembly = O::Assembly<2>::Prepare(overlay, {{0, 0}, 0, 1. / 32, 4096, O::ForegroundPolicy::Staircase});
+            const auto assembly = O::Assembly<2>::Prepare(overlay, {{0, 0}, 0, 1. / 32, 6, O::ForegroundPolicy::Staircase});
             const auto base = assembly.ReadBasePermission(), permission = assembly.ReadPermission();
             for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
             {
@@ -492,16 +621,33 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
     {
         auto context = R::CommunicationContext::Duplicate(mpi.comm);
         const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
-        const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096, O::ForegroundPolicy::Staircase};
+        const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 6, O::ForegroundPolicy::Staircase};
         const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {margins.SupportRadius(0)}, 1);
-        std::map<std::pair<int, DNDS::index>, const O::MaterialCell *> uniqueGeometry;
-        for (const auto &support : overlay.Support())
+        std::map<std::pair<int, DNDS::index>, DNDS::index> uniqueGeometry;
+        overlay.VisitSupport([&](DNDS::index leaf, DNDS::index h)
+                             {
+            const auto key = std::make_pair(overlay.Owner(h), overlay.OwnerRow(h));
+            CHECK(uniqueGeometry.emplace(key, h).first->second == h);
+            CHECK(overlay.Cell(h).persistentId == key.second);
+            if (key.first == mpi.rank) CHECK(h == key.second);
+            CHECK(leaf >= 0); });
+        const auto &stats = overlay.Counters();
+        CHECK(stats.routeRequestRows == stats.remoteGeometryReceivedRows);
+        CHECK(stats.boundsBytes == overlay.HandleCount() * sizeof(DNDS::Geom::ElementsGeometry::QueryBox));
+        CHECK(stats.incidenceBytes == (size_t(tree.OwnedCount()) + 1) * sizeof(size_t) +
+                                          stats.servedIncidences * sizeof(DNDS::index));
+        CHECK(stats.TableBytes() == stats.boundsBytes + stats.incidenceBytes + stats.importedBytes + stats.reverseBytes);
+        // Credit limits split the source across batches. Exhaustion on
+        // just the largest rank must reject coherently and permit retry.
+        const uint64_t peak = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(stats.TableBytes(), mpi.comm);
+        auto capped = [&](uint64_t bytes)
         {
-            const auto [found, inserted] = uniqueGeometry.emplace(std::make_pair(support.sourceRank, support.sourceRow), &support.material);
-            CHECK(found->second == &support.material);
-            REQUIRE(support.geometryRow >= 0);
-            CHECK(&support.material == &overlay.SupportGeometry().at(size_t(support.geometryRow)));
-        }
+            return O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {margins.SupportRadius(0)},
+                                               1, {}, {}, {}, 3, bytes);
+        };
+        CHECK_THROWS(capped(peak - 1));
+        CHECK(capped(peak).Counters().TableBytes() == stats.TableBytes());
+        CHECK(overlay.HandleCount() == overlay.Owned().size() + overlay.Counters().remoteGeometryReceivedRows);
         CHECK(uniqueGeometry.size() == overlay.Counters().uniqueSupportGeometry);
         CHECK(Sum(uint64_t(uniqueGeometry.size())) < Sum(overlay.Counters().servedIncidences));
         if (mpi.size > 1)
@@ -509,7 +655,7 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
         const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
         const auto fg = GlobalFixtureActivity(assembly, oracle, false);
         for (size_t row = 0; row < oracle.size(); ++row)
-            CHECK(fg[row] == int(oracle[row].role == O::MaterialRole::Foreground));
+            CHECK(fg[row] == 1);
         const auto bg = GlobalBGActivity(assembly, 4);
         for (unsigned y = 0; y < 16; ++y)
             for (unsigned x = 0; x < 16; ++x)
@@ -523,11 +669,11 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
         const auto wideAssembly = O::Assembly<2>::Prepare(wideOverlay, margins, {}, &assembly);
         CHECK(wideAssembly.Counters().gapLayoutReused);
         CHECK(Sum(wideAssembly.Counters().reusedCornerSamples) > 0);
-        CHECK(Sum(wideAssembly.Counters().activeSentBytes) == Sum(wideOverlay.Counters().remoteGeometrySentRows));
+        CHECK(Sum(wideAssembly.Counters().activeSentBytes) == 4 * Sum(wideOverlay.Counters().remoteGeometrySentRows));
         auto changedGap = margins;
         changedGap.clearance *= 2;
         CHECK_FALSE(O::Assembly<2>::Prepare(wideOverlay, changedGap, {}, &wideAssembly).Counters().gapLayoutReused);
-        CHECK(Sum(wideAssembly.Counters().coverBoxRejects) > 0);
+        CHECK(Sum(wideAssembly.Counters().frontierRejects) > 0);
         CHECK(GlobalFixtureActivity(wideAssembly, oracle, false) == fg);
         CHECK(GlobalBGActivity(wideAssembly, 4) == bg);
         CHECK(Sum(assembly.Counters().gapErasedLeaves) == 0);
@@ -549,13 +695,13 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
 
 TEST_CASE("BG minimum active lifetime follows committed geometric leaves and never delays exposure")
 {
-    O::AssemblyMargins margins{{0}, 0, 0, 4096};
+    O::AssemblyMargins margins{{0}, 0, 0, 6};
     CHECK(margins.foregroundPolicy == O::ForegroundPolicy::SharedQ1Boundary);
     CHECK(margins.backgroundMinActiveIntervals == 0);
     margins.backgroundMinActiveIntervals = 2;
     auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
     auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 5, 2, D::SfcOrdering::Hilbert);
-    const auto material = Owned(SquareCollar(0, 0, 4, 0, 4, 0, 2, 0, 4, 4), true);
+    const auto material = Owned(SquareCollar(0, 0, 4, 0, 4, 1, 3, 1, 3, 4), true);
     auto assemble = [&](const auto &bg, bool present, const O::Assembly<2> *previous)
     {
         return O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(bg, {},
@@ -572,17 +718,18 @@ TEST_CASE("BG minimum active lifetime follows committed geometric leaves and nev
     cuts.back() = tree.Topology().RootEnd();
     const auto moved = tree.Repartition(cuts);
     const auto held = assemble(moved, true, &exposed);
-    CHECK(Sum(held.Counters().heldActiveBackground) == 8);
-    CHECK(Sum(held.Counters().activeBackground) == 8); // left half is certified solid
+    CHECK(Sum(held.Counters().heldActiveBackground) == 12);
+    CHECK(Sum(held.Counters().activeBackground) == 12); // central four leaves are certified solid
     for (DNDS::index i = 0; i < moved.OwnedCount(); ++i)
     {
         CHECK(held.ReadGeometricWitness().View()(i, 0) == 0);
-        const auto active = moved.OwnedNode(i).anchor[0] >= 16;
+        const auto anchor = moved.OwnedNode(i).anchor;
+        const bool active = anchor[0] < 8 || anchor[0] >= 24 || anchor[1] < 8 || anchor[1] >= 24;
         CHECK(held.ReadHoleWitness().View()(i, 0) == (active ? -1 : 0));
         CHECK(held.ReadBackgroundAge().View()(i, 0) == (active ? 2 : 0));
     }
     const auto retry = assemble(moved, true, &exposed);
-    CHECK(Sum(retry.Counters().heldActiveBackground) == 8);
+    CHECK(Sum(retry.Counters().heldActiveBackground) == 12);
     const auto mature = assemble(moved, true, &held);
     CHECK(Sum(mature.Counters().activeBackground) == 0);
     margins.backgroundMinActiveIntervals = 4;
@@ -595,7 +742,7 @@ TEST_CASE("BG minimum active lifetime follows committed geometric leaves and nev
         CHECK_THROWS(next.ReadPermission());
         CHECK(next.Counters().gapPairs == 0);
         CHECK(next.Counters().gapSentBytes == 0);
-        CHECK(Sum(next.Counters().heldActiveBackground) == (step < 4 ? 8 : 0));
+        CHECK(Sum(next.Counters().heldActiveBackground) == (step < 4 ? 12 : 0));
         prior = next;
     }
     const auto lost = assemble(moved, false, &prior);
@@ -615,7 +762,7 @@ TEST_CASE("BG minimum active lifetime follows committed geometric leaves and nev
         refine[size_t(row)] = moved.OwnedNode(row).anchor[0] == 24 && moved.OwnedNode(row).anchor[1] == 24;
     const auto split = moved.RefineOwned(refine);
     const auto adapted = assemble(split, true, &exposed);
-    CHECK(Sum(adapted.Counters().activeBackground) == 7); // four new child keys start with geometric holes
+    CHECK(Sum(adapted.Counters().activeBackground) == 11); // four new child keys start with geometric holes
     for (DNDS::index row = 0; row < split.OwnedCount(); ++row)
         if (split.OwnedNode(row).level == 3)
             CHECK(adapted.ReadBackgroundActive().View()(row, 0) == 0);
@@ -630,14 +777,14 @@ TEST_CASE("Distance samples retain exact nonunit BG coordinates through FG inter
     C::CartesianRoot<2> root;
     root.side = .1;
     root.origin = {.3, .3};
-    auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.3125, .3125, 0}, {.375, .3125, 0}, {.3125, .375, 0});
+    auto cell = Triangle(0, 0, {.3125, .3125, 0}, {.375, .3125, 0}, {.3125, .375, 0});
     cell.nodalError.fill(0);
     cell.interpolationError = 0;
     for (int node = 0; node < 3; ++node)
         cell.distance[size_t(node)] = cell.coordinates[size_t(3 * node)];
     const std::vector<O::MaterialCell> owned = mpi.rank == 0 ? std::vector<O::MaterialCell>{cell} : std::vector<O::MaterialCell>{};
     const auto overlay = O::SpatialOverlay<2>::Build(tree, root, owned, {0}, 1);
-    const auto assembly = O::Assembly<2>::Prepare(overlay, {{0}, 0, 0, 4096});
+    const auto assembly = O::Assembly<2>::Prepare(overlay, {{0}, 0, 0, 6});
     const O::RootGeometry<2> world(root, tree.Topology().Height());
     CHECK_FALSE(world.IsUnitFrame());
     uint64_t finite = 0, distinguished = 0;
@@ -697,6 +844,7 @@ TEST_CASE("Mixed planar Quad4 and Tri3 collars retain exact distributed BG cover
             quad.coordinates[size_t(9 + axis)] = triangles[pair + 1].coordinates[size_t(6 + axis)];
         quad.distance[3] = triangles[pair + 1].distance[2];
         quad.nodalError[3] = triangles[pair + 1].nodalError[2];
+        MarkWall(quad, {.375, .375, 0}, {.625, .625, 0});
         mixed.push_back(quad);
     }
     for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
@@ -704,12 +852,12 @@ TEST_CASE("Mixed planar Quad4 and Tri3 collars retain exact distributed BG cover
         {
             const auto context = R::CommunicationContext::Duplicate(mpi.comm);
             const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
-            const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+            const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 6};
             const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(mixed, scattered), {margins.SupportRadius(0)}, 1);
             const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
             const auto foreground = GlobalFixtureActivity(assembly, mixed, scattered);
             for (size_t row = 0; row < mixed.size(); ++row)
-                CHECK(foreground[row] == int(mixed[row].role == O::MaterialRole::Foreground));
+                CHECK(foreground[row] == 1);
             const auto background = GlobalBGActivity(assembly, 4);
             for (unsigned y = 0; y < 16; ++y)
                 for (unsigned x = 0; x < 16; ++x)
@@ -740,7 +888,7 @@ TEST_CASE("Near-contact assembly is partition independent with a simultaneous BG
         const auto other = SquareCollar(1, 6, 14, 4, 12, 8, 12, 6, 10, 16);
         oracle.insert(oracle.end(), other.begin(), other.end());
         std::vector<int> referenceFG, referenceBG;
-        const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 128, 4096, policy};
+        const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 128, 6, policy};
         for (bool scattered : {false, true})
         {
             auto context = R::CommunicationContext::Duplicate(mpi.comm);
@@ -768,13 +916,21 @@ TEST_CASE("Near-contact assembly is partition independent with a simultaneous BG
             for (size_t a = 0; a < oracle.size(); ++a)
                 if (fg[a])
                     for (size_t b = 0; b < oracle.size(); ++b)
-                        if (oracle[a].body != oracle[b].body && (fg[b] || oracle[b].role == O::MaterialRole::Solid))
+                        if (oracle[a].body != oracle[b].body && fg[b])
                         {
                             const auto aa = O::RootGeometry<2>::Expand(oracle[a].Geometry().Bounds(), margins.displacement[oracle[a].body]);
                             const auto bb = O::RootGeometry<2>::Expand(oracle[b].Geometry().Bounds(), margins.displacement[oracle[b].body]);
                             const double gap = std::max({aa.lower[0] - bb.upper[0], bb.lower[0] - aa.upper[0], aa.lower[1] - bb.upper[1], bb.lower[1] - aa.upper[1]});
-                            CHECK(gap > (fg[b] ? margins.clearance : 0));
+                            CHECK(gap > margins.clearance);
                         }
+            for (size_t a = 0; a < oracle.size(); ++a)
+                if (fg[a])
+                {
+                    const auto aa = O::RootGeometry<2>::Expand(oracle[a].Geometry().Bounds(), 2. / 256);
+                    const double left = oracle[a].body ? .25 : .5;
+                    CHECK((aa.upper[0] < left || aa.lower[0] > left + .25 ||
+                           aa.upper[1] < .375 || aa.lower[1] > .625));
+                }
             // Sample three admitted translations with the exact same masks. Solid
             // points are excluded by the represented translated solid, not by phi.
             for (int phase : {-1, 0, 1})
@@ -782,15 +938,18 @@ TEST_CASE("Near-contact assembly is partition independent with a simultaneous BG
                     for (int x = 1; x < 64; ++x)
                     {
                         const G::tPoint point{double(x) / 64, double(y) / 64, 0};
-                        bool solid = false, foreground = false;
+                        const double delta = phase / 256.;
+                        const bool solid = point[1] >= .375 && point[1] <= .625 &&
+                                           ((point[0] >= .25 + delta && point[0] <= .5 + delta) ||
+                                            (point[0] >= .5 - delta && point[0] <= .75 - delta));
+                        bool foreground = false;
                         for (size_t row = 0; row < oracle.size(); ++row)
                         {
-                            if (oracle[row].role != O::MaterialRole::Solid && !fg[row])
+                            if (!fg[row])
                                 continue;
                             const G::tPoint translation{(oracle[row].body ? -1 : 1) * phase / 256., 0, 0};
                             if (ContainsTranslated(oracle[row], point, translation))
                             {
-                                solid |= oracle[row].role == O::MaterialRole::Solid;
                                 foreground |= fg[row] != 0;
                             }
                         }
@@ -825,7 +984,7 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
         if (cell.persistentId % mpi.size == mpi.rank)
             owned.push_back(cell);
     } while (std::next_permutation(permutation.begin(), permutation.end()));
-    const O::AssemblyMargins margins{{1. / 256}, 1. / 256, 1. / 128, 4096, O::ForegroundPolicy::Staircase};
+    const O::AssemblyMargins margins{{1. / 256}, 1. / 256, 1. / 128, 6, O::ForegroundPolicy::Staircase};
     const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.SupportRadius(0)}, 3);
     const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
     CHECK(Sum(assembly.Counters().activeForeground) == 6);
@@ -1049,7 +1208,8 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
                 O::MaterialCell cell;
                 cell.persistentId = DNDS::index(oracle.size());
                 cell.type = G::Elem::Hex8;
-                cell.role = (x >= 3 && x < 5 && y >= 3 && y < 5 && z >= 3 && z < 5) ? O::MaterialRole::Solid : O::MaterialRole::Foreground;
+                if (x >= 3 && x < 5 && y >= 3 && y < 5 && z >= 3 && z < 5)
+                    continue;
                 Eigen::Map<G::tSmallCoords> nodes(cell.coordinates.data(), 3, 8);
                 const auto standard = G::Elem::GetStandardCoord(cell.type);
                 for (int node = 0; node < 8; ++node)
@@ -1060,6 +1220,7 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
                     cell.nodalError[node] = 1. / 1024;
                 }
                 cell.interpolationError = 1. / 512;
+                MarkWall(cell, {.375, .375, .375}, {.625, .625, .625}, true);
                 oracle.push_back(cell);
             }
     for (auto ordering : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
@@ -1067,7 +1228,7 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
         {
             auto context = R::CommunicationContext::Duplicate(mpi.comm);
             const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 20, 3, ordering);
-            const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+            const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 6};
             G::ElementsGeometry::P1VolumePreparationSettings geometry;
             geometry.faces.maximumDeviation = 1. / 1024;
             const auto owned = Owned(oracle, scattered);
@@ -1075,19 +1236,13 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
             const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
             CHECK(Sum(assembly.Counters().activeForeground) == 56);
             CHECK(Sum(assembly.Counters().activeBackground) == 504);
-            CHECK(Sum(assembly.Counters().preparedVolumes) > 0);
-            CHECK(Sum(assembly.Counters().patchCoverQueries) > 0);
-            if (ordering == D::SfcOrdering::Morton && !scattered)
-            {
-                auto limited = margins;
-                limited.coverPieceLimit = 1;
-                const auto noCover = O::Assembly<3>::Prepare(overlay, limited);
-                CHECK(Sum(noCover.Counters().activeForeground) == 56);
-                CHECK(Sum(noCover.Counters().activeBackground) == 512);
-            }
+            CHECK(Sum(assembly.Counters().preparedMapped) > 0);
+            CHECK(Sum(assembly.Counters().surface.wallFaces) == 24);
+            CHECK(Sum(assembly.Counters().selectedFaces) == 96);
+            CHECK(Sum(assembly.Counters().residualFaceTests) > 0);
             const auto foreground = assembly.ReadForegroundActive(), background = assembly.ReadBackgroundActive();
             for (size_t row = 0; row < owned.size(); ++row)
-                CHECK(bool(foreground.View()(row, 0)) == (owned[row].role == O::MaterialRole::Foreground));
+                CHECK(bool(foreground.View()(row, 0)));
             O::BodyMotion motion;
             motion.referenceRadius = .5;
             motion.path.center = {.5, .5, .5};
@@ -1128,7 +1283,9 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
             auto capped = geometry;
             capped.maximumBoundaryTriangles = 4;
             const auto incomplete = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.SupportRadius(0)}, 2, {}, capped);
-            CHECK_THROWS(O::Assembly<3>::Prepare(incomplete, margins));
+            // Original mapped faces are independent of an obsolete volume tessellation budget.
+            const auto same = O::Assembly<3>::Prepare(incomplete, margins);
+            CHECK(Sum(same.Counters().activeBackground) == 504);
             CHECK(Sum(assembly.Counters().activeBackground) == 504);
         }
 }
@@ -1145,8 +1302,8 @@ TEST_CASE("Fitted setup rejects asymmetric metadata beyond the first body and pe
     lengths.Append(std::string(last ? "bc" : "c"));
     CHECK_THROWS(lengths.Agree(context));
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 3, D::SfcOrdering::Morton);
-    const auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
-    const O::AssemblyMargins margins{{1. / 128, 1. / 128}, 1. / 256, 1. / 64, 4096};
+    const auto cell = Triangle(0, 0, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
+    const O::AssemblyMargins margins{{1. / 128, 1. / 128}, 1. / 256, 1. / 64, 6};
     const std::vector<DNDS::real> pads{margins.SupportRadius(0), margins.SupportRadius(1)};
     auto different = pads;
     if (last)
@@ -1174,10 +1331,10 @@ TEST_CASE("Fitted setup rejects asymmetric metadata beyond the first body and pe
 
 TEST_CASE("Motion admission falls back to exact vertices when a box protrudes beyond the ball")
 {
-    const auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
+    const auto cell = Triangle(0, 0, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
     auto context = R::CommunicationContext::Duplicate(mpi.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 3, D::SfcOrdering::Morton);
-    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 6};
     const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned({cell}, true), {margins.SupportRadius(0)}, 1);
     const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
     O::BodyMotion body;
@@ -1195,7 +1352,7 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
     const auto oracle = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
     auto context = R::CommunicationContext::Duplicate(mpi.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, D::SfcOrdering::Hilbert);
-    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 6};
     const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {margins.SupportRadius(0)}, 7);
     const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
     O::BodyMotion body;
@@ -1215,18 +1372,14 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
     for (double lambda : {0., .25, .5, .75, 1.})
     {
         const auto poses = interval.Poses(lambda);
-        O::MaterialBounds vertices(poses);
         for (size_t row = 0; row < overlay.Owned().size(); ++row)
         {
             const auto enclosure = interval.CellBounds(row, lambda);
-            const auto cached = vertices.Bounds(overlay.Owned()[row]);
-            CHECK((cached.lower.array() == enclosure.lower.array()).all());
-            CHECK((cached.upper.array() == enclosure.upper.array()).all());
             const auto &cell = overlay.Owned()[row];
             const auto prepared = G::ElementsGeometry::PreparedSimplex::Prepare({cell.Geometry(), poses.at(cell.body)}, preparedVertices);
             CHECK(prepared.Bounds().lower == enclosure.lower);
             CHECK(prepared.Bounds().upper == enclosure.upper);
-            const auto guard = O::RootGeometry<2>::Expand(overlay.Owned()[row].Geometry().Bounds(), margins.displacement[0]);
+            const auto guard = O::RootGeometry<2>::Expand(cell.Geometry().Bounds(), margins.displacement[0]);
             CHECK((guard.lower.array() <= enclosure.lower.array()).all());
             CHECK((guard.upper.array() >= enclosure.upper.array()).all());
         }
@@ -1236,9 +1389,10 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
             if (!oldBG[row] && row % 7 == 0)
             {
                 const G::tPoint point{(double(row % 16) + .5) / 16, (double(row / 16) + .5) / 16, 0};
-                bool covered = false;
+                const auto reference = poses[0].Inverse(G::ElementsGeometry::GeometryPoint::FromCoordinates(point));
+                bool covered = reference.InBox({{.375, .375, 0}, {.625, .625, 0}});
                 for (size_t source = 0; source < oracle.size(); ++source)
-                    if (oldFG[source] || oracle[source].role == O::MaterialRole::Solid)
+                    if (oldFG[source])
                         covered |= body.path.PointCell(oracle[source].Geometry(), point, lambda).Contained();
                 CHECK(covered);
             }
@@ -1268,7 +1422,7 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
     const auto material = SquareCollar(0, 1, 5, 2, 6, 2, 4, 3, 5, 8);
     auto context = R::CommunicationContext::Duplicate(mpi.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, D::SfcOrdering::Morton);
-    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 6};
     Q::RigidCayleyPath initial;
     initial.dimension = 2;
     initial.center = {.5, .5, 0};
@@ -1304,7 +1458,8 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
     for (size_t row = 0; row < overlay.Owned().size(); ++row)
     {
         CHECK(overlay.Owned()[row].coordinates == next.Overlay().Owned()[row].coordinates);
-        const auto end = interval.CellBounds(row, 1), start = next.Overlay().Geometry(next.Overlay().Owned()[row]).Bounds();
+        const auto realCell = next.Overlay().Owned()[row];
+        const auto end = interval.CellBounds(row, 1), start = next.Overlay().Geometry(realCell).Bounds();
         CHECK(end.lower == start.lower);
         CHECK(end.upper == start.upper);
     }
@@ -1651,6 +1806,329 @@ TEST_CASE("Shared piecewise Q1 preserves actual corners and encloses adaptive co
         CheckSharedTrace<2>(order);
         CheckSharedTrace<3>(order);
     }
+}
+
+TEST_CASE("Mixed prism and brick shell has the same relative boundary as its reflected full shell")
+{
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using E = G::ElementsGeometry::GeometryPoint;
+    using Overlay = O::SpatialOverlay<3>;
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 10, 3, D::SfcOrdering::Hilbert);
+    const O::RootGeometry<3> world({}, tree.Topology().Height());
+    for (bool half : {true, false})
+    {
+        std::vector<O::MaterialCell> material;
+        const int z0 = half ? 0 : 4;
+        for (int z = half ? 0 : -2; z < 2; ++z)
+            for (int y = 2; y < 6; ++y)
+                for (int x = 2; x < 6; ++x)
+                {
+                    const bool center = x >= 3 && x < 5 && y >= 3 && y < 5;
+                    if (center && z >= -1 && z < 1)
+                        continue;
+                    const bool split = (x == 3 && y == 3) || (x == 2 && y == 4);
+                    for (int part = 0; part <= int(split); ++part)
+                    {
+                        auto &c = material.emplace_back();
+                        c.persistentId = DNDS::index(material.size() - 1);
+                        c.type = split ? G::Elem::Prism6 : G::Elem::Hex8;
+                        const int count = split ? 3 : 4;
+                        const int first[] = {0, 1, 2, 3}, second[] = {0, 2, 3};
+                        for (int j = 0; j < 2 * count; ++j)
+                        {
+                            const int slot = part ? second[j % count] : first[j % count];
+                            c.coordinates[3 * j] = (x + (slot == 1 || slot == 2)) / 8.;
+                            c.coordinates[3 * j + 1] = (y + (slot >= 2)) / 8.;
+                            c.coordinates[3 * j + 2] = (z0 + z + (j >= count)) / 8.;
+                        }
+                        MarkWall(c, {.375, .375, (z0 - 1) / 8.}, {.625, .625, (z0 + 1) / 8.});
+                        for (int f = 0; f < G::Elem::Element{c.type}.GetNumFaces(); ++f)
+                        {
+                            const auto face = c.Face(f);
+                            const auto nodes = face.Geometry().Coordinates();
+                            const auto bit = O::MaterialFaces::Bit(f);
+                            if (half && nodes.row(2).isZero(0))
+                                c.faces.symmetry |= bit;
+                            else if ((nodes.row(0).array() == .25).all() || (nodes.row(0).array() == .75).all() ||
+                                     (nodes.row(1).array() == .25).all() || (nodes.row(1).array() == .75).all() ||
+                                     (nodes.row(2).array() == (z0 + 2) / 8.).all() || (nodes.row(2).array() == (z0 - 2) / 8.).all())
+                                c.faces.exterior |= bit;
+                        }
+                    }
+                }
+        const O::FittedSymmetry seam = half ? O::FittedSymmetry{4, 4, 0} : O::FittedSymmetry{};
+        const auto owned = Owned(material, true);
+        const auto overlay = Overlay::Build(tree, {}, owned, {0}, 1, {}, {}, {seam}, 1);
+        O::AssemblyMargins margins{{0}};
+        margins.buildErodedPermission = false;
+        margins.retainUncontestedTrace = false;
+        const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
+        const auto &surface = assembly.Regions();
+        CHECK(Sum(assembly.Counters().activeForeground) == material.size());
+        CHECK(Sum(surface.Counters().wallFaces) == (half ? 13 : 26));
+        CHECK(Sum(assembly.Counters().selectedFaces) == (half ? 50 : 100));
+        CHECK(overlay.Counters().peakPendingRows <= 1);
+        CHECK(overlay.Counters().peakReceivedRows <= 1);
+        const auto bg = assembly.ReadBackgroundActive();
+        for (DNDS::index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+        {
+            const auto key = tree.OwnedNode(leaf);
+            const auto center = world.ExactSample(key, 8);
+            const auto x = center.Rounded();
+            const double z = x[2] - z0 / 8.;
+            const bool physical = std::abs(x[0] - .5) < .125 && std::abs(x[1] - .5) < .125 && std::abs(z) < .125;
+            const bool filled = std::abs(x[0] - .5) < .25 && std::abs(x[1] - .5) < .25 && std::abs(z) < .25;
+            CHECK(surface.ContainsSolid(leaf, center, overlay.Poses()) == physical);
+            CHECK(!bg.View()(leaf, 0) == filled);
+            if (physical)
+                CHECK(surface.ContainsSolid(leaf, E::FromCoordinates({x[0], x[1], z0 / 8.}), overlay.Poses()));
+        }
+        if (half)
+        {
+            // Perturb every incident copy of a seam vertex, including
+            // the duplicated vertices of adjacent prism and brick rows.
+            auto perturbed = owned;
+            constexpr double drift = 0x1p-36;
+            for (auto &c : perturbed)
+                for (int n = 0; n < G::Elem::Element{c.type}.GetNumNodes(); ++n)
+                    if (c.coordinates[3 * n + 2] == 0)
+                        c.coordinates[3 * n + 2] = drift;
+            const auto logical = Overlay::Build(tree, {}, perturbed, {0}, 6, {}, {}, {{4, 4, 2 * drift}});
+            const auto repaired = O::Assembly<3>::Prepare(logical, margins);
+            const auto snapped = repaired.ReadBackgroundActive();
+            CHECK(Sum(repaired.Counters().selectedFaces) == 50);
+            CHECK(Sum(uint64_t(repaired.Regions().Counters().seamError > 0)) > 0);
+            for (DNDS::index i = 0; i < tree.OwnedCount(); ++i)
+                CHECK(bg.View()(i, 0) == snapped.View()(i, 0));
+            for (size_t row = 0; row < perturbed.size(); ++row)
+                CHECK(logical.Cell(row).coordinates == perturbed[row].coordinates);
+            CHECK_THROWS(O::Assembly<3>::Prepare(Overlay::Build(tree, {}, perturbed, {0}, 7, {}, {}, {seam}), margins));
+            CHECK_THROWS(O::FittedSurface<3>::Build(overlay, {.001}, 0, 6));
+            if (mpi.size > 1)
+                CHECK_THROWS(O::FittedSurface<3>::Build(overlay, {0}, 0, mpi.rank ? 6 : 5));
+            // An undeclared seam, a seam on the wrong plane and an open
+            // interior edge must all fail without poisoning the next batch.
+            CHECK_THROWS(O::Assembly<3>::Prepare(Overlay::Build(tree, {}, owned, {0}, 2), margins));
+            CHECK_THROWS(O::Assembly<3>::Prepare(Overlay::Build(tree, {}, owned, {0}, 3, {}, {}, {{5, 4, 0}}), margins));
+            auto broken = material;
+            auto wall = std::find_if(broken.begin(), broken.end(), [](const auto &c)
+                                     { return c.faces.wall != 0; });
+            REQUIRE(wall != broken.end());
+            wall->faces.wall = 0;
+            CHECK_THROWS(O::Assembly<3>::Prepare(Overlay::Build(tree, {}, Owned(broken, true), {0}, 4, {}, {}, {seam}), margins));
+            CHECK_NOTHROW(O::Assembly<3>::Prepare(overlay, margins));
+        }
+    }
+}
+
+TEST_CASE("All selected masks use a single boundary and inactive wall parents still exclude physical points")
+{
+    const auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 3, D::SfcOrdering::Morton);
+    std::vector<O::MaterialCell> cells;
+    std::vector<int> id(64, -1);
+    for (int y = 2; y < 5; ++y)
+        for (int x = 2; x < 5; ++x)
+        {
+            if (x == 3 && y == 3)
+                continue;
+            id[x + 8 * y] = int(cells.size());
+            auto &cell = cells.emplace_back();
+            cell.type = G::Elem::Quad4;
+            cell.persistentId = id[x + 8 * y];
+            cell.coordinates = {x / 8., y / 8., 0., (x + 1) / 8., y / 8., 0., (x + 1) / 8., (y + 1) / 8., 0., x / 8., (y + 1) / 8., 0.};
+            MarkWall(cell, {.375, .375, 0}, {.5, .5, 0});
+        }
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(cells, true), {0}, 1);
+    const auto surface = O::FittedSurface<2>::Build(overlay, {0}, 0, 6);
+    const auto membership = overlay.ReadLeafSupport();
+    const O::RootGeometry<2> world({}, 8);
+    for (unsigned mask = 0; mask < 256; ++mask)
+    {
+        if (mpi.size > 1 && mask != 255 && mask % 17 != 0)
+            continue;
+        const auto active = R::BuildArrayRows<uint8_t>(overlay.Owned().size(), [](size_t)
+                                                       { return 1; }, [&](size_t i, auto dst)
+                                                       { dst[0] = (mask >> overlay.Owned()[i].persistentId) & 1; }, 1);
+        O::SupportCounters cost;
+        const auto flags = O::SupportBoundary<2>::Publish(overlay, *surface, active, cost);
+        const auto read = flags.Read();
+        std::vector<O::SupportBoundary<2>::Candidate> cover;
+        for (DNDS::index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+        {
+            const auto key = tree.OwnedNode(leaf);
+            const int i = int(key.anchor[0] / 32 + key.anchor[1] / 32 * 8);
+            const bool solid = i == 27;
+            const bool expected = solid || (id[i] >= 0 && (mask & (1u << id[i])));
+            O::SupportBoundary<2>::Evaluate(overlay, *surface, world, leaf, membership.BorrowRow(size_t(leaf)),
+                                            read.View(), {0}, 6, cover, cost);
+            const bool covered = !cover.empty() && cover.front().witness && !cover.front().blocked;
+            CHECK(covered == expected);
+            if (!mask)
+                CHECK(surface->ContainsSolid(leaf, world.ExactSample(key, 4), overlay.Poses()) == solid);
+        }
+        if (!mask || mask == 255)
+            CHECK(Sum(cost.selectedFaces) == (mask ? 12 : 4));
+    }
+}
+
+TEST_CASE("Rotated leaf cannot use an exterior vertex of an overfetched interior parent as a witness")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 12, 3, D::SfcOrdering::Morton);
+    C::CartesianRoot<2> root;
+    root.side = 8;
+    root.origin = {1, 1};
+    root.axes = {{{.6, -.8}, {.8, .6}}};
+    // In local axes the leaf (3,3) is [-.5,.5]^2. The entire thin
+    // six-triangle patch has u >= .63. Its two interior triangles are
+    // routed to this leaf by the inverse image of their world AABBs.
+    // Their vertices lie in the leaf's world AABB, but the actual patch
+    // is disjoint and its outer faces need not reach this rank.
+    const auto point = [](double u, double v) -> G::tPoint
+    { return {.3 + .6 * u - .8 * v, 5.9 + .8 * u + .6 * v, 0}; };
+    const auto a = point(.68, -.25), b = point(.68, .25);
+    const auto l = point(.65, 0), r = point(.71, 0);
+    const std::vector<O::MaterialCell> cells{
+        Triangle(0, 0, a, b, l), Triangle(0, 1, a, r, b),
+        Triangle(0, 2, a, l, point(.63, -.125)), Triangle(0, 3, l, b, point(.63, .125)),
+        Triangle(0, 4, r, a, point(.73, -.125)), Triangle(0, 5, b, r, point(.73, .125))};
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, root, Owned(cells, true), {0}, 1);
+    const auto assembly = O::Assembly<2>::Prepare(overlay, {{0}});
+    CHECK(Sum(assembly.Counters().activeForeground) == cells.size());
+    CHECK(Sum(assembly.Counters().selectedFaces) == 8);
+    const auto rows = overlay.ReadLeafSupport();
+    for (DNDS::index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+        if (tree.OwnedNode(leaf).anchor == std::array<uint32_t, 2>{1536, 1536})
+            CHECK(rows.BorrowRow(size_t(leaf)).size() == 2);
+    const auto flags = GlobalBGActivity(assembly, 3);
+    CHECK(flags[3 + 3 * 8] == 1);
+    CHECK(std::count(flags.begin(), flags.end(), 1) == 64);
+
+    // The converse still certifies the same leaf via its exact center.
+    // All four vertices of this patch are outside the leaf's world AABB.
+    O::MaterialCell patch;
+    patch.persistentId = 0;
+    patch.type = G::Elem::Quad4;
+    patch.coordinates = {-.5, 5.1, 0, 1.1, 5.1, 0, 1.1, 6.7, 0, -.5, 6.7, 0};
+    const auto enclosing = O::SpatialOverlay<2>::Build(tree, root, Owned({patch}, true), {0}, 2);
+    const auto covered = GlobalBGActivity(O::Assembly<2>::Prepare(enclosing, {{0}}), 3);
+    CHECK(covered[3 + 3 * 8] == 0);
+    CHECK(std::count(covered.begin(), covered.end(), 1) == 63);
+}
+
+TEST_CASE("Nested fitted walls preserve a fluid cavity even in leaves with no FG candidates")
+{
+    // One body. The material runs around the outside of its outer wall
+    // and the inside of its inner wall. The intervening annulus is solid.
+    auto cells = SquareCollar(0, 2, 14, 2, 14, 3, 13, 3, 13, 16);
+    for (auto cell : SquareCollar(0, 5, 11, 5, 11, 6, 10, 6, 10, 16))
+    {
+        cell.persistentId = DNDS::index(cells.size());
+        MarkWall(cell, {5. / 16, 5. / 16, 0}, {11. / 16, 11. / 16, 0});
+        cells.push_back(cell);
+    }
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const O::RootGeometry<2> root({}, 8);
+    for (const unsigned level : {0u, 6u})
+    {
+        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, level, D::SfcOrdering::Hilbert);
+        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(cells, true), {0}, 1);
+        const auto assembly = O::Assembly<2>::Prepare(overlay, {{0}});
+        CHECK(Sum(assembly.Counters().activeForeground) == cells.size());
+        CHECK(Sum(assembly.Counters().selectedFaces) == 4 * (12 + 4));
+        const auto active = assembly.ReadBackgroundActive();
+        const auto rows = overlay.ReadLeafSupport();
+        uint64_t emptySolid = 0, emptyCavity = 0;
+        for (DNDS::index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+        {
+            if (level == 0)
+            {
+                // The single box cuts both wall components and both far
+                // boundaries. Its center is fluid even though rays pass
+                // through the excluded annulus. Both wall ties are solid.
+                CHECK(active.View()(leaf, 0) == 1);
+                for (int x = 0; x <= 16; ++x)
+                {
+                    const auto p = G::ElementsGeometry::GeometryPoint::FromCoordinates({x / 16., .5, 0});
+                    const bool solid = (3 <= x && x <= 5) || (11 <= x && x <= 13);
+                    CHECK(assembly.Regions().ContainsSolid(leaf, p, overlay.Poses()) == solid);
+                }
+                continue;
+            }
+            const auto key = tree.OwnedNode(leaf);
+            const auto inSquare = [&](unsigned lo, unsigned hi)
+            {
+                for (int d = 0; d < 2; ++d)
+                    if (key.anchor[d] < 16 * lo || key.anchor[d] >= 16 * hi)
+                        return false;
+                return true;
+            };
+            const bool solid = inSquare(3, 13) && !inSquare(5, 11);
+            const bool cavity = inSquare(6, 10);
+            CHECK(assembly.Regions().ContainsSolid(leaf, root.ExactSample(key, 4), overlay.Poses()) == solid);
+            CHECK(bool(active.View()(leaf, 0)) == (!inSquare(2, 14) || cavity));
+            if (rows.BorrowRow(size_t(leaf)).size() == 0)
+            {
+                emptySolid += solid;
+                emptyCavity += cavity;
+            }
+        }
+        if (level == 6)
+        {
+            CHECK(Sum(emptySolid) > 0);
+            CHECK(Sum(emptyCavity) > 0);
+        }
+    }
+}
+
+TEST_CASE("An enclosed nonconvex wall resolves both sides in one BG leaf and follows relative motion")
+{
+    const auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 0, D::SfcOrdering::Hilbert);
+    // A U-shaped excluded set, open at the top. There is no common
+    // interior point that sees all the edges in the two arms and notch.
+    const auto internal = [](int x, int y)
+    {
+        return x >= 3 && x < 9 && y >= 3 && y < 9 && (y < 5 || x < 5 || x >= 7);
+    };
+    std::vector<O::MaterialCell> cells;
+    for (int y = 2; y < 10; ++y)
+        for (int x = 2; x < 10; ++x)
+        {
+            if (internal(x, y))
+                continue;
+            auto &cell = cells.emplace_back();
+            cell.type = G::Elem::Quad4;
+            cell.persistentId = DNDS::index(cells.size() - 1);
+            cell.coordinates = {x / 16., y / 16., 0., (x + 1) / 16., y / 16., 0., (x + 1) / 16., (y + 1) / 16., 0., x / 16., (y + 1) / 16., 0.};
+            const bool wall[] = {internal(x, y - 1), internal(x + 1, y), internal(x, y + 1), internal(x - 1, y)};
+            for (int f = 0; f < 4; ++f)
+                if (wall[f])
+                    cell.faces.wall |= O::MaterialFaces::Bit(f);
+        }
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(cells, false), {.04}, 1, {}, {}, {}, 1);
+    const auto assembly = O::Assembly<2>::Prepare(overlay, {{.04}});
+    CHECK(Sum(assembly.Counters().activeBackground) == 1);
+    O::BodyMotion motion;
+    motion.referenceRadius = 1;
+    motion.path.dimension = 2;
+    motion.path.center = {.5, .5, 0};
+    motion.path.translation = {1. / 32, 0, 0};
+    const auto interval = O::MotionInterval<2>::Admit(assembly, {motion}, 0, 1);
+    if (tree.OwnedCount())
+        for (double lambda : {0., .5, 1.})
+        {
+            const auto poses = interval.Poses(lambda);
+            for (int y = 1; y < 12; ++y)
+                for (int x = 1; x < 12; ++x)
+                {
+                    const auto query = G::ElementsGeometry::GeometryPoint::FromCoordinates({(x + .5) / 16. + lambda / 32, (y + .5) / 16., 0.});
+                    CHECK(assembly.Regions().ContainsSolid(0, query, poses) == internal(x, y));
+                }
+            const auto on = G::ElementsGeometry::GeometryPoint::FromCoordinates({5. / 16 + lambda / 32, 6. / 16, 0});
+            CHECK(assembly.Regions().ContainsSolid(0, on, poses));
+        }
 }
 
 int main(int argc, char **argv)

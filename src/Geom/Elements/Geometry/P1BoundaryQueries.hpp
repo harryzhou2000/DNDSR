@@ -45,6 +45,36 @@ namespace DNDS::Geom::ElementsGeometry
         bool crosses = false;
     };
 
+    /// Surface predicates for an admitted P1 volume face. Each operation
+    /// borrows its inputs only for this call. The interpretation of parity
+    /// requires a complete, closed oriented surface or an inward ray for
+    /// an admitted symmetry boundary. Quad4 refers to the bilinear map.
+    class P1Surface
+    {
+    public:
+        static BoundaryRayContribution RayParity(P1GeometryView face, const GeometryPoint &point,
+                                                 unsigned axis, int direction);
+        /// Closed-cell membership without interpolation weights. Requires
+        /// a P1 volume already certified by ValidateP1Geometry. Returns
+        /// Inside, Boundary or Outside using the original mapped faces.
+        static QueryStatus ClassifyValidatedVolume(P1GeometryView cell, const GeometryPoint &point);
+        /// The caller knows the side at an off-surface anchor. XOR over every
+        /// face whose control hull could meet the segment. originOnSurface
+        /// classifies the target. The result is independent of facet order.
+        static BoundaryRayContribution SegmentParity(P1GeometryView face, const GeometryPoint &anchor,
+                                                     const GeometryPoint &target);
+        /// Return Outside, Intersects, or Uncertain at the subdivision limit.
+        /// A separating projection of the final control hull certifies a
+        /// miss even when every coordinate interval meets the box.
+        static QueryStatus BoxContact(const PosedGeometryView &face, const QueryBox &box,
+                                      bool interior = false, unsigned depth = 6);
+        static bool MayIntersect(const PosedGeometryView &face, const QueryBox &box,
+                                 bool interior = false, unsigned depth = 6)
+        {
+            return BoxContact(face, box, interior, depth) != QueryStatus::Outside;
+        }
+    };
+
     /// An immutable exact closest witness. Distances refer to the represented
     /// simplex and exact query point; source-to-representation error remains
     /// the boundary owner's separate contract. Intervals are outward bounds,

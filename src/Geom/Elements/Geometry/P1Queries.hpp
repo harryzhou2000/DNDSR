@@ -51,6 +51,7 @@ namespace DNDS::Geom::ElementsGeometry
         friend class PreparedSimplex;
         friend class MappedP1Geometry;
         friend class PreparedP1Volume;
+        friend class P1Surface;
         friend class PreparedBoundarySimplex;
         friend class BoundaryClosestWitness;
         friend class AffinePreimageMap;
@@ -67,6 +68,9 @@ namespace DNDS::Geom::ElementsGeometry
         tPoint Rounded() const;
         PointApproximation Approximate() const;
         bool InBox(const QueryBox &box) const;
+        /// Exact closed L-infinity distance test on the represented points.
+        /// No outward rounding of the center or radius enters this decision.
+        bool WithinMaxDistance(const GeometryPoint &other, real radius) const;
         GeometryPoint AffineImage(const tGPoint &matrix, const tPoint &offset) const;
         GeometryPoint AffinePreimage(const tGPoint &matrix, const tPoint &offset) const;
     };
@@ -283,6 +287,7 @@ namespace DNDS::Geom::ElementsGeometry
         struct Data;
         std::shared_ptr<const Data> _data;
         explicit RigidPose(std::shared_ptr<const Data> data);
+        friend class P1Surface;
         friend class PosedGeometryView;
         friend class PreparedSimplex;
         friend UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &,

@@ -75,7 +75,7 @@ namespace DNDS::Geom::TreeOverset
         /// Verify global identity once before the first successor. A native
         /// recut is a permutation of these same owned rows.
         void ValidateIdentities(const std::shared_ptr<Runtime::CommunicationContext> &context,
-                                const std::vector<MaterialCell> &owned);
+                                const MaterialRows &owned);
 
         /// One coupling-wide round for all FG gains and losses. Submit
         /// retains the mask leases and row routes. It needs neither overlay
@@ -101,8 +101,8 @@ namespace DNDS::Geom::TreeOverset
             ~ForegroundRound();
             static ForegroundRound Submit(
                 const std::shared_ptr<Runtime::CommunicationContext> &context, size_t bodies,
-                const std::vector<MaterialCell> &from, Flags::ReadLease before,
-                const std::vector<MaterialCell> &to, Flags::ReadLease after,
+                const MaterialRows &from, Flags::ReadLease before,
+                const MaterialRows &to, Flags::ReadLease after,
                 const std::vector<Runtime::RowTransferPlan> &migration);
             std::vector<ForegroundTransition> Wait();
         };

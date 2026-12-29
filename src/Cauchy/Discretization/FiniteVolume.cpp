@@ -430,8 +430,13 @@ namespace DNDS::Cauchy
         {
             const auto &geometry = data->geometry;
             const auto &wall = data->settings.numerics.wallModel;
-            DNDS_check_throw_info(!data->motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
+            DNDS_check_throw_info(!data->settings.movingOverset && !data->motion.At(0).moving && !geometry.IsCartesian(),
                                   "wall-model columns require a stationary body-fitted unstructured domain");
+            // The ray walker follows material adjacency. The outer preparation
+            // batch agrees these local checks before any slot starts a ray.
+            if (const auto &active = geometry.Activity())
+                DNDS_check_throw_info(active->NumActiveOwned() == active->Cells().NumOwned(),
+                                      "wall-model columns require a fully active stationary foreground");
             DNDS_check_throw_info(wall.search.enabled == wall.archive.empty(),
                                   "choose either native wall-ray search or a legacy archive");
             return {*geometry.UnstructuredOwner(), data->metrics, data->boundary, wall.search, wall.referenceLength, {}, wall.archive};

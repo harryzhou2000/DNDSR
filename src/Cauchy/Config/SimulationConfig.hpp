@@ -1204,7 +1204,8 @@ namespace DNDS::Cauchy
     {
         std::string domain;
         std::vector<int> wallZones, farZones;
-        Vector3 solidPoint{};
+        int symmetrySide = -1, symmetryZone = 0;
+        real symmetryTolerance = 0;
         real nodalDistanceError = 0;
         real motionRadius = 0, displacement = 0;
         std::vector<CartesianSizeRegionSettings> sizeRegions;
@@ -1218,11 +1219,13 @@ namespace DNDS::Cauchy
             DNDS_FIELD(domain, "Unstructured body");
             config.field_array_of<CartesianSizeRegionSettings>(&T::sizeRegions, "sizeRegions", "BG refinement regions in the FG reference frame, posed at each accepted assembly");
             config.field_array_of<CartesianRegionSettings>(&T::sizingExclusions, "sizingExclusions", "Caller-certified interior regions in the FG reference frame. Suppress sizing only on fully contained boxes");
-            DNDS_FIELD(motionRadius, "Radius about the reference center enclosing all FG and solid sites");
+            DNDS_FIELD(motionRadius, "Radius of the motion envelope containing the FG and its closed wall");
             DNDS_FIELD(displacement, "Fixed upper bound on rigid travel in one assembly interval");
-            DNDS_FIELD(wallZones, "Closed wall enclosing the solid kernel point");
+            DNDS_FIELD(wallZones, "Physical wall zones, closed relative to the declared symmetry side");
             DNDS_FIELD(farZones, "Exterior faces receiving background values");
-            DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
+            DNDS_FIELD(symmetrySide, "Logical symmetry on a BG root side, lower then upper per axis. -1 requires a closed wall");
+            DNDS_FIELD(symmetryZone, "FG slip zone on the declared symmetry side");
+            DNDS_FIELD(symmetryTolerance, "Nonnegative maximum FG seam error in physical length units");
             DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
             DNDS_FIELD(wallDistanceSource, "Wall-bearing FG requires explicit preprocess or archive input",
                        Config::enum_values({"required", "preprocess", "archive"}));
@@ -1266,6 +1269,7 @@ namespace DNDS::Cauchy
         int interfaceZone = 10001, exposedWallZone = 0;
         int transferOrder = 2;
         int backgroundMinActiveIntervals = 0;
+        index maximumOverlayBytesPerRank = 0;
         bool suppressCompetition = false, rejectRepeatedDeferral = true;
         std::optional<real> nextGapError;
         OversetInitialRateSettings initialRate;
@@ -1286,6 +1290,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(interfaceZone, "Positive synthetic zone for BG fluid receivers");
             DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
             DNDS_FIELD(overlap, "Stationary BG collar width");
+            DNDS_FIELD(maximumOverlayBytesPerRank, "Per-rank cap on retained FG index tables per publication, excluding mesh, transfer and transient storage. Zero disables the cap.");
             DNDS_FIELD(transferOrder, "Positive quadrature order for activation and prolongation");
             DNDS_FIELD(backgroundMinActiveIntervals, "Minimum active BG lifetime before optional deactivation. Zero disables the hold.");
             DNDS_FIELD(motionInterval, "Physical duration of a fixed overset assembly, zero for stationary meshes");

@@ -408,6 +408,19 @@ change to control flow needs review. Inspect the phase witnesses and use
 the [PMPI test](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
 to check actual starts, waits, failed preparation and retry.
 
+### Fitted surface construction
+
+`check_fitted_surface` instantiates both dimensions through the Cauchy
+controller. The gate checks local directory counts, incidence filling,
+wall discovery, point classification, coverage, donor packing and the
+distinct wall-distance sampler. Inspect its setup sequences together with
+the migration inventory. The overlay sizes its two directions with
+coupling-wide rank counts. `IncomingCount` contains no loop and its single
+sum is pinned in the phase inventory. `VolumeDonorPlan::Prepare` loops over
+agreed windows of mixed-domain points. The local query callbacks may not
+wait or start a transfer. A change to the window axis, communicator or
+participant set requires manual review even when call order passes.
+
 ### Initial Cartesian construction
 
 `check_tree_construction` checks `ReadDomainGeometries`, partition-only

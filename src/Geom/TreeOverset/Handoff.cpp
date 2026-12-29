@@ -63,17 +63,15 @@ namespace DNDS::Geom::TreeOverset
         using Flags = Runtime::Array<uint8_t>;
         using Context = std::shared_ptr<Runtime::CommunicationContext>;
         using Plan = Runtime::RowTransferPlan;
-        using Material = std::vector<MaterialCell>;
+        using Material = MaterialRows;
         using BodyRows = std::vector<std::vector<index>>;
 
-        // A manager guarantees snapshot order within each body. Offsets of
-        // the bodies may change as the number of represented solids changes.
+        // Preserve the native order of each foreground through redistribution.
         BodyRows Rows(const Material &owned, size_t bodies)
         {
             BodyRows rows(bodies);
             for (size_t i = 0; i < owned.size(); ++i)
-                if (owned[i].role == MaterialRole::Foreground)
-                    rows.at(owned[i].body).push_back(index(i));
+                rows.at(owned[i].body).push_back(index(i));
             return rows;
         }
 
@@ -94,7 +92,6 @@ namespace DNDS::Geom::TreeOverset
                 auto write = records.Write();
                 const auto append = [&](const MaterialCell &cell, size_t row, index flag)
                 {
-                    if (cell.role != MaterialRole::Foreground) return;
                     DNDS_check_throw_info(cell.persistentId >= 0, "negative foreground persistent ID");
                     uint64_t hash = uint64_t(cell.persistentId) + 0x9e3779b97f4a7c15ULL * (uint64_t(cell.body) + 1);
                     hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -139,7 +136,7 @@ namespace DNDS::Geom::TreeOverset
             if (!to)
                 return {};
             // Targets occupy the prefix in overlay order. The source suffix
-            // is ignored. The reverse relation has no slots for solid rows.
+            // is ignored.
             return Setup::Transfer(route.Route().Reverse(), replies);
         }
 
@@ -218,7 +215,7 @@ namespace DNDS::Geom::TreeOverset
         {
             const bool same = std::equal(from.begin(), from.end(), to.begin(), to.end(),
                                          [](const MaterialCell &a, const MaterialCell &b)
-                                         { return a.role == b.role && a.body == b.body && a.persistentId == b.persistentId; });
+                                         { return a.body == b.body && a.persistentId == b.persistentId; });
             const int routed = !migration.empty();
             std::array<int, 3> control{int(same), routed, -routed};
             MPI::AllreduceInPlace<MPI::Reduction::Min>(control, context->Communicator());
@@ -416,7 +413,7 @@ namespace DNDS::Geom::TreeOverset
             auto packed = priorFlags.Write();
             for (const size_t row : history->previous)
             {
-                DNDS_check_throw_info(row < previous.Owned().size() && previous.Owned()[row].role == MaterialRole::Foreground &&
+                DNDS_check_throw_info(row < previous.Owned().size() &&
                                       packed.View()(row, 0) == 0, "invalid prior FG deferral");
                 packed.View()(row, 0) = deferredFlag;
             } });
@@ -431,7 +428,7 @@ namespace DNDS::Geom::TreeOverset
             for (size_t row = 0; row < next.Owned().size(); ++row)
             {
                 const auto &cell = next.Owned()[row];
-                if (cell.role != MaterialRole::Foreground || !active.View()(row, 0) || (prior.View()(row, 0) & activeFlag))
+                if (!active.View()(row, 0) || (prior.View()(row, 0) & activeFlag))
                     continue;
                 ++counters.proposedForeground;
                 for (const auto &site : GainSites(cell, settings))

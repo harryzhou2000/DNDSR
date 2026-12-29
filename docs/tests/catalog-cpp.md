@@ -4138,6 +4138,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 [test_ForegroundSnapshot.cpp](../../test/cpp/Geom/test_ForegroundSnapshot.cpp)
 
 - Foreground capture reuses native material fields with exact association and sparse node ghosts
+- Fitted sampler borrows local fields and exchanges only distinct remote numerical rows
 
 ## `geom_test_mesh_connectivity`
 
@@ -4702,6 +4703,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_P1GeometryQueries.cpp](../../test/cpp/Geom/test_P1GeometryQueries.cpp)
 
+- Binary root bounds preserve exact endpoints and enclose underflow
 - Exact boundary measures preserve translated and tiny represented geometry
 - Bilinear face fans have certified error and orientation-independent shared geometry
 - Bilinear face caps and unresolved geometry never claim an accepted approximation
@@ -4732,6 +4734,10 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Closed simplex-box clipping distinguishes zero-measure contact from absence
 - P1 segment and embedded triangle predicates use represented geometry
 - Exact union coverage refuses overlap-plus-gap and capped subtraction
+- Fitted parity uses the original bilinear wall for either diagonal
+- Fitted surfaces distinguish closed contacts and open-box crossing
+- Closed-cell membership retains exact warped faces through dyadic edge ties
+- Fitted volume filter agrees with exact face rays across shape, scale and pose
 
 ## `geom_test_prepared_boundary_queries`
 
@@ -4802,6 +4808,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 [test_TreeOversetAssembly.cpp](../../test/cpp/Geom/test_TreeOversetAssembly.cpp)
 
 - Material wire layout preserves inactive slots and field error bits
+- Compact overlay matches both directions of an independent adaptive leaf enumeration
 - Competition requires a strict physical win over every reachable rival
 - Competition suppression prevents foreign-only takeover across FG migration and BG refinement
 - Competition defers the whole FG gain for one unsupported site away from its center
@@ -4824,6 +4831,11 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Foreground guard diagnostics retain competitors in the half-clearance band
 - Actual hanging corners retain explicit and absent tags on the coarse and fine traces
 - Shared piecewise Q1 preserves actual corners and encloses adaptive common traces
+- Mixed prism and brick shell has the same relative boundary as its reflected full shell
+- All selected masks use a single boundary and inactive wall parents still exclude physical points
+- Rotated leaf cannot use an exterior vertex of an overfetched interior parent as a witness
+- Nested fitted walls preserve a fluid cavity even in leaves with no FG candidates
+- An enclosed nonconvex wall resolves both sides in one BG leaf and follows relative motion
 
 ## `geom_test_tree_overset_partition`
 

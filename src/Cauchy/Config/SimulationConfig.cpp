@@ -9,6 +9,7 @@
 #include "DNDS/MPI/Failure.hpp"
 #include "Solver/TimeIntegration/DITRCoefficients.hpp"
 #include <set>
+#include <iostream>
 #include <numeric>
 #include <optional>
 
@@ -392,9 +393,26 @@ namespace DNDS::Cauchy
                 riemann[current] = std::move(value);
             }
     }
-    SimulationConfig SimulationConfig::Resolve(const Json &input, int size, const std::vector<ConfigOverride> &overrides)
+    SimulationConfig SimulationConfig::Resolve(const Json &suppliedInput, int size, const std::vector<ConfigOverride> &overrides)
     {
         DNDS_check_throw_info(size > 0, "invalid simulation size");
+        // Retire obsolete seed coordinates before validation, provenance and
+        // checkpoint configuration are built. Never interpret their values.
+        std::optional<Json> normalized;
+        if (suppliedInput.contains("treeOverset") && suppliedInput.at("treeOverset").contains("foreground"))
+        {
+            const auto &rows = suppliedInput.at("treeOverset").at("foreground");
+            if (rows.is_array() && std::any_of(rows.begin(), rows.end(), [](const Json &row)
+                                               { return row.contains("solidPoint"); }))
+            {
+                normalized = suppliedInput;
+                for (auto &row : normalized->at("treeOverset").at("foreground"))
+                    if (row.is_object())
+                        row.erase("solidPoint");
+                std::clog << "Warning: treeOverset foreground solidPoint is deprecated and ignored. Wall zones define the solid.\n";
+            }
+        }
+        const auto &input = normalized ? *normalized : suppliedInput;
         const auto inputSchema = InputSchema();
         Config::ValidatePartialJsonSchema(input, inputSchema);
         DNDS_check_throw_info(input.value("schemaVersion", 1) == 1, "unsupported Cauchy schema version");
@@ -800,6 +818,7 @@ namespace DNDS::Cauchy
             const bool joint = group.placement == "weightedSFC";
             DNDS_check_throw_info(group.transferOrder >= 1 && group.transferOrder <= 5, "invalid TreeOverset transfer order");
             DNDS_check_throw_info(group.backgroundMinActiveIntervals >= 0, "negative treeOverset background lifetime");
+            DNDS_check_throw_info(group.maximumOverlayBytesPerRank >= 0, "negative maximumOverlayBytesPerRank");
             DNDS_check_throw_info(!group.foreground.empty() && background.settings.mesh.kind == "cartesian" &&
                                       (joint || (group.placement == "retain" && !group.forceCuts && !group.forceIntervalCuts)) &&
                                       (group.foregroundPolicy == "A" || group.foregroundPolicy == "B") &&
@@ -891,8 +910,19 @@ namespace DNDS::Cauchy
                                           (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&
                                           std::isfinite(body.nodalDistanceError) && body.nodalDistanceError >= 0,
                                       "treeOverset requires distinct unstructured foregrounds with far zones and wall zones for competition");
-                for (real x : body.solidPoint)
-                    DNDS_check_throw_info(std::isfinite(x), "invalid interior solid point");
+                DNDS_check_throw_info(body.symmetrySide >= -1 && body.symmetrySide < 2 * background.settings.mesh.dimension &&
+                                          std::isfinite(body.symmetryTolerance) && body.symmetryTolerance >= 0 &&
+                                          (body.symmetrySide < 0 ? body.symmetryZone == 0 && body.symmetryTolerance == 0 : body.symmetryZone > 0 && !body.wallZones.empty()),
+                                      "invalid fitted symmetry side, FG zone or tolerance");
+                if (body.symmetrySide >= 0)
+                {
+                    const auto &bc = data->domains[d].settings.boundaries;
+                    const auto it = bc.find(std::to_string(body.symmetryZone));
+                    DNDS_check_throw_info(it != bc.end() && it->second.kind == "slipWall" &&
+                                              std::find(body.wallZones.begin(), body.wallZones.end(), body.symmetryZone) == body.wallZones.end() &&
+                                              std::find(body.farZones.begin(), body.farZones.end(), body.symmetryZone) == body.farZones.end(),
+                                          "fitted symmetry needs a distinct FG slipWall zone");
+                }
                 for (int wall : body.wallZones)
                     requireWall(d, wall);
                 admit(d, body.farZones);

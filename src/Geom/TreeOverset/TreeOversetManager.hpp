@@ -19,6 +19,7 @@ namespace DNDS::Geom::TreeOverset
         NativeFieldBundle fields;
         std::string distanceField = "distance", interpolationErrorField = "error";
         uint64_t fieldVersion = 1;
+        FittedBoundary boundary;
     };
 
     struct OversetSettings
@@ -38,6 +39,9 @@ namespace DNDS::Geom::TreeOverset
         bool forceInitialPartition = false;
         /// Independently request weighted cuts at every accepted successor.
         bool forceIntervalPartition = false;
+        /// Limit one rank's retained FG index tables per overlay publication.
+        /// Zero disables the cap. Transient and solver storage are separate.
+        uint64_t maximumOverlayBytesPerRank = 0;
     };
 
     struct ForegroundSizing
@@ -71,7 +75,7 @@ namespace DNDS::Geom::TreeOverset
         std::vector<AssemblyCounters> assemblyPasses;
         std::vector<PartitionCounters> partitionPasses;
         Cartesian::DistributedSizeUpdateCounters size;
-        Setup::ExchangeCounters solidMigration, backgroundMigration;
+        Setup::ExchangeCounters backgroundMigration;
     };
 
     /// Serialized CPU epoch owner. Native mesh/field candidates and consumer
@@ -353,12 +357,12 @@ namespace DNDS::Geom::TreeOverset
             typename Assembly<dim>::RestoreMask masks;
         };
         PreparedOversetUpdate PrepareInitial(Tree tree, Root root, std::vector<NativeForeground> foreground,
-                                             std::vector<MaterialCell> solid, OversetSettings settings, std::vector<BodyMotion> motion,
+                                             OversetSettings settings, std::vector<BodyMotion> motion,
                                              uint64_t beginTime, uint64_t endTime, std::vector<ElementsGeometry::RigidPose> poses = {},
                                              const std::optional<BackgroundSizeUpdate> &size = {}, const std::function<void(const char *)> &checkpoint = {},
                                              const std::optional<AcceptedInterval> &resume = {})
         {
-            return Prepare(Begin(Action::PrepareInitial), std::move(tree), root, std::move(foreground), std::move(solid), std::move(settings),
+            return Prepare(Begin(Action::PrepareInitial), std::move(tree), root, std::move(foreground), std::move(settings),
                            std::move(motion), beginTime, endTime, std::move(poses), size, checkpoint, resume);
         }
         PreparedOversetUpdate PrepareNext(std::vector<BodyMotion> motion, uint64_t endTime,
@@ -370,12 +374,8 @@ namespace DNDS::Geom::TreeOverset
             auto settings = source->settings;
             if (policy)
                 settings.partition = *policy;
-            std::vector<MaterialCell> solid;
-            for (const auto &cell : source->assembly.Overlay().Owned())
-                if (cell.role == MaterialRole::Solid)
-                    solid.push_back(cell);
             return Prepare(std::move(prepared), source->assembly.Overlay().Tree(), source->assembly.Overlay().Root(), source->foreground,
-                           std::move(solid), std::move(settings), std::move(motion), source->interval.EndTimeId(), endTime,
+                           std::move(settings), std::move(motion), source->interval.EndTimeId(), endTime,
                            source->interval.Poses(1), size, checkpoint);
         }
 
@@ -411,7 +411,7 @@ namespace DNDS::Geom::TreeOverset
             return result;
         }
         PreparedOversetUpdate Prepare(PreparedOversetUpdate prepared, Tree tree, Root root,
-                                      std::vector<NativeForeground> foreground, std::vector<MaterialCell> solid, OversetSettings settings,
+                                      std::vector<NativeForeground> foreground, OversetSettings settings,
                                       std::vector<BodyMotion> motion, uint64_t beginTime, uint64_t endTime,
                                       std::vector<ElementsGeometry::RigidPose> poses, const std::optional<BackgroundSizeUpdate> &size,
                                       const std::function<void(const char *)> &checkpoint, const std::optional<AcceptedInterval> &resume = {})
@@ -460,7 +460,6 @@ namespace DNDS::Geom::TreeOverset
                 }
                 settings.margins.Validate();
                 prepared._sourceGuards = Guards(foreground);
-                for (const auto &cell : solid) DNDS_check_throw_info(cell.role == MaterialRole::Solid, "solid input contains FG records");
                 if (poses.empty()) poses.resize(foreground.size());
                 DNDS_check_throw_info(poses.size() == foreground.size(), "expected one initial pose per foreground"); });
             auto check = [&](const char *phase)
@@ -477,13 +476,18 @@ namespace DNDS::Geom::TreeOverset
                     for(size_t body=0;body<foreground.size();++body)
                     {
                         const auto &fg = foreground[body];
-                        ForegroundSnapshot::Input slot{fg.mesh.get(), uint32_t(body), nullptr, nullptr, fg.fieldVersion,
-                                                        fg.distanceField, fg.interpolationErrorField};
+                        ForegroundSnapshot::Input slot{{}, uint32_t(body), {}, {}, fg.fieldVersion,
+                                                        fg.distanceField, fg.interpolationErrorField, fg.boundary};
+                        const auto &seam = fg.boundary.symmetry;
+                        if (seam.Enabled())
+                            DNDS_check_throw_info(seam.side < 2 * dim && !periodic.enabled[seam.side / 2],
+                                                  "fitted symmetry requires a nonperiodic root side");
                         if(fg.mesh)
                         {
                             // The registered bundle retains both fields through the batch.
-                            slot.distance = fg.fields.Get<real>(*fg.mesh,fg.distanceField).get();
-                            slot.error = fg.fields.Get<real>(*fg.mesh,fg.interpolationErrorField).get();
+                            slot.mesh.Emplace(*fg.mesh);
+                            slot.distance.Emplace(*fg.fields.Get<real>(*fg.mesh,fg.distanceField));
+                            slot.error.Emplace(*fg.fields.Get<real>(*fg.mesh,fg.interpolationErrorField));
                         }
                         else DNDS_check_throw_info(fg.fields.Size() == 0, "absent FG domain supplied fields");
                         slots.push_back(std::move(slot));
@@ -555,7 +559,8 @@ namespace DNDS::Geom::TreeOverset
                                     DNDS_check_throw_info(entry.size() == 1, "expected one scalar FG cell size");
                                     cap = entry[0];
                                 }
-                                auto sourceCap=Cartesian::P1SizeContribution(snapshot.cells[row].Geometry(), spec, cap);
+                                const auto cell = snapshot.cells[row];
+                                auto sourceCap=Cartesian::P1SizeContribution(cell.Geometry(), spec, cap);
                                 sourceCap.requireContained=true;
                                 sourceCap.persistentCell=snapshot.cells[row].persistentId;
                                 sourceCap.source=int(body);
@@ -576,24 +581,35 @@ namespace DNDS::Geom::TreeOverset
                 context->Preflight(tree.IsBalanced(DyadicTree::BalanceMode::FaceEdge),
                                    "shared Q1 overset requires actual face-edge 2:1 balance in 3D");
             check("sized");
+            // The physical side service needs the balanced all-leaf face
+            // graph before selection. Reuse this exact publication for the
+            // accepted layout. A proposed recut changes the owner directory.
+            std::optional<Cartesian::CartesianCellSpace<dim>> background;
             auto assemble = [&]
             {
-                std::vector<MaterialCell> material;
+                const bool reuse = source && source->cartesian.BoundaryZones() == zones &&
+                                   source->cartesian.Periodic().Mask() == periodic.Mask() &&
+                                   tree.PublicationIdentity() == source->assembly.Overlay().Tree().PublicationIdentity();
+                Setup::AgreeControl(context, std::array<uint64_t, 1>{reuse});
+                background.emplace(reuse ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones, periodic)));
+                MaterialRows material;
+                std::vector<FittedSymmetry> symmetry;
                 std::vector<real> padding;
                 context->LocalStage([&]
                                     {
-                    material = solid;
                     for (size_t body = 0; body < foreground.size(); ++body)
                     {
-                        if (snapshots[body]) material.insert(material.end(), snapshots[body]->cells.begin(), snapshots[body]->cells.end());
+                        if (snapshots[body]) material.Append(snapshots[body]->cells);
+                        symmetry.push_back(foreground[body].boundary.symmetry);
                         padding.push_back(settings.margins.SupportRadius(body));
                     } });
                 ++counters.assemblies;
-                auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry);
+                auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry,
+                                                          std::move(symmetry), 32768, settings.maximumOverlayBytesPerRank);
                 check("overlay");
                 auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr, true,
                                                      resume ? resume->masks : typename Assembly<dim>::RestoreMask{},
-                                                     prepared._foregroundMigration);
+                                                     prepared._foregroundMigration, std::cref(*background));
                 counters.overlays.push_back(result.Overlay().Counters());
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;
@@ -640,10 +656,8 @@ namespace DNDS::Geom::TreeOverset
                     counters.migratedForegroundCells += moved.movedCells;
                 }
                 prepared._foregroundMigration = std::move(migrated.cells);
-                solid = std::move(migrated.solid);
                 tree = std::move(migrated.tree);
                 backgroundRoute = std::move(migrated.leaves);
-                counters.solidMigration += migrated.solidMigration;
                 counters.backgroundMigration += migrated.backgroundMigration;
                 snapshots = capture();
                 assembly = assemble();
@@ -663,15 +677,11 @@ namespace DNDS::Geom::TreeOverset
                                           "actual migrated incidence violates hard locality target"); });
             }
             check("migrated");
-            const bool reuseBackground = source && source->cartesian.BoundaryZones() == zones && source->cartesian.Periodic().Mask() == periodic.Mask() &&
-                                         tree.PublicationIdentity() == source->assembly.Overlay().Tree().PublicationIdentity();
-            Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseBackground});
-            const auto background = reuseBackground ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones, periodic));
             context->LocalStage([&]
                                 {
                 prepared._candidateGuards = Guards(foreground);
                 prepared._candidate = std::make_shared<EpochState>(prepared._identity, id, std::move(settings), std::move(foreground),
-                                                                 std::move(snapshots), std::move(assembly), std::move(interval), background);
+                                                                 std::move(snapshots), std::move(assembly), std::move(interval), *background);
                 auto &next = *prepared._candidate;
                 next.foregroundIdsVerified = bool(source);
                 next.before = proposal.Current(); next.accepted = std::move(metrics); next.decision = decision;

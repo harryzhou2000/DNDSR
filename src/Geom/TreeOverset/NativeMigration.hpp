@@ -166,23 +166,12 @@ namespace DNDS::Geom::TreeOverset
         const auto &owned = proposal.Source().Overlay().Owned();
         const auto &targets = proposal.OwnedTargetRanks();
         DNDS_check_throw_info(targets.size() == owned.size(), "partition target count differs from material rows");
-        std::map<index, size_t> rows;
-        for (size_t row = 0; row < owned.size(); ++row)
-            if (owned[row].body == snapshot.body && owned[row].role == MaterialRole::Foreground)
-                DNDS_check_throw_info(rows.emplace(owned[row].persistentId, row).second, "duplicate FG material identity");
-        DNDS_check_throw_info(rows.size() == snapshot.cells.size() && snapshot.cells.size() == size_t(snapshot.cellSpace.NumOwned()),
-                              "partition material differs from captured native owned cells");
+        const auto offset = owned.Offset(snapshot.body, snapshot.cells);
         std::vector<int> result;
         result.reserve(snapshot.cells.size());
-        for (const auto &cell : snapshot.cells)
-        {
-            const auto found = rows.find(cell.persistentId);
-            DNDS_check_throw_info(found != rows.end(), "native cell missing from partition material");
-            const auto &material = owned[found->second];
-            DNDS_check_throw_info(material.type == cell.type && material.coordinates == cell.coordinates,
-                                  "native geometry differs from partition material");
-            result.push_back(targets[found->second]);
-        }
+        DNDS_check_throw_info(size_t(snapshot.cellSpace.NumOwned()) == snapshot.cells.size(), "native migration source extent mismatch");
+        for (size_t row = 0; row < snapshot.cells.size(); ++row)
+            result.push_back(targets.at(offset + row));
         return result;
     }
 }

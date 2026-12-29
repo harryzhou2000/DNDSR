@@ -1031,7 +1031,6 @@ TEST_CASE("Moving DITR reconstructs accepted traces after loading transformed ma
         const double x = (id == 1 ? -1.65 : 1.65) * scale;
         domain["motion"]["center"] = {x * std::cos(angle), x * std::sin(angle), 0.};
         auto &body = input["treeOverset"]["foreground"][id - 1];
-        body["solidPoint"] = domain["motion"]["center"];
         body["motionRadius"] = 2.03;
     }
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
@@ -1129,7 +1128,6 @@ TEST_CASE("Moving fitted three-dimensional shell crosses a periodic face-edge ba
     input["treeOverset"]["foreground"].erase(1);
     input["treeOverset"]["motionInterval"] = .002;
     auto &fg = input["treeOverset"]["foreground"][0];
-    fg["solidPoint"] = {0., 0., 0.};
     fg["motionRadius"] = 3.91;
     fg["displacement"] = .004;
     auto &motion = input["domains"][1]["overrides"]["motion"];
