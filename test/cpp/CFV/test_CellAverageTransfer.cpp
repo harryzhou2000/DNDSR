@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "CFV/Transition/CellAverageTransfer.hpp"
 #include "../Geom/TreeOversetFixture.hpp"
+#include "Geom/TreeOverset/FittedWallSampling.hpp"
 
 namespace C = G::Cartesian;
 using Row = DNDS::index;
@@ -284,6 +285,108 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
     CHECK(total(count.mixedParents) > 0);
     pending.Discard();
     CHECK(manager.Current()->Publication() == source.AssemblyEpoch().Publication());
+}
+
+TEST_CASE("Mapped FG recovery uses strict interior quadrature and the old active BG")
+{
+    for (auto type : {G::Elem::Hex8, G::Elem::Prism6})
+    {
+        const auto context = R::CommunicationContext::Duplicate(world.comm);
+        const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 12, 2, D::SfcOrdering::Hilbert);
+        const auto fixture = MappedFixture(world, type);
+        O::TreeOversetManager<3> manager(context);
+        O::OversetSettings settings;
+        settings.margins.displacement = {1. / 64};
+        settings.margins.buildErodedPermission = settings.margins.retainUncontestedTrace = false;
+        settings.margins.handoff.mode = O::CompetitionMode::Observe;
+        settings.margins.handoff.additionalSites = [](const auto &cell)
+        { return DNDS::CFV::TransferQuadrature{3, 2}.Sites(cell); };
+        settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+        O::BodyMotion motion;
+        motion.referenceRadius = .625;
+        motion.path.center = {.5, .5, .5};
+        motion.path.translation = {1. / 128, 0, 0};
+        // Replay an admissible deferred parent. Its whole support was left on the old BG.
+        O::TreeOversetManager<3>::AcceptedInterval saved;
+        saved.masks = [](const auto &overlay)
+        {
+            O::Assembly<3>::AcceptedMask flags;
+            flags.foreground.assign(overlay.Owned().size(), 0);
+            flags.background.assign(size_t(overlay.Tree().OwnedCount()), 1);
+            return flags;
+        };
+        auto first = manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, settings, {motion}, 0, 1, {}, {}, {}, saved);
+        const std::vector<std::vector<int32_t>> zones{{G::BC_ID_DEFAULT_FAR}};
+        const auto cold = first.Candidate().Counters().overlays.front();
+        CHECK(cold.admission.reused == 0);
+        CHECK(cold.admission.mapped[type == G::Elem::Hex8 ? 0 : 1][0] == cold.ownedPrimitives);
+        const auto source = O::ActiveAssembly<3>::Build(first.Commit(false), zones);
+        auto pending = manager.PrepareNext({motion}, 2);
+        const auto warm = pending.Candidate().Counters().overlays.front();
+        CHECK(warm.admission.reused == warm.ownedPrimitives);
+        const auto destination = O::ActiveAssembly<3>::Build(pending.Candidate(), zones);
+        const O::OversetTransition<3> transition(pending, source, destination, false);
+        const auto plan = DNDS::CFV::CellAverageTransferPlan<3>::Prepare(transition, 2);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(plan.Counters().foregroundGains), world.comm) == 1);
+        std::vector<std::optional<Array>> state;
+        for (const auto *faces : {&*source.Foreground()[0], &source.Background()})
+        {
+            const auto r = faces->AcquireRead();
+            const auto view = r.HostView();
+            state.emplace_back(R::BuildArrayRows<double>(view.ownedCells, [](size_t)
+                                                         { return 1; }, [&](size_t i, auto row)
+                                                         { row[0] = view.IsActive(i) ? 4.5 : NAN; }, 1));
+        }
+        const auto out = plan.Apply(state, 1);
+        const auto values = out[0].Read();
+        for (Row row = 0; row < out[0].RowCount(); ++row)
+            CHECK(values.View()(row, 0) == doctest::Approx(4.5));
+    }
+}
+
+TEST_CASE("Mapped fitted RANS interpolates the selected wall source at a posed point")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 12, 2, D::SfcOrdering::Morton);
+    for (auto type : {G::Elem::Hex8, G::Elem::Prism6})
+    {
+        const auto fixture = MappedFixture(world, type, true);
+        auto snapshot = O::ForegroundSnapshot::Capture(*fixture.mesh, 0, *fixture.fields.Get<double>(*fixture.mesh, "distance"),
+                                                       *fixture.fields.Get<double>(*fixture.mesh, "error"), 1);
+        O::BodyMotion motion;
+        motion.path.translation = {1. / 64, 0, 0};
+        const auto pose = G::ElementsGeometry::RigidPose::At(motion.path, 1);
+        const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, snapshot.cells, {0}, 1, {pose});
+        const auto common = O::PrepareWallSampling<3>(overlay, {snapshot}, {O::NumericalWallSet::Competition});
+        const auto distinct = O::PrepareWallSampling<3>(overlay, {snapshot}, {O::NumericalWallSet::Separate});
+        const O::RootGeometry<3> root({}, tree.Topology().Height());
+        const G::tPoint point{.5625 + 1. / 64, .5625, .5};
+        const auto here = root.NormalizedPoint(G::ElementsGeometry::GeometryPoint::FromCoordinates(point));
+        uint64_t tested = 0;
+        context->LocalStage([&]
+                            {
+        for (Row i = 0; i < tree.OwnedCount(); ++i)
+        {
+            const auto box = root.NormalizedCellBounds(tree.OwnedNode(i));
+            if (box.lower.isZero()) CHECK_FALSE(common->sample(i,{0,0,0}).has_value());
+            if (type==G::Elem::Prism6)
+            {
+                const G::tPoint miss{.6875+1./64,.6875,.5625};
+                if (G::ElementsGeometry::GeometryPoint::FromCoordinates(miss).InBox(box))
+                    CHECK_FALSE(common->sample(i,miss).has_value());
+            }
+            if (!here.InBox(box)) continue;
+            const auto a = common->sample(i,point);
+            const auto b = distinct->sample(i,point);
+            CHECK(a.has_value());
+            CHECK(b.has_value());
+            const double expected = (100 + (type == G::Elem::Hex8 ? 3.71875 : 2.25)) / 128.;
+            if (a) CHECK(*a == doctest::Approx(expected));
+            if (b) CHECK(*b == doctest::Approx(expected+4));
+            ++tested;
+        } });
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(tested, world.comm) == 2);
+    }
 }
 
 TEST_CASE("Compact Cartesian transfer keeps geometry and numeric rows distinct")

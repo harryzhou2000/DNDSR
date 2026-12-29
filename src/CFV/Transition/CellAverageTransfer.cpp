@@ -19,6 +19,7 @@ namespace DNDS::CFV
         std::vector<WeightedSite> MaterialRule(const O::MaterialCell &cell, TransferQuadrature settings, real *measure = nullptr)
         {
             const E::Quadrature rule(E::Element{cell.type}, settings.order);
+            const G::MaterialInterior interior(cell.Geometry());
             const Geom::tSmallCoords coordinates = cell.Geometry().Coordinates();
             std::vector<WeightedSite> sites;
             real volume = 0;
@@ -28,7 +29,7 @@ namespace DNDS::CFV
                 const real weight = E::CellJacobianDet(settings.dimension, coordinates, shape) * rule.GetWeight(q);
                 DNDS_check_throw_info(std::isfinite(weight) && weight > 0, "transfer needs positive material quadrature");
                 auto point = G::GeometryPoint::FromCoordinates(E::PPhysicsCoordD01Nj(coordinates, shape));
-                DNDS_check_throw_info(cell.Geometry().PointCell(point).status == G::QueryStatus::Inside,
+                DNDS_check_throw_info(interior.Contains(point),
                                       "transfer site outside represented material cell");
                 sites.push_back({std::move(point), weight});
                 volume += weight;

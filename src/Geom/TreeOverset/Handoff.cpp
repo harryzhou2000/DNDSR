@@ -372,12 +372,15 @@ namespace DNDS::Geom::TreeOverset
                                     .AffineImage(.5 * tGPoint::Identity(), tPoint::Zero()));
         }
         if (settings.additionalSites)
+        {
+            const ElementsGeometry::MaterialInterior interior(geometry);
             for (auto &point : settings.additionalSites(cell))
             {
-                DNDS_check_throw_info(geometry.PointCell(point).status == ElementsGeometry::QueryStatus::Inside,
+                DNDS_check_throw_info(interior.Contains(point),
                                       "additional FG gain site must be strictly inside its material cell");
                 sites.push_back(std::move(point));
             }
+        }
         return sites;
     }
 

@@ -45,10 +45,25 @@ namespace DNDS::Geom::TreeOverset
         /// belongs to the consumer; a changed rule requires a new layout.
         static FaceSamplingLayout Build(ActiveAssembly<dim> active, uint64_t layoutId, Rule rule = {}, bool meshFaceOrder = false)
         {
+            return BuildImpl(std::move(active), layoutId, rule, {}, meshFaceOrder);
+        }
+
+        using ShapeRule = std::function<std::vector<FacialSamplePoint>(uint32_t, Elem::ElemType)>;
+        /// One immutable rule per domain and face type. Only the controller
+        /// calls the user factory. Workers share its frozen templates.
+        static FaceSamplingLayout BuildByType(ActiveAssembly<dim> active, uint64_t layoutId, ShapeRule rule, bool meshFaceOrder = false)
+        {
+            return BuildImpl(std::move(active), layoutId, {}, rule, meshFaceOrder);
+        }
+
+    private:
+        static FaceSamplingLayout BuildImpl(ActiveAssembly<dim> active, uint64_t layoutId, const Rule &rule,
+                                            const ShapeRule &byType, bool meshFaceOrder)
+        {
             const auto &epoch = active.AssemblyEpoch();
             const auto &overlay = epoch.Masks().Overlay();
             const auto context = overlay.Tree().Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 4>{epoch.Id(), layoutId, bool(rule), meshFaceOrder});
+            Setup::AgreeControl(context, std::array<uint64_t, 5>{epoch.Id(), layoutId, bool(rule), bool(byType), meshFaceOrder});
             std::shared_ptr<State> result;
             context->LocalStage([&]
                                 {
@@ -67,7 +82,8 @@ namespace DNDS::Geom::TreeOverset
                     const auto view=read.HostView();
                     const auto bgRead=epoch.Background().AcquireRead();
                     const auto bg=bgRead.HostView();
-                    for (index row=0;row<cells.NumReceivers();++row)
+                    const auto fill=[&](index row, std::vector<FacialSample> &output,
+                                        const std::map<Elem::ElemType,std::vector<FacialSamplePoint>> &rules)
                     {
                         const auto receiver=view.receivers(row,0);
                         tSmallCoords coordinates;
@@ -92,7 +108,8 @@ namespace DNDS::Geom::TreeOverset
                             for (index node=0;node<count;++node) coordinates.col(node)=original.col(faceIds[size_t(node)]);
                         }
                         else faceType=dim==2 ? Elem::Line2 : Elem::Quad4;
-                        const auto points=rule ? rule(uint32_t(domain),receiver,faceType) : std::vector<FacialSamplePoint>{{}};
+                        const auto custom=rule ? rule(uint32_t(domain),receiver,faceType) : std::vector<FacialSamplePoint>{};
+                        const auto &points=rule ? custom : rules.at(faceType);
                         DNDS_check_throw_info(!points.empty(),"facial layout omitted a required active receiver");
                         for (size_t sample=0;sample<points.size();++sample)
                         {
@@ -113,12 +130,55 @@ namespace DNDS::Geom::TreeOverset
                                 tPoint reference=point.center ? tPoint::Zero().eval() : point.reference;
                                 return root.ExactFacePoint(face,reference);
                             }();
-                            result->samples.push_back({uint32_t(domain),receiver,index(sample),position,point.weight});
+                            output.push_back({uint32_t(domain),receiver,index(sample),position,point.weight});
                         }
+                    };
+                    const index count=cells.NumReceivers();
+                    std::map<Elem::ElemType,std::vector<FacialSamplePoint>> rules;
+                    if (rule)
+                    {
+                        for (index row=0;row<count;++row)
+                            fill(row,result->samples,rules);
+                        continue;
+                    }
+                    std::vector<size_t> offsets(size_t(count)+1);
+                    for (index row=0;row<count;++row)
+                    {
+                        const auto receiver=view.receivers(row,0);
+                        auto type=dim==2 ? Elem::Line2 : Elem::Quad4;
+                        if (meshRead) type=meshRead->HostView().GetFaceElement(receiver.incidence.face).type;
+                        else if (domain<bodies)
+                            type=Elem::Element{epoch.Snapshots()[domain]->cells.at(size_t(receiver.cell)).type}.ObtainFace(receiver.incidence.slot).type;
+                        auto [it,fresh]=rules.try_emplace(type);
+                        if (fresh)
+                            it->second=byType ? byType(uint32_t(domain),type) : std::vector<FacialSamplePoint>{{}};
+                        offsets[row+1]=CheckedSize::Add(offsets[row],it->second.size());
+                    }
+                    result->samples.reserve(CheckedSize::Add(result->samples.size(),offsets.back()));
+                    // Bound construction scratch independently of the mesh.
+                    // Each worker fills one ordered piece. Only moves occur at
+                    // the join, avoiding placeholder exact points per sample.
+                    constexpr index chunk=16384;
+                    for (index begin=0;begin<count;begin+=chunk)
+                    {
+                        const index n=std::min(chunk,count-begin);
+                        const int parts=int(std::min<index>(OMP::DistributedThreads(),1+n/128));
+                        std::vector<std::vector<FacialSample>> pieces(static_cast<size_t>(parts));
+                        OMP::ForSetupRowsWithThreads(0,parts,parts,[&](index part)
+                        {
+                            const auto first=begin+n*part/parts, last=begin+n*(part+1)/parts;
+                            auto &piece=pieces[part];
+                            piece.reserve(offsets[last]-offsets[first]);
+                            for (index i=first;i<last;++i) fill(i,piece,rules);
+                        });
+                        for (auto &piece:pieces)
+                            result->samples.insert(result->samples.end(),std::make_move_iterator(piece.begin()),std::make_move_iterator(piece.end()));
                     }
                 } });
             return FaceSamplingLayout(std::move(result));
         }
+
+    public:
         const ActiveAssembly<dim> &Active() const { return _state->active; }
         uint64_t Id() const { return _state->id; }
         const auto &Samples() const { return _state->samples; }
@@ -131,8 +191,17 @@ namespace DNDS::Geom::TreeOverset
             for (size_t row = 0; row < _state->samples.size(); ++row)
             {
                 const auto &sample = _state->samples[row];
-                auto point = sample.domain < poses.size() ? poses[sample.domain].Apply(sample.referencePoint) : sample.referencePoint;
-                result.push_back({index(row), sample.domain, std::move(point)});
+                result.push_back({index(row), sample.domain, sample.referencePoint});
+            }
+            if (std::any_of(poses.begin(), poses.end(), [](const auto &pose)
+                            { return !pose.IsIdentity(); }))
+            {
+                const int threads = int(std::min<size_t>(OMP::DistributedThreads(), 1 + result.size() / 256));
+                OMP::ForSetupRowsWithThreads(0, index(result.size()), threads, [&](index row)
+                                             {
+                    auto &site=result[size_t(row)];
+                    if (site.receiverDomain < poses.size() && !poses[site.receiverDomain].IsIdentity())
+                        site.point=poses[site.receiverDomain].Apply(site.point); });
             }
             return result;
         }

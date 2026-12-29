@@ -1700,6 +1700,22 @@ namespace DNDS::Geom::ElementsGeometry
         DNDS_check_throw_info(point.allFinite(), "nonfinite exact geometry point");
         return GeometryPoint(std::make_shared<const Data>(Exact(point)));
     }
+    size_t GeometryPoint::CanonicalByteBound() const
+    {
+        const auto digits = [](const auto &integer) -> size_t
+        {
+            if (integer == 0)
+                return 1;
+            // Ten binary digits need at most four decimal digits. Use
+            // ceil(bits/3), since 2^3 < 10. Sign and slash are separate.
+            const std::decay_t<decltype(integer)> magnitude = boost::multiprecision::abs(integer);
+            return 1 + size_t(boost::multiprecision::msb(magnitude)) / 3;
+        };
+        size_t bound = 0;
+        for (const auto &value : _data->coordinates)
+            bound += 3 + digits(numerator(value)) + digits(denominator(value));
+        return bound;
+    }
     std::string GeometryPoint::CanonicalEncoding() const
     {
         std::string result;
@@ -3549,11 +3565,161 @@ namespace DNDS::Geom::ElementsGeometry
         return PointCell(point);
     }
 
+    namespace
+    {
+        // Each basic operation is rounded once, then moved out by one
+        // representable value. No change to the thread rounding mode. The
+        // scale guard below bounds all intermediates well below overflow.
+        struct AdmissionRange
+        {
+            real lo = 0, hi = 0;
+            static real Down(real x) { return std::nextafter(x, -std::numeric_limits<real>::infinity()); }
+            static real Up(real x) { return std::nextafter(x, std::numeric_limits<real>::infinity()); }
+            static AdmissionRange Around(real x) { return {Down(x), Up(x)}; }
+            real Magnitude() const { return std::max(std::abs(lo), std::abs(hi)); }
+            friend AdmissionRange operator+(AdmissionRange a, AdmissionRange b)
+            {
+                return {Down(a.lo + b.lo), Up(a.hi + b.hi)};
+            }
+            friend AdmissionRange operator-(AdmissionRange a, AdmissionRange b)
+            {
+                return {Down(a.lo - b.hi), Up(a.hi - b.lo)};
+            }
+            friend AdmissionRange operator*(AdmissionRange a, AdmissionRange b)
+            {
+                const auto u = std::minmax({a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi});
+                return {Down(u.first), Up(u.second)};
+            }
+        };
+
+        P1AdmissionPath FilterMapped(P1GeometryView cell, real budget)
+        {
+            using Path = P1AdmissionPath;
+            const bool hex = cell.Type() == Elem::Hex8;
+            if (!hex && cell.Type() != Elem::Prism6)
+                return Path::ExactShape;
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+            return Path::ExactEnvironment;
+#endif
+            if (!std::numeric_limits<real>::is_iec559 || std::numeric_limits<real>::digits != 53 ||
+                std::fegetround() != FE_TONEAREST || !GradualUnderflow())
+                return Path::ExactEnvironment;
+            const auto xyz = cell.Coordinates();
+            if (!(xyz.cwiseAbs().maxCoeff() <= 0x1p64))
+                return Path::ExactScale;
+            using I = AdmissionRange;
+            using Column = std::array<I, 3>;
+            using Matrix = std::array<Column, 3>;
+            std::array<Matrix, 8> vertices;
+            Matrix anchor{};
+            const int n = hex ? 8 : 6;
+            // Registry order on each cap is 00,10,11,01 (hex) or
+            // 00,10,01 (prism). Edge differences include translation error.
+            const auto edge = [&](int first, int last, real factor)
+            {
+                Column column;
+                for (int r = 0; r < 3; ++r)
+                    column[r] = I::Around(xyz(r, last) - xyz(r, first)) * I{factor, factor};
+                return column;
+            };
+            for (int v = 0; v < n; ++v)
+            {
+                auto &j = vertices[v];
+                if (hex)
+                {
+                    const int k = v % 4, cap = v - k;
+                    j[0] = k < 2 ? edge(cap, cap + 1, .5) : edge(cap + 3, cap + 2, .5);
+                    j[1] = k == 0 || k == 3 ? edge(cap, cap + 3, .5) : edge(cap + 1, cap + 2, .5);
+                    j[2] = edge(k, k + 4, .5);
+                }
+                else
+                {
+                    const int k = v % 3, cap = v - k;
+                    j = {edge(cap, cap + 1, 1), edge(cap, cap + 2, 1), edge(k, k + 3, .5)};
+                }
+                for (int c = 0; c < 3; ++c)
+                    for (int r = 0; r < 3; ++r)
+                        anchor[c][r] = anchor[c][r] + j[c][r];
+            }
+            // The anchor is the uniform average of the vertex Jacobians,
+            // including the exact prism centroid (1/3,1/3,0).
+            const I factor = I::Around(real(1) / n);
+            for (auto &col : anchor)
+                for (auto &a : col)
+                    a = a * factor;
+            Matrix adj;
+            for (int i = 0; i < 3; ++i)
+            {
+                const auto &a = anchor[(i + 1) % 3], &b = anchor[(i + 2) % 3];
+                for (int r = 0; r < 3; ++r)
+                {
+                    const int j = (r + 1) % 3, k = (r + 2) % 3;
+                    adj[i][r] = a[j] * b[k] - a[k] * b[j];
+                }
+            }
+            I det{};
+            for (int r = 0; r < 3; ++r)
+                det = det + adj[0][r] * anchor[0][r];
+            // |A_ij| < 2^66, |adj_ij| < 2^134. With d >= 2^-200 and
+            // 1-kappa >= 2^-53, d*(1-kappa)^3 >= 2^-359 and the squared
+            // inverse bound is < 27 * 2^(2*334+106). Both conversions
+            // (including the subsequent sqrt) stay in normal range.
+            if (!(det.lo >= 0x1p-200))
+                return Path::ExactScale;
+            const real limit = I::Down(budget * det.lo);
+            for (int v = 0; v < n; ++v)
+                for (const auto &row : adj)
+                {
+                    real sum = 0;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        I value{};
+                        for (int r = 0; r < 3; ++r)
+                            value = value + row[r] * (vertices[v][c][r] - anchor[c][r]);
+                        sum = I::Up(sum + value.Magnitude());
+                    }
+                    if (!(sum < limit))
+                        return Path::ExactMargin;
+                }
+            return Path::Filtered;
+        }
+    }
+
+    P1Admission AdmitP1Geometry(P1GeometryView cell, const P1VolumePreparationSettings &settings)
+    {
+        if (cell.GetCapabilities().preparation != P1Backend::Mapped)
+            return {cell.ValidateGeometry(), P1AdmissionPath::Direct};
+        const auto budget = settings.maximumRelativeJacobianDeviation;
+        DNDS_check_throw_info(std::isfinite(budget) && budget >= 0 && budget < 1, "invalid mapped P1 regularity budget");
+        const auto path = FilterMapped(cell, budget);
+        if (path == P1AdmissionPath::Filtered)
+            return {QueryStatus::Inside, path};
+        return {PreparedP1Point::Prepare(cell, settings).ValidateGeometry(), path};
+    }
+
     QueryStatus ValidateP1Geometry(P1GeometryView cell, const P1VolumePreparationSettings &settings)
     {
-        if (cell.GetCapabilities().preparation == P1Backend::Mapped)
-            return PreparedP1Point::Prepare(cell, settings).ValidateGeometry();
-        return cell.ValidateGeometry();
+        return AdmitP1Geometry(cell, settings).status;
+    }
+
+    MaterialInterior::MaterialInterior(P1GeometryView cell)
+        : _cell(cell), _mapped(cell.GetCapabilities().preparation == P1Backend::Mapped)
+    {
+        // Standalone membership needs injectivity. The overlay may already
+        // have enforced a stricter, user-selected regularity budget.
+        if (_mapped)
+        {
+            P1VolumePreparationSettings settings;
+            settings.maximumRelativeJacobianDeviation = std::nextafter(real(1), real(0));
+            DNDS_check_throw_info(ValidateP1Geometry(cell, settings) == QueryStatus::Inside,
+                                  "material sites need a certified mapped volume");
+        }
+    }
+
+    bool MaterialInterior::Contains(const GeometryPoint &point) const
+    {
+        const auto status = _mapped ? P1Surface::ClassifyValidatedVolume(_cell, point) : _cell.PointCell(point).status;
+        return status == QueryStatus::Inside;
     }
 
     std::variant<PreparedSimplex, PreparedP1Volume> PrepareP1Cover(const PosedGeometryView &cell,

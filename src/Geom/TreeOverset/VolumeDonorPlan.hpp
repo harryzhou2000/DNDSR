@@ -30,6 +30,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t solidQueries = 0, fluidQueries = 0, sentBytes = 0, receivedBytes = 0;
         uint64_t preparedPointGeometries = 0, mappedExclusionBoxes = 0;
         uint64_t windows = 0, maxWindowPoints = 0, maxEncodedBytes = 0;
+        uint64_t encodedPoints = 0, localCandidates = 0;
         DyadicTree::TreeQueryCounters tree;
         Setup::RoundCounters traffic;
     };
@@ -127,17 +128,26 @@ namespace DNDS::Geom::TreeOverset
                 for (size_t i = first; i < sites.size() && encoded.size() < maxPoints; ++i)
                 {
                     const auto &point = sites[i].point;
-                    auto text = point.CanonicalEncoding();
-                    DNDS_check_throw_info(!text.empty() && text.size() <= pointByteLimit &&
-                                              requestBytes >= header && text.size() <= requestBytes - header,
-                                          "exact volume query exceeds point or request byte budget");
-                    if (remaining < header + text.size())
+                    if (remaining < header)
+                    {
+                        DNDS_check_throw_info(!encoded.empty(), "volume request budget does not cover a point header");
                         break;
+                    }
+                    auto bytes = point.CanonicalByteBound();
+                    std::string text;
+                    if (bytes > pointByteLimit || bytes > remaining - header)
+                    {
+                        text = point.CanonicalEncoding();
+                        bytes = text.size();
+                        DNDS_check_throw_info(bytes && bytes <= pointByteLimit && bytes <= requestBytes - header,
+                                              "exact volume query exceeds point or request byte budget");
+                        if (bytes > remaining - header)
+                            break;
+                    }
                     const auto box = root.LatticeEnclosure(point.Bounds());
                     DNDS_check_throw_info(box, "required volume query lies outside the background root");
-                    remaining -= header + text.size();
-                    largest = std::max(largest, text.size());
-                    payload += text.size();
+                    remaining -= header + bytes;
+                    largest = std::max(largest, bytes);
                     boxes.push_back(*box);
                     encoded.push_back(std::move(text));
                 }
@@ -159,7 +169,7 @@ namespace DNDS::Geom::TreeOverset
 
         /// Every coupling rank serves this window, including ranks with
         /// no outgoing sites. All transfer submission stays on the controller.
-        static void LocateWindow(State &result, const Window &window, size_t largest,
+        static void LocateWindow(State &result, Window &window, size_t largest,
                                  const RootGeometry<dim> &root, const std::vector<ElementsGeometry::RigidPose> &poses,
                                  size_t pointByteLimit, size_t requestBytes, size_t replyBytes)
         {
@@ -170,7 +180,7 @@ namespace DNDS::Geom::TreeOverset
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
             const auto bodies = epoch.Foreground().size();
-            const auto &encoded = window.encoded;
+            auto &encoded = window.encoded;
             const auto leaves = tree.IntersectBoxes(window.boxes);
             Accumulate(result.counters.tree, leaves.counters);
             struct Request
@@ -185,6 +195,30 @@ namespace DNDS::Geom::TreeOverset
                 tree.ValidateFor(leaves);
                 DNDS_check_throw_info(capacity,"one exact donor request or response exceeds the byte budget"); });
             const auto candidates = leaves.leaves.Read();
+            // Closed contacts can include local and remote leaves for the
+            // same query. Keep all candidates. Only format a point when at
+            // least one remote consumer needs it or the guard needed proof.
+            context->LocalStage([&]
+                                {
+                const auto count = index(encoded.size());
+                const int threads = int(std::min<index>(OMP::DistributedThreads(),1+count/512));
+                OMP::ForSetupRowsWithThreads(0,count,threads,[&](index q)
+                {
+                    if (!encoded[q].empty()) return;
+                    for (const auto &hit : candidates.BorrowRow(q))
+                        if (hit.owner != tree.Rank())
+                        {
+                            encoded[q] = result.queries[window.first+size_t(q)].point.CanonicalEncoding();
+                            DNDS_check_throw_info(encoded[q].size() <= window.largest, "invalid rational wire bound");
+                            break;
+                        }
+                });
+                for (const auto &text : encoded)
+                {
+                    window.payload += text.size();
+                    result.counters.encodedPoints += !text.empty();
+                }
+                result.counters.maxEncodedBytes=std::max<uint64_t>(result.counters.maxEncodedBytes,window.payload); });
             size_t queryCursor = 0, candidateCursor = 0;
             // Cache the material inverse only on demand. A stage with a
             // sparse receiver set must not prepare the entire volume overlay.
@@ -208,6 +242,7 @@ namespace DNDS::Geom::TreeOverset
                 const auto query=queryCursor;
                 if(candidateCursor==hits.size()){++queryCursor;candidateCursor=0;}
                 if(leaf.owner!=tree.Rank())result.counters.sentBytes+=3*sizeof(index)+encoded[query].size();
+                else ++result.counters.localCandidates;
                 ++result.counters.leafCandidates;
                 return Packet{leaf.owner,{index(query),leaf.local}}; }, [&](const auto &requests, const auto &requestRoute)
                                       {
@@ -218,8 +253,10 @@ namespace DNDS::Geom::TreeOverset
                     [&](size_t row,auto out) { out[0]=index(row); out[1]=requests[row].second.leaf;
                         out[2]=result.queries[window.first+size_t(requests[row].second.query)].receiverDomain; },3);
                 points=Runtime::BuildArrayRows<uint8_t>(requests.size(),
-                    [&](size_t row) { return encoded[size_t(requests[row].second.query)].size(); },
-                    [&](size_t row,auto out) { const auto &text=encoded[size_t(requests[row].second.query)];
+                    [&](size_t row) { return requests[row].first==tree.Rank() ? size_t(0) : encoded[size_t(requests[row].second.query)].size(); },
+                    [&](size_t row,auto out) {
+                        if (requests[row].first==tree.Rank()) return;
+                        const auto &text=encoded[size_t(requests[row].second.query)];
                         std::copy(text.begin(),text.end(),out.begin()); }); });
             TransferColumns(requestRoute.Route(), metadata, points);
             Runtime::Array<index> replyIds;
@@ -254,12 +291,20 @@ namespace DNDS::Geom::TreeOverset
                         const auto leaf=record[1],receiver=record[2];
                         DNDS_check_throw_info(leaf>=0 && leaf<tree.OwnedCount() && receiver>=0 && uint64_t(receiver)<=bodies,
                                               "invalid routed volume query leaf/domain");
-                        const auto bytes=payload.BorrowRow(row);
-                        DNDS_check_throw_info(bytes.size()<=pointByteLimit,"received exact point exceeds its payload limit");
-                        std::string text(bytes.begin(),bytes.end());
-                        const auto point=ElementsGeometry::GeometryPoint::FromCanonicalEncoding(text,pointByteLimit);
+                        const auto point = [&] {
+                            if (row >= begin && row < end)
+                            {
+                                const auto &self = requests.at(size_t(record[0]));
+                                DNDS_check_throw_info(self.first == tree.Rank(), "invalid self volume route");
+                                return result.queries[window.first+size_t(self.second.query)].point;
+                            }
+                            const auto bytes=payload.BorrowRow(row);
+                            DNDS_check_throw_info(bytes.size() && bytes.size()<=pointByteLimit,"received exact point exceeds its payload limit");
+                            localWork.receivedBytes+=3*sizeof(index)+bytes.size();
+                            return ElementsGeometry::GeometryPoint::FromCanonicalEncoding(
+                                std::string(bytes.begin(),bytes.end()),pointByteLimit);
+                        }();
                         const auto pointBounds=point.Bounds();
-                        if (row < begin || row >= end) localWork.receivedBytes+=3*sizeof(index)+bytes.size();
                         auto answer=ids.BorrowRow(row);
                         answer[0]=record[0]; answer[1]=0;
                         for (int field=2;field<6;++field) answer[field]=-1;
@@ -367,7 +412,19 @@ namespace DNDS::Geom::TreeOverset
                     result.counters.sentBytes+=back.SendRows()[size_t(peer)].size()*(6*sizeof(index)+4*sizeof(real));
                     result.counters.receivedBytes+=back.ReceiveRows()[size_t(peer)].size()*(6*sizeof(index)+4*sizeof(real));
                 }
-                for (size_t row=0;row<requests.size();++row)
+                // Credits compact a sorted query stream without reordering.
+                // Split only between queries so one worker owns every tie.
+                const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1+requests.size()/512));
+                const auto split = [&](index part)
+                {
+                    size_t row = requests.size()*size_t(part)/size_t(parts);
+                    while (row && row<requests.size() && requests[row-1].second.query == requests[row].second.query) ++row;
+                    return row;
+                };
+                OMP::ForSetupRowsWithThreads(0,parts,parts,[&](index part)
+                {
+                const auto last = split(part+1);
+                for (size_t row=split(part);row<last;++row)
                 {
                     const auto answer=ids.BorrowRow(row);
                     DNDS_check_throw_info(answer[0]==index(row) && (answer[1]==0 || answer[1]==1),"mismatched volume query reply");
@@ -386,11 +443,11 @@ namespace DNDS::Geom::TreeOverset
                         output.donorDomain=uint32_t(answer[2]);
                         output.match.queryId=result.queries[query].id;
                         output.match.donorCellId=answer[5]; output.match.donorRank=int(answer[3]); output.match.donorOwnedCell=answer[4];
-                        output.match.receiverPoint=result.queries[query].point.Approximate().value;
                         for (int axis=0;axis<3;++axis) output.match.donorPoint[axis]=locations.View()(row,axis);
                         output.match.coordinateError=locations.View()(row,3);
                     }
                 }
+            });
             }); }, traffic);
         }
 
@@ -435,7 +492,7 @@ namespace DNDS::Geom::TreeOverset
                 window.first = first;
                 context->LocalStage([&]
                                     { window.Pack(root, result->queries, pointByteLimit, requestBytes); });
-                // A nonempty encoding is mandatory. The maximum is also the
+                // The maximum wire bound on a nonempty window is the
                 // collective termination test, independent of the local size.
                 const auto largest = MPI::AllreduceValue<MPI::Reduction::Max>(uint64_t(window.largest), context->Communicator());
                 if (!largest)
@@ -443,22 +500,36 @@ namespace DNDS::Geom::TreeOverset
                 auto &stats = result->counters;
                 ++stats.windows;
                 stats.maxWindowPoints = std::max<uint64_t>(stats.maxWindowPoints, window.encoded.size());
-                stats.maxEncodedBytes = std::max<uint64_t>(stats.maxEncodedBytes, window.payload);
                 LocateWindow(*result, window, largest, root, poses, pointByteLimit, requestBytes, replyBytes);
                 first += window.encoded.size();
             }
             context->LocalStage([&]
                                 {
-                for (auto &location:result->locations)
+                const auto count = index(result->locations.size());
+                const int threads = int(std::min<index>(OMP::DistributedThreads(),1+count/512));
+                OMP::ForSetupRowsWithThreads(0,count,threads,[&](index i)
+                {
+                    auto &location = result->locations[size_t(i)];
                     if (location.solid)
                     {
-                        location.donorDomain=UINT32_MAX; location.match={}; ++result->counters.solidQueries;
+                        location.donorDomain=UINT32_MAX; location.match={};
                     }
                     else
                     {
                         DNDS_check_throw_info(location.donorDomain!=UINT32_MAX,"required fluid volume query has no active FG-BG donor");
-                        ++result->counters.fluidQueries;
-                    } });
+                        // Receiver coordinates are numerical output only.
+                        // Keep the donor's certified conversion error intact.
+                        const auto &point=result->queries[size_t(i)].point;
+                        auto rounded=point.Rounded();
+                        // Below 2^500 even the crude norm bound 3*(2^501)^2
+                        // fits. Retain the old overflow guard at extreme scale.
+                        if (rounded.cwiseAbs().maxCoeff() > 0x1p500)
+                            rounded=point.Approximate().value;
+                        location.match.receiverPoint=rounded;
+                    }
+                });
+                for (const auto &location : result->locations) result->counters.solidQueries+=location.solid;
+                result->counters.fluidQueries=result->locations.size()-result->counters.solidQueries; });
             // A multi-domain consumer may need its own rank translation and one
             // return channel per directed connection.
             if (buildRoutes)

@@ -183,6 +183,8 @@ namespace DNDS::Cauchy
                 real begin = 0, end = 0;
                 std::optional<O::FaceSamplingLayout<dim>> layout;
                 uint64_t sizeVersion = 0;
+                double layoutSeconds = 0, locateSeconds = 0;
+                O::VolumeQueryCounters initialQueries{};
             };
 
             ssp<R::CommunicationContext> context;
@@ -235,6 +237,15 @@ namespace DNDS::Cauchy
                 Json result;
                 result["overlay"] = {
                     {"ownedPrimitives", hits.ownedPrimitives},
+                    {"admissionSeconds", hits.admissionSeconds},
+                    {"incidenceSeconds", hits.incidenceSeconds},
+                    {"admissionDirect", hits.admission.direct},
+                    {"admissionReused", hits.admission.reused},
+                    {"snappedChecks", hits.admission.snapped},
+                    {"snappedReused", hits.admission.snappedReused},
+                    {"mappedAdmission", hits.admission.mapped},
+                    {"fillNodeVisits", hits.fillNodeVisits},
+                    {"peerScratchBytes", hits.peerScratchBytes},
                     {"requestedIncidences", hits.requestedIncidences},
                     {"servedIncidences", hits.servedIncidences},
                     {"remoteRequestedIncidences", hits.remoteRequestedIncidences},
@@ -248,6 +259,9 @@ namespace DNDS::Cauchy
                     {"geometryReceivedBytes", hits.geometryReceivedBytes},
                     {"peakPendingRows", hits.peakPendingRows},
                     {"peakReceivedRows", hits.peakReceivedRows}};
+                const auto &queries = current->initialQueries;
+                result["initialDonors"] = {
+                    {"layoutSeconds", current->layoutSeconds}, {"locateSeconds", current->locateSeconds}, {"queries", queries.queries}, {"candidates", queries.leafCandidates}, {"localCandidates", queries.localCandidates}, {"encoded", queries.encodedPoints}, {"sentBytes", queries.sentBytes}, {"receivedBytes", queries.receivedBytes}, {"pointTests", queries.pointTests}, {"prepared", queries.preparedPointGeometries}, {"windows", queries.windows}, {"maxEncodedBytes", queries.maxEncodedBytes}, {"peakReplyBytes", queries.traffic.peakReplyBytes}};
                 result["wall"] = {
                     {"ownedFaces", wall.ownedFaces},
                     {"wallFaces", wall.wallFaces},
@@ -621,8 +635,9 @@ namespace DNDS::Cauchy
                                               "active BG center in unresolved solid at local leaf " + std::to_string(i) +
                                               ". Refine the background or reduce the overlap");
                     } });
-                auto layout = O::FaceSamplingLayout<dim>::Build(active, 1, [&](uint32_t d, const auto &, Geom::Elem::ElemType type)
-                                                                {
+                const auto layoutStart = MPI_Wtime();
+                auto layout = O::FaceSamplingLayout<dim>::BuildByType(active, 1, [&](uint32_t d, Geom::Elem::ElemType type)
+                                                                      {
                     std::vector<O::FacialSamplePoint> points(1);
                     const auto &numerics = config.Domains()[ids[d]].settings.numerics;
                     if (numerics.reconstruction == "variational")
@@ -632,6 +647,7 @@ namespace DNDS::Cauchy
                             points.push_back({false, std::get<0>(rule.GetQuadraturePointInfo(q)), 1});
                     }
                     return points; }, true);
+                frame.layoutSeconds = MPI_Wtime() - layoutStart;
                 if (group.motionInterval > 0)
                     context->LocalStage([&]
                                         {
@@ -656,7 +672,10 @@ namespace DNDS::Cauchy
                 frame.layout.emplace(std::move(layout));
                 std::unordered_map<index, int> bgZones;
                 ssp<Plan> plan;
+                const auto locateStart = MPI_Wtime();
                 auto lanes = Locate(config, frame, acceptedTime, plan, bgZones, diagnostics);
+                frame.locateSeconds = MPI_Wtime() - locateStart;
+                frame.initialQueries = plan->Donors().Counters();
                 context->LocalStage([&]
                                     {
                     for (size_t b = 0; b < bodies; ++b)

@@ -16,12 +16,12 @@ struct NativeFixture
     O::NativeFieldBundle fields;
 };
 
-static NativeFixture WithFields(DNDS::ssp<G::UnstructuredMesh> mesh)
+static NativeFixture WithFields(DNDS::ssp<G::UnstructuredMesh> mesh, bool separate = false)
 {
     NativeFixture result;
     result.mesh = std::move(mesh);
     const auto ns = result.mesh->Entities(G::EntityKind::Node), cs = result.mesh->Entities(G::EntityKind::Cell);
-    R::Array<double> nodal(R::RowLayout::Dense(size_t(ns.NumOwned()), 2, 5));
+    R::Array<double> nodal(R::RowLayout::Dense(size_t(ns.NumOwned()), separate ? 4 : 2, 5));
     R::Array<double> error(R::RowLayout::Dense(size_t(cs.NumOwned()), 1));
     R::Array<double> values(R::RowLayout::Dense(size_t(cs.NumOwned()), 3, 7));
     {
@@ -30,6 +30,11 @@ static NativeFixture WithFields(DNDS::ssp<G::UnstructuredMesh> mesh)
         {
             n.View()(size_t(row), 0) = double(result.mesh->OriginalEntityId(G::EntityKind::Node, row)) / 128;
             n.View()(size_t(row), 1) = .125;
+            if (separate)
+            {
+                n.View()(size_t(row), 2) = 4. + n.View()(size_t(row), 0);
+                n.View()(size_t(row), 3) = .25;
+            }
         }
         for (DNDS::index row = 0; row < cs.NumOwned(); ++row)
         {
@@ -93,4 +98,49 @@ static NativeFixture Fixture(const DNDS::MPIInfo &mpi, const std::shared_ptr<R::
     auto state = G::ConstructNativeMesh(std::move(input), options);
     state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
     return WithFields(G::UnstructuredMesh::FromNative(mpi, std::move(state)));
+}
+
+/// One warped parent with independently distributed node and boundary rows.
+static NativeFixture MappedFixture(const DNDS::MPIInfo &mpi, G::Elem::ElemType type = G::Elem::Hex8, bool separate = false)
+{
+    G::Elem::Element cell{type};
+    const auto count = cell.GetNumNodes();
+    const auto nr = DNDS::EvenSplitRange(mpi.rank, mpi.size, count);
+    const auto br = DNDS::EvenSplitRange(mpi.rank, mpi.size, cell.GetNumFaces());
+    const auto nodes = G::EntitySpace::CreateOwned(G::EntityKind::Node, mpi, nr.second - nr.first);
+    const auto cells = nodes.CreateSibling(G::EntityKind::Cell, mpi.rank == 0 ? 1 : 0);
+    const auto boundaries = nodes.CreateSibling(G::EntityKind::Bnd, br.second - br.first);
+    const auto face = [&](size_t row)
+    { return cell.ObtainFace(int(br.first + row)); };
+    auto cones = R::BuildArrayRows<DNDS::index>(size_t(cells.NumOwned()), [&](size_t)
+                                                { return size_t(count); }, [&](size_t, auto row)
+                                                { for (int i = 0; i < count; ++i) row[i] = i; }, count);
+    auto bcones = R::BuildArrayRows<DNDS::index>(size_t(boundaries.NumOwned()), [&](size_t row)
+                                                 { return size_t(face(row).GetNumNodes()); }, [&](size_t row, auto out)
+                                                 {
+            const std::array<DNDS::index,8> ids{0,1,2,3,4,5,6,7};
+            std::array<DNDS::index,4> corners{};
+            cell.ExtractFaceNodes(int(br.first + row), ids, corners);
+            std::copy_n(corners.begin(), face(row).GetNumNodes(), out.begin()); });
+    const auto reference = G::Elem::GetStandardCoord(type);
+    auto coordinates = R::BuildArrayRows<double>(size_t(nodes.NumOwned()), [](size_t)
+                                                 { return size_t(3); }, [&](size_t row, auto out)
+                                                 {
+            const auto node=nr.first+DNDS::index(row);
+            for (int axis=0;axis<3;++axis) out[size_t(axis)]=.5+.25*reference(axis,node);
+            out[0]+=(out[1]-.5)*(out[2]-.5)/8; }, 3);
+    auto cellInfo = R::BuildArrayRows<G::ElemInfo>(size_t(cells.NumOwned()), [](size_t)
+                                                   { return size_t(1); }, [&](size_t, auto out)
+                                                   { out[0] = G::ElemInfo{type, G::INTERNAL_ZONE}; }, 1);
+    auto bndInfo = R::BuildArrayRows<G::ElemInfo>(size_t(boundaries.NumOwned()), [](size_t)
+                                                  { return size_t(1); }, [&](size_t row, auto out)
+                                                  { out[0] = G::ElemInfo{face(row).type, G::BC_ID_DEFAULT_FAR}; }, 1);
+    G::NativeMeshInput input{mpi, 3, cells, nodes, boundaries, cones, bcones, coordinates, cellInfo, bndInfo, {}};
+    for (const auto &space : {nodes, cells, boundaries})
+        input.ids.emplace(space.Kind(), R::BuildArrayRows<DNDS::index>(size_t(space.NumOwned()), [](size_t)
+                                                                       { return size_t(1); }, [&](size_t row, auto out)
+                                                                       { out[0] = 100 + space.LocalToGlobal(DNDS::index(row)); }, 1));
+    auto state = G::ConstructNativeMesh(std::move(input));
+    state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
+    return WithFields(G::UnstructuredMesh::FromNative(mpi, std::move(state)), separate);
 }

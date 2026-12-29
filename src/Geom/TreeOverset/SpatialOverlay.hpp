@@ -9,12 +9,45 @@
 #include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Core/CheckedSize.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
+#include <chrono>
 #include <cstring>
 #include <set>
 #include <map>
 
 namespace DNDS::Geom::TreeOverset
 {
+    template <int dim>
+    class TreeOversetManager;
+
+    /// Counts refer to owned material rows. The optional symmetry projection
+    /// has a distinct certificate and is never used for interpolation.
+    struct AdmissionCounts
+    {
+        uint64_t direct = 0, reused = 0, snapped = 0, snappedReused = 0;
+        // By element (Hex8, Prism6, Pyramid5) and mapped decision
+        // (filter, unsupported filter, environment, scale, margin).
+        std::array<std::array<uint64_t, 5>, 3> mapped{};
+        void Merge(const AdmissionCounts &other)
+        {
+            direct += other.direct;
+            reused += other.reused;
+            snapped += other.snapped;
+            snappedReused += other.snappedReused;
+            for (size_t t = 0; t < mapped.size(); ++t)
+                for (size_t j = 0; j < mapped[t].size(); ++j)
+                    mapped[t][j] += other.mapped[t][j];
+        }
+        void Record(Elem::ElemType type, ElementsGeometry::P1AdmissionPath path)
+        {
+            using Path = ElementsGeometry::P1AdmissionPath;
+            if (path == Path::Direct)
+                ++direct;
+            else
+                ++mapped[type == Elem::Hex8 ? 0 : (type == Elem::Prism6 ? 1 : 2)][size_t(path) - size_t(Path::Filtered)];
+        }
+    };
+
     struct OverlayCounters
     {
         uint64_t ownedPrimitives = 0, requestedIncidences = 0, servedIncidences = 0;
@@ -28,6 +61,9 @@ namespace DNDS::Geom::TreeOverset
         {
             return CheckedSize::Add(CheckedSize::Add(incidenceBytes, reverseBytes), CheckedSize::Add(importedBytes, boundsBytes));
         }
+        AdmissionCounts admission;
+        double admissionSeconds = 0, incidenceSeconds = 0;
+        uint64_t fillNodeVisits = 0, peerScratchBytes = 0;
         DyadicTree::TreeQueryCounters treeQueries;
         Setup::ExchangeCounters headers;
     };
@@ -117,7 +153,7 @@ namespace DNDS::Geom::TreeOverset
         /// A world AABB can straddle the symmetry plane solely because
         /// of rotation. Admit the original half using the actual vertices.
         /// A first-order map is a convex combination of its vertices.
-        static QueryBox Bounds(const State &s, const RootGeometry<dim> &world, const MaterialCell &cell, bool validate)
+        static QueryBox Bounds(const State &s, const RootGeometry<dim> &world, const MaterialCell &cell, bool validate, bool certified = false, OptionalRef<AdmissionCounts> counts = {})
         {
             const auto b = cell.body;
             const auto &pose = s.poses[b];
@@ -150,7 +186,14 @@ namespace DNDS::Geom::TreeOverset
                 auto logical = cell;
                 if (s.Snap(logical))
                 {
-                    if (validate)
+                    if (counts)
+                    {
+                        if (certified)
+                            ++counts->snappedReused;
+                        else
+                            ++counts->snapped;
+                    }
+                    if (validate && !certified)
                         DNDS_check_throw_info(ElementsGeometry::ValidateP1Geometry(logical.Geometry(), s.geometrySettings) ==
                                                   ElementsGeometry::QueryStatus::Inside,
                                               "fitted symmetry tolerance collapses or invalidates a P1 cell");
@@ -180,21 +223,66 @@ namespace DNDS::Geom::TreeOverset
             return *world.NormalizedLatticeEnclosure(query, true);
         }
 
-        /// Count distinct destination ranks without retaining a second
-        /// source list or any hit pairs. This is the same closed SFC walk as
-        /// the streaming emitter. All slot counts share one control vector.
+        /// Synchronous rank discovery on immutable directory data. Scratch
+        /// holds at most max(65536,P) peer IDs, independent of the FG count.
+        /// The controller consumes rows in source order in both passes.
+        struct PeerBlock
+        {
+            std::vector<int> ranks;
+            std::vector<size_t> lengths;
+            size_t first = 0, stride = 0;
+
+            size_t End() const { return first + lengths.size(); }
+            size_t Offset(size_t row) const { return (row - first) * stride; }
+            size_t Count(size_t row) const { return lengths[row - first]; }
+
+            DNDS_LOCAL_OPERATOR void Fill(State &s, const std::vector<Box> &boxes, size_t start)
+            {
+                const auto &tree = s.tree;
+                stride = size_t(tree.Size() - 1);
+                first = start;
+                const size_t n = std::min({s.owned.size() - start, size_t(16384), std::max(size_t(1), 65536 / stride)});
+                lengths.resize(n);
+                ranks.resize(n * stride);
+                const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1 + n / 256));
+                std::vector<uint64_t> visits(static_cast<size_t>(parts));
+                OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index part)
+                                             {
+                    DyadicTree::TreePredicateQueryCounters work;
+                    for (size_t i=n*part/parts;i<n*(part+1)/parts;++i)
+                    {
+                        size_t count=0;
+                        tree.VisitIntersectingRanks(boxes[first+i], [](const auto &){ return true; }, [&](int peer)
+                        {
+                            if (peer==tree.Rank()) return;
+                            DNDS_check_throw_info(count<stride,"duplicate FG export rank");
+                            ranks[i*stride+count++]=peer;
+                        }, &work);
+                        lengths[i]=count;
+                    }
+                    visits[part]=work.tree.routeNodeVisits; });
+                auto &c = s.counters;
+                for (auto value : visits)
+                    c.treeQueries.routeNodeVisits += value;
+                c.treeQueries.servedQueries += n;
+                c.peerScratchBytes = std::max<uint64_t>(c.peerScratchBytes, ranks.capacity() * sizeof(int) + lengths.capacity() * sizeof(size_t) + visits.capacity() * sizeof(uint64_t));
+            }
+        };
+
         DNDS_LOCAL_OPERATOR static void CountExports(State &s, const std::vector<Box> &boxes,
                                                      std::vector<uint64_t> &counts)
         {
             counts.assign(size_t(s.tree.Size()), 0);
             if (s.tree.Size() == 1)
                 return;
-            DyadicTree::TreePredicateQueryCounters visits;
-            for (const auto &box : boxes)
-                s.tree.VisitIntersectingRanks(box, [](const auto &)
-                                              { return true; }, [&](int peer)
-                                              { if (peer != s.tree.Rank()) ++counts[size_t(peer)]; }, &visits);
-            s.counters.treeQueries.routeNodeVisits += visits.tree.routeNodeVisits;
+            PeerBlock block;
+            while (block.End() < s.owned.size())
+            {
+                block.Fill(s, boxes, block.End());
+                for (size_t row = block.first; row < block.End(); ++row)
+                    for (size_t k = 0; k < block.Count(row); ++k)
+                        ++counts[size_t(block.ranks[block.Offset(row) + k])];
+            }
         }
 
         /// One count per coupling rank. Sizing both directions before their
@@ -214,24 +302,22 @@ namespace DNDS::Geom::TreeOverset
             const auto &tree = s.tree;
             const auto context = tree.Context();
             const RootGeometry<dim> root(s.root, tree.Topology().Height());
-            size_t next = 0, cursor = 0;
-            std::vector<int> peers;
+            size_t next = 0, cursor = 0, end = 0;
+            PeerBlock block;
             Record record{};
-            DyadicTree::TreePredicateQueryCounters visits;
             Setup::RoundCounters rounds;
             // The SFC traversal emits each intersected rank exactly once.
             // Keep one source and its peers across a chunk boundary.
             Setup::SendRows<width>(context, capacity * sizeof(Record), [&]() -> std::optional<Packet>
                                    {
-                while (cursor == peers.size())
+                while (cursor == end)
                 {
-                    if (next == s.owned.size()) return {};
-                    peers.clear();
-                    cursor = 0;
+                    if (tree.Size()==1 || next == s.owned.size()) return {};
+                    if (next==block.End()) block.Fill(s,boxes,next);
                     const size_t row = next++;
-                    tree.VisitIntersectingRanks(boxes[row], [](const auto &) { return true; },
-                        [&](int peer) { if (peer != tree.Rank()) peers.push_back(peer); }, &visits);
-                    if (peers.empty()) continue;
+                    cursor=block.Offset(row);
+                    end=cursor+block.Count(row);
+                    if (cursor==end) continue;
                     const auto cell = s.owned[row];
                     record[0] = uint64_t(tree.Rank());
                     record[1] = row;
@@ -243,7 +329,7 @@ namespace DNDS::Geom::TreeOverset
                     const auto values = MaterialPayload::Encode(cell);
                     std::memcpy(record.data() + 7, values.data(), sizeof(values));
                 }
-                return Packet{peers[cursor++], record}; }, [&](const auto &p)
+                return Packet{block.ranks[cursor++], record}; }, [&](const auto &p)
                                    {
                 DNDS_check_throw_info(p[0] < uint64_t(tree.Size()) && p[0] != uint64_t(tree.Rank()) &&
                                           p[1] <= INT64_MAX && p[2] <= INT64_MAX && p[3] < s.padding.size() &&
@@ -268,8 +354,6 @@ namespace DNDS::Geom::TreeOverset
                 s.bounds.push_back(box);
                 boxes.push_back(Envelope(s, root, box, cell.body)); }, rounds);
             auto &c = s.counters;
-            c.treeQueries.routeNodeVisits += visits.tree.routeNodeVisits;
-            c.treeQueries.servedQueries = visits.tree.servedQueries;
             c.remoteGeometrySentRows = rounds.requests.sentRows;
             c.geometrySentBytes = c.remoteGeometrySentRows * MaterialPayload::Width * sizeof(real);
             c.geometryReceivedBytes = c.remoteGeometryReceivedRows * MaterialPayload::Width * sizeof(real);
@@ -292,33 +376,77 @@ namespace DNDS::Geom::TreeOverset
             reverseCounts.assign(size_t(s.tree.Size()), 0);
             std::vector<size_t> lengths(size_t(s.tree.OwnedCount()));
             c.lengthScratchBytes = lengths.capacity() * sizeof(size_t);
-            DyadicTree::TreePredicateQueryCounters visits;
-            for (size_t h = 0; h < boxes.size(); ++h)
+            // Two walks, one cursor per leaf and one counter per worker.
+            // Atomic reservations avoid both a per-worker tree histogram
+            // and a second copy of the entire incidence relation.
+            const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1 + boxes.size() / 1024));
+            struct alignas(64) Work
             {
-                const auto first = visits.emittedLeaves;
-                s.tree.VisitOwnedLeaves(boxes[h], [](const auto &)
-                                        { return true; }, [&](index row)
-                                        { ++lengths[size_t(row)]; }, &visits);
-                c.uniqueSupportGeometry += visits.emittedLeaves != first;
-                if (h >= s.owned.size())
+                uint64_t unique = 0, remote = 0;
+                DyadicTree::TreePredicateQueryCounters count, fill;
+            };
+            std::vector<Work> workers(static_cast<size_t>(parts));
+            OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index part)
+                                         {
+                auto &work = workers[part];
+                for (size_t h=boxes.size()*part/parts;h<boxes.size()*(part+1)/parts;++h)
                 {
-                    DNDS_check_throw_info(visits.emittedLeaves > first, "routed FG has no local leaf");
-                    c.remoteServedIncidences += visits.emittedLeaves - first;
-                    reverseCounts[size_t(s.imports[h - s.owned.size()].rank)] += visits.emittedLeaves - first;
-                }
+                    const auto first = work.count.emittedLeaves;
+                    s.tree.VisitOwnedLeaves(boxes[h], [](const auto &) { return true; }, [&](index row)
+                    {
+#if defined(DNDS_USE_OMP)
+#    pragma omp atomic update
+#endif
+                        ++lengths[size_t(row)];
+                    }, &work.count);
+                    const auto added = work.count.emittedLeaves-first;
+                    work.unique += added != 0;
+                    if (h >= s.owned.size())
+                    {
+                        DNDS_check_throw_info(added, "routed FG has no local leaf");
+                        work.remote+=added;
+                        const auto peer=size_t(s.imports[h - s.owned.size()].rank);
+#if defined(DNDS_USE_OMP)
+#    pragma omp atomic update
+#endif
+                        reverseCounts[peer]+=added;
+                    }
+                } });
+            for (const auto &work : workers)
+            {
+                c.servedIncidences += work.count.emittedLeaves;
+                c.treeQueries.localNodeVisits += work.count.tree.localNodeVisits;
+                c.uniqueSupportGeometry += work.unique;
+                c.remoteServedIncidences += work.remote;
             }
-            c.servedIncidences = visits.emittedLeaves;
-            c.treeQueries.localNodeVisits += visits.tree.localNodeVisits;
             c.incidenceBytes = CheckedSize::Add(CheckedSize::Multiply(lengths.size() + 1, sizeof(size_t)),
                                                 CheckedSize::Multiply(CheckedSize::Cast<size_t>(c.servedIncidences), sizeof(index)));
             s.CheckTables();
             s.leafSupport = Runtime::Array<index>(Runtime::RowLayout::Ragged(lengths));
             std::fill(lengths.begin(), lengths.end(), size_t(0));
             auto write = s.leafSupport.Write();
-            for (size_t h = 0; h < boxes.size(); ++h)
-                s.tree.VisitOwnedLeaves(boxes[h], [](const auto &)
-                                        { return true; }, [&](index row)
-                                        { write.View()(size_t(row), lengths[size_t(row)]++) = index(h); });
+            const auto out = write.View();
+            OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index part)
+                                         {
+                for (size_t h=boxes.size()*part/parts;h<boxes.size()*(part+1)/parts;++h)
+                    s.tree.VisitOwnedLeaves(boxes[h], [](const auto &){ return true; }, [&](index row)
+                    {
+                        size_t slot;
+#if defined(DNDS_USE_OMP)
+#    pragma omp atomic capture
+#endif
+                        slot = lengths[size_t(row)]++;
+                        out(row, slot) = index(h);
+                    },&workers[part].fill); });
+            for (const auto &work : workers)
+                c.fillNodeVisits += work.fill.tree.localNodeVisits;
+            // Restore the serial material order, including imported handles.
+            OMP::ForSetupRowsWithThreads(0, index(lengths.size()), parts, [&](index leaf)
+                                         {
+                const auto n = lengths[size_t(leaf)];
+                DNDS_check_throw_info(n == size_t(out.RowSize(leaf)), "incomplete overlay support row");
+                if (parts>1 && n>1)
+                    std::sort(out.Row(leaf),out.Row(leaf)+n); });
         }
 
         /// Local reverse queries traverse the same tree. Only remote hits
@@ -402,6 +530,22 @@ namespace DNDS::Geom::TreeOverset
                                     std::vector<FittedSymmetry> symmetry = {}, size_t capacity = 32768,
                                     uint64_t maximumOverlayBytesPerRank = 0)
         {
+            return BuildMaterial(tree, root, std::move(owned), std::move(padding), revision, std::move(poses),
+                                 geometrySettings, std::move(symmetry), capacity, maximumOverlayBytesPerRank, {});
+        }
+
+    private:
+        friend class TreeOversetManager<dim>;
+
+        /// Only the epoch manager can attest a complete native body. Ordinary
+        /// row vectors and restarted meshes always enter without provenance.
+        static SpatialOverlay BuildMaterial(const TreeType &tree, const Cartesian::CartesianRoot<dim> &root,
+                                            MaterialRows owned, std::vector<real> padding, uint64_t revision,
+                                            std::vector<ElementsGeometry::RigidPose> poses,
+                                            ElementsGeometry::P1VolumePreparationSettings geometrySettings,
+                                            std::vector<FittedSymmetry> symmetry, size_t capacity,
+                                            uint64_t maximumOverlayBytesPerRank, const std::vector<uint8_t> &certified)
+        {
             const auto context = tree.Context();
             Setup::ControlRecord controls;
             std::shared_ptr<State> result;
@@ -470,8 +614,10 @@ namespace DNDS::Geom::TreeOverset
                 result->CheckTables();
                 boxes.resize(count);
                 result->bounds.resize(count);
+                const auto start = std::chrono::steady_clock::now();
                 std::vector<std::pair<uint32_t, index>> ids(count);
                 const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1 + count / 2048));
+                std::vector<AdmissionCounts> stats(static_cast<size_t>(parts));
                 OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index part)
                 {
                     for (size_t row = count * part / parts; row < count * (part + 1) / parts; ++row)
@@ -480,14 +626,25 @@ namespace DNDS::Geom::TreeOverset
                         cell.Validate(dim);
                         DNDS_check_throw_info(cell.body < result->padding.size(), "FG cell has no agreed body");
                         ids[row] = {cell.body, cell.persistentId};
-                        DNDS_check_throw_info(ElementsGeometry::ValidateP1Geometry(cell.Geometry(), geometrySettings) == ElementsGeometry::QueryStatus::Inside,
-                                              "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
-                        const auto bounds = Bounds(*result, world, cell, true);
+                        const bool reuse = !certified.empty() && certified.at(cell.body);
+                        if (reuse)
+                            ++stats[part].reused;
+                        else
+                        {
+                            const auto admission = ElementsGeometry::AdmitP1Geometry(cell.Geometry(),geometrySettings);
+                            DNDS_check_throw_info(admission.status == ElementsGeometry::QueryStatus::Inside,
+                                                  "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
+                            stats[part].Record(cell.type,admission.path);
+                        }
+                        const auto bounds = Bounds(*result, world, cell, true, reuse, std::ref(stats[part]));
                         result->bounds[row] = bounds;
                         boxes[row] = Envelope(*result, world, bounds, cell.body);
                     }
                 });
+                for (const auto &part : stats)
+                    result->counters.admission.Merge(part);
                 std::sort(ids.begin(), ids.end());
+                result->counters.admissionSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
                 DNDS_check_throw_info(std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "duplicate owned FG identity"); });
             controls.Agree(context);
             std::vector<uint64_t> counts;
@@ -514,7 +671,9 @@ namespace DNDS::Geom::TreeOverset
             ImportRows(*result, boxes, capacity);
             context->LocalStage([&]
                                 {
+                const auto start = std::chrono::steady_clock::now();
                 BuildIncidence(*result, boxes, counts);
+                result->counters.incidenceSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
                 std::vector<Box>().swap(boxes); });
             const auto reverse = IncomingCount(tree, counts);
             std::vector<Runtime::RowRequest> requests;
@@ -539,6 +698,7 @@ namespace DNDS::Geom::TreeOverset
             return SpatialOverlay(std::move(result));
         }
 
+    public:
         const auto &Tree() const { return _state->tree; }
         const auto &Root() const { return _state->root; }
         const auto &Owned() const { return _state->owned; }

@@ -3,6 +3,7 @@
 #include "Geom/Geometry/WallDistanceSampling.hpp"
 #include "ForegroundSnapshot.hpp"
 #include "SpatialOverlay.hpp"
+#include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -61,6 +62,37 @@ namespace DNDS::Geom::TreeOverset
             numerical.emplace(remote.Read());
         }
 
+        /// An entry owns its prepared material inverse, never a borrow of the
+        /// transient row. A weak epoch key prevents reuse across publications
+        /// without pinning the mesh for the lifetime of the worker.
+        DNDS_LOCAL_OPERATOR ElementsGeometry::PointCellResult Locate(index handle, const MaterialCell &cell, const tPoint &point) const
+        {
+            namespace E = ElementsGeometry;
+            if (cell.Geometry().GetCapabilities().preparation != E::P1Backend::Mapped)
+                return overlay.Geometry(cell).PointCell(point);
+            const auto materialPoint = overlay.Poses()[cell.body].Inverse(E::GeometryPoint::FromCoordinates(point));
+            // A conservative cell box can hide a material miss even inside
+            // the box. Resolve that case independently of the inverse budget.
+            if (E::P1Surface::ClassifyValidatedVolume(cell.Geometry(), materialPoint) == E::QueryStatus::Outside)
+                return {E::QueryStatus::Outside};
+            struct Entry
+            {
+                index row = -1;
+                std::weak_ptr<const void> publication;
+                std::optional<E::PreparedP1Point> inverse;
+            };
+            thread_local std::array<Entry, 32> cache;
+            auto &slot = cache[size_t(handle) % cache.size()];
+            if (slot.row != handle || slot.publication.lock() != overlay.Publication())
+            {
+                auto inverse = E::PreparedP1Point::Prepare(cell.Geometry(), overlay.GeometrySettings());
+                DNDS_check_throw_info(inverse.ValidateGeometry() == E::QueryStatus::Inside,
+                                      "invalid mapped fitted distance source");
+                slot = Entry{handle, overlay.Publication(), std::move(inverse)};
+            }
+            return slot.inverse->PointCell(materialPoint);
+        }
+
         /// Sampling is local, including on dislocated ranks. A material
         /// miss gives the caller's explicit uncovered-distance warning.
         DNDS_LOCAL_OPERATOR std::optional<real> Sample(index leaf, const tPoint &point) const
@@ -74,7 +106,7 @@ namespace DNDS::Geom::TreeOverset
                     !RootGeometry<dim>::Intersects(query, overlay.Bounds().at(size_t(entry))))
                     continue;
                 auto cell = overlay.Cell(entry);
-                const auto located = overlay.Geometry(cell).PointCell(point);
+                const auto located = Locate(entry, cell, point);
                 if (located.status == ElementsGeometry::QueryStatus::Outside)
                     continue;
                 DNDS_check_throw_info(located.Contained(), "unresolved fitted distance on background leaf " + std::to_string(leaf));

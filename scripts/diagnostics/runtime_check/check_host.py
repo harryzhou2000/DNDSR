@@ -9,16 +9,19 @@ import sys
 def checked_source(commands, source):
     source = Path(source).resolve()
     # A nearby command inferred by ClangTool cannot establish coverage.
-    matches = [row for row in commands if (Path(row['directory']) / row['file']).resolve() == source]
+    matches = [row for row in commands if (
+        Path(row['directory']) / row['file']).resolve() == source]
     if not source.is_file() or len(matches) != 1:
-        raise ValueError(f'expected one host compilation command for {source}, found {len(matches)}')
+        raise ValueError(
+            f'expected one host compilation command for {source}, found {len(matches)}')
     return source
 
 
 def check_unit(args, commands, source, selector, roots, options):
     source = checked_source(commands, source)
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--fail-on-findings',
-                             '--root-filter=' + selector, *options, '-p', str(args.database.resolve()),
+                             '--root-filter=' + selector, *
+                             options, '-p', str(args.database.resolve()),
                              str(source)], text=True, stdout=subprocess.PIPE)
     lines = result.stdout.splitlines()
     for line in lines:
@@ -33,7 +36,8 @@ def check_unit(args, commands, source, selector, roots, options):
             or not all(any(line.startswith(f'ROOT {Path(path).resolve()}:') and line.endswith(' ' + symbol)
                            for line in found) for symbol, path in roots.items())
             or not any(line.startswith('SUMMARY ') and ' findings=0 ' in line for line in lines)):
-        raise ValueError(f'incomplete checker coverage for {selector} in {source}')
+        raise ValueError(
+            f'incomplete checker coverage for {selector} in {source}')
     return 0
 
 
@@ -86,8 +90,10 @@ def check_group_callbacks(args, commands):
                              '--forbid-loop-waits=' + ns + 'OutputCoordinator::Data::InternalSnapshot',
                              '--forbid-loop-waits=' + compile_halos,
                              '--phase-owner=' + compile_halos,
-                             *('--root-file=' + str(path.resolve()) for path in wall_files),
-                             *('--phase-owner=' + name for name in providers.values()),
+                             *('--root-file=' + str(path.resolve())
+                               for path in wall_files),
+                             *('--phase-owner=' +
+                               name for name in providers.values()),
                              '-p', str(args.database.resolve()), *sources], text=True, stdout=subprocess.PIPE)
     lines = result.stdout.splitlines()
     for line in lines:
@@ -99,7 +105,8 @@ def check_group_callbacks(args, commands):
     for path, name in providers.items():
         if not any(line.startswith(f'PHASE-OWNER {path.resolve()}:') and line.endswith(' ' + name)
                    for line in lines):
-            raise ValueError(f'missing provider definition for {name} in {path}')
+            raise ValueError(
+                f'missing provider definition for {name} in {path}')
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing per-slot wall setup checks')
 
@@ -108,7 +115,8 @@ def check_group_callbacks(args, commands):
     # reached through standard-library factories outside the parsed graph.
     local = set()
     for path, required in wall_files.items():
-        roots = {line.split(' ', 2)[2] for line in lines if line.startswith(f'ROOT {path.resolve()}:')}
+        roots = {line.split(' ', 2)[2] for line in lines if line.startswith(
+            f'ROOT {path.resolve()}:')}
         for suffix in required:
             if not any(name.endswith(suffix) for name in roots):
                 raise ValueError(f'missing local operator {suffix} in {path}')
@@ -145,9 +153,11 @@ def check_phase_order(lines, providers, joins, *, in_flight=None):
             if owner is not None:
                 expected = providers[owner][1]
                 if calls != expected:
-                    raise ValueError(f'missing or reordered calls for {owner}: {calls}, expected {expected}')
+                    raise ValueError(
+                        f'missing or reordered calls for {owner}: {calls}, expected {expected}')
                 if pending and pending[0] is not None:
-                    raise ValueError(f'missing completion in {owner}: {pending[0]}')
+                    raise ValueError(
+                        f'missing completion in {owner}: {pending[0]}')
                 seen.add(owner)
                 owner = None
                 pending = None
@@ -168,16 +178,19 @@ def check_phase_order(lines, providers, joins, *, in_flight=None):
             # reportPhases emits any wait witness immediately after the
             # call. Calls sharing a macro expansion can have the same site.
             if pending and target not in pending[1] and i + 1 < len(lines) and lines[i + 1].startswith('PHASE-WAIT '):
-                raise ValueError(f'unexpected wait through {target} in {owner} at {site}')
+                raise ValueError(
+                    f'unexpected wait through {target} in {owner} at {site}')
             guard = in_flight.get(owner, {}).get(target)
             if guard:
                 if pending:
-                    raise ValueError(f'invalid submission interval in {owner}: {target}')
+                    raise ValueError(
+                        f'invalid submission interval in {owner}: {target}')
                 pending = guard
     else:
         raise ValueError('missing phase summary')
     if seen != providers.keys():
-        raise ValueError(f'missing phase definitions: {providers.keys() - seen}')
+        raise ValueError(
+            f'missing phase definitions: {providers.keys() - seen}')
 
 
 def check_migrations(args, commands):
@@ -235,7 +248,8 @@ def check_migrations(args, commands):
         'DNDS::Cauchy::PreparedGeometryRedistribution::PrepareBatch':
             (queued, [g + 'MixedMeshTransition::PrepareBatch']),
         g + 'MixedMeshTransition::PrepareBatch':
-            (recut, [g + 'Cartesian::PrepareRecuts', step, g + 'PreparedMeshTransition::Batch::PrepareParentRows']),
+            (recut, [g + 'Cartesian::PrepareRecuts', step, g +
+             'PreparedMeshTransition::Batch::PrepareParentRows']),
         g + 'Cartesian::PrepareRecuts':
             (recut, [tree + 'SubmitLeaves', step, tree + 'AssembleSpaces',
                      g + 'PreparedMeshTransition::Batch::PrepareParentRows']),
@@ -272,18 +286,23 @@ def check_migrations(args, commands):
         partition = g + f'TreeOverset::UnifiedPartition<{dim}>::'
         admit = g + f'TreeOverset::MotionInterval<{dim}>::Admit'
         providers[owner + 'Update'] = (fitted, [
-            tree_manager + 'PrepareNext', g + f'TreeOverset::ActiveAssembly<{dim}>::Build',
+            tree_manager + 'PrepareNext', g +
+            f'TreeOverset::ActiveAssembly<{dim}>::Build',
             owner + 'Project', f'DNDS::CFV::CellAverageTransferPlan<{dim}>::Prepare', owner + 'Publish'])
-        providers[tree_manager + 'PrepareNext'] = (manager, [tree_manager + 'Prepare'])
+        providers[tree_manager +
+                  'PrepareNext'] = (manager, [tree_manager + 'Prepare'])
         providers[tree_manager + 'Prepare'] = (manager, [
             admit, partition + 'Prepare', partition + 'Decide', move,
             admit, partition + 'Prepare'])
-        providers[move] = providers[g + 'TreeOverset::UnifiedMigration::Prepare']
+        providers[move] = providers[g +
+                                    'TreeOverset::UnifiedMigration::Prepare']
         recut_drivers.extend([tree_manager + 'Prepare', move])
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4', '--phase-calls',
-                             *('--root-file=' + str(path.resolve()) for path in local),
+                             *('--root-file=' + str(path.resolve())
+                               for path in local),
                              *('--phase-owner=' + name for name in providers),
-                             *('--forbid-loop-waits=' + name for name in recut_drivers),
+                             *('--forbid-loop-waits=' +
+                               name for name in recut_drivers),
                              '--forbid-loop-waits=' + c + 'Simulation::PrepareRedistribution',
                              '--forbid-loop-waits=' + c + 'Simulation::ApplyPendingRedistribution',
                              '--forbid-loop-waits=' + c + 'Simulation::UpdateTreeOverset',
@@ -332,12 +351,14 @@ def check_migrations(args, commands):
     for path, names in local.items():
         for name in names:
             if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
-                raise ValueError(f'missing migration operator {name} in {path}')
+                raise ValueError(
+                    f'missing migration operator {name} in {path}')
     effects = [line for line in lines if line.startswith('EFFECT ')]
     for line in lines:
         if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'PHASE-SUMMARY ', 'EFFECT ')):
             print(line)
-    print(f'MIGRATION-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
+    print(
+        f'MIGRATION-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
     return int(bool(effects))
 
 
@@ -362,7 +383,7 @@ def check_fitted_surface(args, commands):
         volume = geom + f'VolumeDonorPlan<{dim}>::'
         overlay = geom + f'SpatialOverlay<{dim}>::'
         sample = geom + f'FittedWallQuery<{dim}>::'
-        for member in ('Pack', 'Bind', 'Sample'):
+        for member in ('Pack', 'Bind', 'Locate', 'Sample'):
             local[sample + member] = tree / 'FittedWallSampling.hpp'
         support = geom + f'SupportBoundary<{dim}>::'
         assembly = geom + f'Assembly<{dim}>::'
@@ -376,18 +397,19 @@ def check_fitted_surface(args, commands):
                                       [f'DNDS::Geom::DyadicTree::DistributedDyadicTree<{dim}>::IntersectBoxes',
                                        setup + 'ForBatches']),
             fitted + 'Build': (surface, [setup + 'ControlRecord::Agree', 'DNDS::MPI::AllreduceInPlace',
-                                        fitted + 'Builder::ValidateTopology', fitted + 'Builder::Resolve']),
-            overlay + 'Build': (tree / 'SpatialOverlay.hpp', [overlay + 'IncomingCount', overlay + 'ImportRows',
-                                                                  overlay + 'IncomingCount', overlay + 'ReturnRemoteLeaves']),
+                                         fitted + 'Builder::ValidateTopology', fitted + 'Builder::Resolve']),
+            overlay + 'BuildMaterial': (tree / 'SpatialOverlay.hpp', [overlay + 'IncomingCount', overlay + 'ImportRows',
+                                                                      overlay + 'IncomingCount', overlay + 'ReturnRemoteLeaves']),
             overlay + 'IncomingCount': (tree / 'SpatialOverlay.hpp', ['DNDS::MPI::AllreduceInPlace']),
             assembly + 'Prepare': (tree / 'Assembly.hpp', [setup + 'AgreeControl'] * 3 +
-                                    [fitted + 'Build', assembly + 'ScatterActivity']),
+                                   [fitted + 'Build', assembly + 'ScatterActivity']),
             support + 'Publish': (tree / 'SupportBoundary.hpp', [selected, overlay + 'Share',
-                                             'DNDS::Runtime::TransferBinding::Begin',
-                                             'DNDS::Runtime::TransferOperation::Wait', overlay + 'Share']),
+                                                                 'DNDS::Runtime::TransferBinding::Begin',
+                                                                 'DNDS::Runtime::TransferOperation::Wait', overlay + 'Share']),
         })
         local.update({volume + 'Window::Pack': tree / 'VolumeDonorPlan.hpp',
                       assembly + 'SampleModerator': tree / 'Assembly.hpp',
+                      overlay + 'PeerBlock::Fill': tree / 'SpatialOverlay.hpp',
                       overlay + 'CountExports': tree / 'SpatialOverlay.hpp',
                       overlay + 'BuildIncidence': tree / 'SpatialOverlay.hpp',
                       support + 'Evaluate': tree / 'SupportBoundary.hpp',
@@ -415,16 +437,20 @@ def check_fitted_surface(args, commands):
         return result.returncode
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing fitted surface loop check')
-    check_phase_order(lines, providers, {'MPI_Wait', 'MPI_Waitall', 'DNDS::Runtime::TransferOperation::Wait'})
-    roots = {line.split(' ', 2)[2]: line.split(' ', 2)[1] for line in lines if line.startswith('ROOT ')}
+    check_phase_order(lines, providers, {
+                      'MPI_Wait', 'MPI_Waitall', 'DNDS::Runtime::TransferOperation::Wait'})
+    roots = {line.split(' ', 2)[2]: line.split(' ', 2)[1]
+             for line in lines if line.startswith('ROOT ')}
     for name, path in local.items():
         if not roots.get(name, '').startswith(str(path.resolve()) + ':'):
-            raise ValueError(f'missing fitted surface operator {name} in {path}')
+            raise ValueError(
+                f'missing fitted surface operator {name} in {path}')
     effects = [line for line in lines if line.startswith('EFFECT ')]
     for line in lines:
         if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'PHASE-SUMMARY ', 'EFFECT ')):
             print(line)
-    print(f'FITTED-SURFACE-OPERATORS roots={len(local)} effects={len(effects)} sequences={len(providers)}')
+    print(
+        f'FITTED-SURFACE-OPERATORS roots={len(local)} effects={len(effects)} sequences={len(providers)}')
     return int(bool(effects))
 
 
@@ -498,7 +524,8 @@ def check_tree_construction(args, commands):
         sizing: tuple(f'Scan<{dim}>::{name}' for dim in (2, 3) for name in ('Select', 'Evaluate', 'Accept')),
     }
     sources = [checked_source(commands, file) for file in (
-        background, restart, snapshots, wall_output, geom / 'Boundary/BoundaryGeometry.cpp',
+        background, restart, snapshots, wall_output, geom /
+        'Boundary/BoundaryGeometry.cpp',
         *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
         geom / 'TreeOverset/ActiveCellFaces.cpp')]
     g = 'DNDS::Geom::'
@@ -553,7 +580,7 @@ def check_tree_construction(args, commands):
         sized: (background, [ingress, passive, c + 'PrepareMaterialSizes']),
         ingress: (reader, [policies, setup + 'Submit', read_native, setup + 'Wait']),
         read_native: (reader, [read_files, g + 'ReadSerialMeshesOwned',
-                              g + 'DeriveAndPartitionNativeMeshesOwned', g + 'PrepareNativeMeshesForSolverOwned']),
+                               g + 'DeriveAndPartitionNativeMeshesOwned', g + 'PrepareNativeMeshesForSolverOwned']),
         capture_walls: (wall_output, ['DNDS::MPI::AgreeGroupDescriptions']),
         read_files: (archive_input, [groups, reconstruct, g + 'PartitionNativeMeshesOwned']),
         reconstruct: (archive_input, [g + 'OwnedSpaces::BuildFamilies', g + 'BuildPrimaryMeshes',
@@ -587,8 +614,8 @@ def check_tree_construction(args, commands):
         envelopes: (support, fixed),
         repair: (refinement, [envelopes, mask, collect, collect, fresh, mask]),
         construction + 'Refine': (mesh, [construction + 'Size', construction + 'SpaceInputs', fresh,
-                                          construction + 'ReleaseContacts', construction + 'Classify',
-                                          construction + 'Size', passive, construction + 'Size']),
+                                         construction + 'ReleaseContacts', construction + 'Classify',
+                                         construction + 'Size', passive, construction + 'Size']),
         construction + 'Classify': (mesh, [grouped_walls]),
         construction + 'Finish': (mesh, [construction + 'Classify', mask, repair]),
         grouped_walls: (wall, [surface, queries]),
@@ -614,14 +641,18 @@ def check_tree_construction(args, commands):
     # The outer refinement, balance and credit loops have real round
     # dependencies. Only gate loops that traverse independent slots.
     loops = [classify, sized, ingress, read_native, read_files, reconstruct, walls, capture_walls, fitted_fields, fitted_setup,
-             fields, setup + 'Submit', replay_round + 'Submit', replay_round + 'Wait', ghost + 'Submit', ghost + 'Wait',
+             fields, setup + 'Submit', replay_round + 'Submit', replay_round +
+             'Wait', ghost + 'Submit', ghost + 'Wait',
              directories, restore, partition, images + 'Capture', images + 'ReplayTargets',
-             branch + 'Restore', construction + 'Import', construction + 'Refine', construction + 'Classify', grouped_walls, passive, boxes,
+             branch + 'Restore', construction + 'Import', construction +
+             'Refine', construction + 'Classify', grouped_walls, passive, boxes,
              construction + 'Size', construction + 'SpaceInputs', construction + 'Finish',
-             rounds + 'EvaluateFields', rounds + 'FindContacts', rounds + 'Split', branch + 'Split',
+             rounds + 'EvaluateFields', rounds +
+             'FindContacts', rounds + 'Split', branch + 'Split',
              branch + 'Member::Recut', mask]
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4', '--phase-calls',
-                             *('--root-file=' + str(path.resolve()) for path in local),
+                             *('--root-file=' + str(path.resolve())
+                               for path in local),
                              *('--phase-owner=' + name for name in providers),
                              *('--forbid-loop-waits=' + name for name in loops),
                              '-p', str(args.database.resolve()), *map(str, sources)],
@@ -632,7 +663,8 @@ def check_tree_construction(args, commands):
         return result.returncode
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing Cartesian construction loop check')
-    guard = {name: {fixed[0]: (fixed[1], set())} for name in (directories, envelopes, branch + 'Restore')}
+    guard = {name: {fixed[0]: (fixed[1], set())} for name in (
+        directories, envelopes, branch + 'Restore')}
     # The native provider may communicate. A join in any of the three
     # nested Cartesian submitters would serialize the two mesh kinds again.
     guard[ingress] = {setup + 'Submit': (setup + 'Wait', {read_native})}
@@ -651,12 +683,14 @@ def check_tree_construction(args, commands):
     for path, names in local.items():
         for name in names:
             if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
-                raise ValueError(f'missing Cartesian construction operator {name} in {path}')
+                raise ValueError(
+                    f'missing Cartesian construction operator {name} in {path}')
     effects = [line for line in lines if line.startswith('EFFECT ')]
     for line in lines:
         if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'PHASE-SUMMARY ', 'EFFECT ')):
             print(line)
-    print(f'TREE-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
+    print(
+        f'TREE-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
     return int(bool(effects))
 
 
@@ -668,19 +702,21 @@ def check_local_failures(args, commands):
     fv = cauchy / 'Discretization'
     required = {
         io / 'Domain_CheckpointRead.cpp': ('CheckpointBatch::Reader::Validate',
-                                          'CheckpointBatch::Reader::CompatibleWarm',
-                                          'CheckpointBatch::Reader::FinishFields'),
+                                           'CheckpointBatch::Reader::CompatibleWarm',
+                                           'CheckpointBatch::Reader::FinishFields'),
         core / 'Domain_ExplicitStage.cpp': ('Domain::MeasureExplicit', 'Domain::ApplyExplicit'),
         core / 'TimeStageOperators.cpp': ('TimeStageOperators::MinimumStableStep',),
         fv / 'FiniteVolume_Positivity.cpp': ('FiniteVolume::PositivityWorkspace::LocalStatistics',),
     }
     sources = [checked_source(commands, path) for path in (
-        *required, io / 'StateArchive.cpp', io / 'CheckpointMetadata.cpp', cauchy / 'State/EquationDofs.cpp',
+        *required, io / 'StateArchive.cpp', io /
+        'CheckpointMetadata.cpp', cauchy / 'State/EquationDofs.cpp',
         fv / 'FiniteVolume_ReconstructionState.cpp')]
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4',
                              '--additional-root=DNDS::Cauchy::TimeStageOperators::MinimumStableStep',
                              '--additional-root=DNDS::Cauchy::FiniteVolume::PositivityWorkspace::LocalStatistics',
-                             *('--root-file=' + str(path.resolve()) for path in required),
+                             *('--root-file=' + str(path.resolve())
+                               for path in required),
                              '-p', str(args.database.resolve()), *map(str, sources)],
                             text=True, stdout=subprocess.PIPE)
     if result.returncode:
@@ -726,7 +762,8 @@ def check_derived_geometry(args, commands):
         samples: ('PreparePhysical', 'ResolvePhysical', 'CartesianWall::PublishPhysical', 'CartesianWall::ConsumeHalo'),
     }
     sources = [checked_source(commands, file) for file in (
-        *local, geometry / 'UnstructuredMesh_WallDistance.cpp', geom / 'Setup/EntityHaloBatch.cpp',
+        *local, geometry / 'UnstructuredMesh_WallDistance.cpp', geom /
+        'Setup/EntityHaloBatch.cpp',
         Path('src/DNDS/Runtime/Communication/RowTransfer_Route.cpp'))]
     g = 'DNDS::Geom::'
     private = g + '(anonymous namespace)::'
@@ -740,7 +777,7 @@ def check_derived_geometry(args, commands):
         boundary: (extract, [phases, g + 'OwnedSpaces::Build', phases, g + 'BuildPrimaryMeshes',
                              g + 'NativeMeshAssembler::BuildBatch']),
         g + 'BoundaryExtractionBatch::Apply': (extract, [boundary, g + 'Setup::RunMeshPulls',
-                                                          g + 'BoundaryExtractionBatch::Publication::Commit']),
+                                                         g + 'BoundaryExtractionBatch::Publication::Commit']),
         g + 'CoordinateEditBatch::Apply': (edits, ['DNDS::Runtime::TransferGroup::Begin', private + 'Retire',
                                                    g + 'Setup::Transfer', g + 'MeshEdit::CommitGeometry']),
         g + 'NativeMeshSmoothing::PrepareBoundaryBatch': (smooth, [private + 'PrepareBoundaries']),
@@ -749,19 +786,21 @@ def check_derived_geometry(args, commands):
                                                          phases, private + 'PrepareSourceRoutes', phases]),
         private + 'AssembleSystems': (smooth, [phases, columns + 'Submit', private + 'BuildSmoothingClosure', columns + 'Wait']),
         g + 'SearchWallDistance': (walls, [g + 'WallSearchDetail::DistributedBatch', g + 'WallSearchDetail::ReplicatedBatch',
-                                            private + 'SearchPoints', private + 'SearchPoints']),
+                                           private + 'SearchPoints', private + 'SearchPoints']),
         control: (samples, [fv + 'SearchPhysical', halo + 'Submit', halo + 'Wait', fv + 'SearchCorners',
                             fv + 'SearchCorners', fv + 'ReportCoverage']),
         fv + 'SearchPhysical': (samples, [g + 'WallSearchDetail::DistributedBatch']),
     }
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=3', '--phase-calls',
-                             *('--root-file=' + str(path.resolve()) for path in local),
+                             *('--root-file=' + str(path.resolve())
+                               for path in local),
                              *('--phase-owner=' + name for name in providers),
                              # SearchWallDistance dispatches once per backend. Inspect any
                              # future loops there and require the actual slot loop in Bind.
                              '--loop-owner=' + g + 'SearchWallDistance',
                              '--forbid-loop-waits=' + private + 'WallCatalog::Bind',
-                             *('--forbid-loop-waits=' + name for name in providers if name != g + 'SearchWallDistance'),
+                             *('--forbid-loop-waits=' + name for name in providers if name !=
+                               g + 'SearchWallDistance'),
                              '-p', str(args.database.resolve()), *map(str, sources)],
                             text=True, stdout=subprocess.PIPE)
     lines = result.stdout.splitlines()
@@ -779,19 +818,23 @@ def check_derived_geometry(args, commands):
     for path, names in local.items():
         for name in names:
             if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
-                raise ValueError(f'missing derived mesh operator {name} in {path}')
+                raise ValueError(
+                    f'missing derived mesh operator {name} in {path}')
     effects = [line for line in lines if line.startswith('EFFECT ')]
-    print(f'DERIVED-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
+    print(
+        f'DERIVED-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
     return int(bool(effects))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checker', type=Path, default=Path('workspace/runtime-check/dnds-communication-check'))
+    parser.add_argument('--checker', type=Path,
+                        default=Path('workspace/runtime-check/dnds-communication-check'))
     parser.add_argument('--database', type=Path, default=Path('build'))
     args = parser.parse_args()
     try:
-        commands = json.loads((args.database / 'compile_commands.json').read_text())
+        commands = json.loads(
+            (args.database / 'compile_commands.json').read_text())
         source = 'src/Geom/Transition/NativeMeshAssembler.cpp'
         root = 'DNDS::Geom::NativeMeshAssembler::Assembly::NeedsSupport'
         result = check_unit(args, commands, source, root, {root: source},
@@ -817,14 +860,16 @@ def main():
             'FluxKernelPolicy::UsesDESDissipation': 'FiniteVolumeKernelPolicy.hpp',
         }
         result = check_unit(args, commands, directory / 'CPU/FiniteVolumeRHSKernels_Flow5.cpp', namespace,
-                            {namespace + key: directory / path for key, path in helpers.items()},
+                            {namespace + key: directory /
+                                path for key, path in helpers.items()},
                             ['--additional-root=' + key for key in helpers])
         if result:
             return result
         namespace = 'DNDS::Cauchy::FiniteVolume::LimitedVRWorkspace::Pass::'
         decisions = ('NeedsBranches', 'Temporal')
         result = check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
-                            {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
+                            {namespace + key: directory /
+                                'LimitedVRInternal.hpp' for key in decisions},
                             ['--additional-root=::Pass::' + key for key in decisions])
         return (result or check_local_failures(args, commands)
                 or check_group_callbacks(args, commands) or check_migrations(args, commands)

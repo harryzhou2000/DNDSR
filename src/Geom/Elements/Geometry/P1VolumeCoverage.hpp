@@ -33,7 +33,36 @@ namespace DNDS::Geom::ElementsGeometry
         PointCellResult ClassifyPoint(const GeometryPoint &point) const;
     };
 
+    enum class P1AdmissionPath : uint8_t
+    {
+        Direct,
+        Filtered,
+        ExactShape,
+        ExactEnvironment,
+        ExactScale,
+        ExactMargin
+    };
+    struct P1Admission
+    {
+        QueryStatus status;
+        P1AdmissionPath path;
+    };
+
+    /// Status only. A successful filter supplies no inverse or interpolation weights.
+    P1Admission AdmitP1Geometry(P1GeometryView cell, const P1VolumePreparationSettings &settings = {});
     QueryStatus ValidateP1Geometry(P1GeometryView cell, const P1VolumePreparationSettings &settings = {});
+
+    /// Borrow one unchanged material view for a batch of strictly interior
+    /// transfer tests. Standalone rules may not assume prior overlay admission.
+    class MaterialInterior
+    {
+        P1GeometryView _cell;
+        bool _mapped;
+
+    public:
+        explicit MaterialInterior(P1GeometryView cell);
+        bool Contains(const GeometryPoint &point) const;
+    };
 
     struct P1VolumeCoverResult
     {

@@ -5,6 +5,7 @@
 #include "Geom/Elements/Geometry/QuadFaceApproximation.hpp"
 #include "Geom/Elements/Geometry/MappedP1Geometry.hpp"
 #include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
+#include <cfenv>
 #include <numeric>
 #include <set>
 #include <boost/multiprecision/cpp_int.hpp>
@@ -596,11 +597,12 @@ TEST_CASE("Mapped P1 certificates reject hidden folding and malformed chart cont
     CHECK(prepared.Certificate().referenceJacobianDeterminant.lower == 1);
     CHECK(prepared.Certificate().status == Q::QueryStatus::Uncertain);
     CHECK(prepared.Certificate().relativeJacobianDeviation.lower == 4);
+    CHECK(Q::ValidateP1Geometry(folded) == Q::QueryStatus::Uncertain);
     // All eight corner determinants can also be positive while an interior
     // determinant is negative. F=(x+2yz,y-2xz,z+9xy/16) has determinant
     // 1+4z^2-9y^2/8+9x^2/8-9xyz/2.
-    coordinates = E::GetStandardCoord(E::Hex8);
-    const auto reference = coordinates;
+    // Keep the allocation borrowed by folded alive across both cases.
+    const auto reference = E::GetStandardCoord(E::Hex8);
     for (int node = 0; node < 8; ++node)
     {
         const double x = reference(0, node), y = reference(1, node), z = reference(2, node);
@@ -609,6 +611,8 @@ TEST_CASE("Mapped P1 certificates reject hidden folding and malformed chart cont
     }
     CHECK(1 - 1.125 * (31. / 32) * (31. / 32) < 0);
     CHECK(Q::MappedP1Geometry::Prepare(Q::P1GeometryView(E::Hex8, coordinates.data(), 8)).Certificate().status == Q::QueryStatus::Uncertain);
+    CHECK(Q::ValidateP1Geometry(folded) == Q::QueryStatus::Uncertain);
+    CHECK_THROWS(Q::MaterialInterior{folded});
     CHECK_THROWS(Q::MappedP1Geometry::Prepare(folded, 1));
     CHECK_THROWS(Q::MappedP1Geometry::Prepare(folded, -.1));
     CHECK_THROWS(Q::MappedP1Geometry::Prepare(folded, std::numeric_limits<double>::quiet_NaN()));
@@ -962,6 +966,10 @@ TEST_CASE("Facial points retain exact geometry through poses, affine routing and
     CHECK(approximation.errorUpper < 1e-15);
     CHECK(center.InBox(center.Bounds()));
     const auto encoded = center.CanonicalEncoding();
+    CHECK(center.CanonicalByteBound() >= encoded.size());
+    const auto extremes = Q::GeometryPoint::FromCoordinates({-std::numeric_limits<double>::max(),
+                                                             std::numeric_limits<double>::denorm_min(), -1. / 7});
+    CHECK(extremes.CanonicalByteBound() >= extremes.CanonicalEncoding().size());
     CHECK(Q::GeometryPoint::FromCanonicalEncoding(encoded).CanonicalEncoding() == encoded);
     CHECK_THROWS(Q::GeometryPoint::FromCanonicalEncoding(encoded, encoded.size() - 1));
     for (const std::string bad : {"0\n0\n", "0\n0\n0\n0\n", "0/0\n0\n0\n", "1/00\n0\n0\n", "1/3\nNaN\n0\n", "2/6\n0\n0\n", "1e-3\n0\n0\n"})
@@ -1544,4 +1552,86 @@ TEST_CASE("Fitted volume filter agrees with exact face rays across shape, scale 
                 check(pose.Apply(Q::GeometryPoint::FromCoordinates(p * (scale / 32))));
             }
         }
+}
+
+TEST_CASE("Status-only admission agrees with exact P1 preparation across margins and scales")
+{
+    using Path = Q::P1AdmissionPath;
+    for (auto type : {E::Hex8, E::Prism6, E::Pyramid5})
+    {
+        const auto standard = E::GetStandardCoord(type);
+        auto nodes = standard;
+        const Q::P1GeometryView cell(type, nodes.data(), nodes.cols());
+        const auto check = [&](double budget = .95)
+        {
+            Q::P1VolumePreparationSettings settings;
+            settings.maximumRelativeJacobianDeviation = budget;
+            const auto got = Q::AdmitP1Geometry(cell, settings);
+            CHECK(got.status == Q::PreparedP1Point::Prepare(cell, settings).ValidateGeometry());
+            if (got.path == Path::Filtered)
+                CHECK(got.status == Q::QueryStatus::Inside);
+            return got.path;
+        };
+        CHECK(check() == (type == E::Pyramid5 ? Path::ExactShape : Path::Filtered));
+        const Q::MaterialInterior interior(cell);
+        CHECK(interior.Contains(cell.NodeAverage()));
+        CHECK_FALSE(interior.Contains(Q::GeometryPoint::FromCoordinates(nodes.col(0))));
+        CHECK_FALSE(interior.Contains(Q::GeometryPoint::FromCoordinates({5, 5, 5})));
+        for (int exponent : {-340, -144, -50, 0, 52, 95, 300})
+        {
+            nodes.noalias() = standard * std::ldexp(1., exponent);
+            check();
+        }
+        nodes = standard;
+        nodes.row(0) *= 0x1p-40;
+        check();
+        nodes = standard;
+        nodes.array() += 0x1p46;
+        check();
+        nodes = standard;
+        nodes.row(0) *= -1;
+        check();
+        nodes.row(0).setZero();
+        check();
+        nodes = standard;
+        nodes(0, 0) = std::numeric_limits<double>::denorm_min();
+        check();
+        if (type == E::Pyramid5)
+            continue;
+        for (int i = 0; i < 28; ++i)
+        {
+            nodes = standard;
+            nodes(0, 0) += i / 32.;
+            nodes(1, 2) += std::ldexp(1., -48);
+            check();
+        }
+        nodes = standard;
+        const auto previous = std::fegetround();
+        for (int mode : {FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO})
+        {
+            REQUIRE(std::fesetround(mode) == 0);
+            const auto result = Q::AdmitP1Geometry(cell);
+            std::fesetround(previous);
+            CHECK(result.path == Path::ExactEnvironment);
+            CHECK(result.status == Q::QueryStatus::Inside);
+        }
+        // At a budget tie the exact non-strict test decides.
+        if (type == E::Hex8)
+        {
+            for (int i = 0; i < 8; ++i)
+                nodes(0, i) += .25 * nodes(1, i) * nodes(2, i);
+            CHECK(check(.5) == Path::ExactMargin);
+            check(std::nextafter(.5, 0.));
+            check(std::nextafter(.5, 1.));
+        }
+        else
+        {
+            nodes(0, 4) = 1.25;
+            nodes(1, 5) = 1.25;
+            check();
+            nodes(0, 4) = std::nextafter(1.25, 2.);
+            check();
+        }
+        CHECK_THROWS(check(1));
+    }
 }

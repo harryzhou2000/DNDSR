@@ -585,7 +585,11 @@ namespace DNDS::Geom::TreeOverset
             // graph before selection. Reuse this exact publication for the
             // accepted layout. A proposed recut changes the owner directory.
             std::optional<Cartesian::CartesianCellSpace<dim>> background;
-            auto assemble = [&]
+            // Only PrepareNext inherits the immutable root, symmetry, body
+            // slots and predicate settings from an accepted epoch. A fresh
+            // snapshot can change field values without changing its source.
+            // Initial and restart calls have no inherited certificate.
+            auto assemble = [&](bool afterMigration)
             {
                 const bool reuse = source && source->cartesian.BoundaryZones() == zones &&
                                    source->cartesian.Periodic().Mask() == periodic.Mask() &&
@@ -593,19 +597,28 @@ namespace DNDS::Geom::TreeOverset
                 Setup::AgreeControl(context, std::array<uint64_t, 1>{reuse});
                 background.emplace(reuse ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones, periodic)));
                 MaterialRows material;
+                std::vector<uint8_t> certified;
                 std::vector<FittedSymmetry> symmetry;
                 std::vector<real> padding;
                 context->LocalStage([&]
                                     {
                     for (size_t body = 0; body < foreground.size(); ++body)
                     {
-                        if (snapshots[body]) material.Append(snapshots[body]->cells);
+                        const auto &current = snapshots[body];
+                        if (current) material.Append(current->cells);
+                        // UnifiedMigration moves every admitted native cell
+                        // exactly once with its ordered node cone and unchanged
+                        // coordinates. Recheck periodic images conservatively.
+                        const bool retained = source && current && source->snapshots[body] &&
+                                              source->snapshots[body]->source == current->source;
+                        const bool permuted = afterMigration && current && !foreground[body].mesh->IsPeriodic();
+                        certified.push_back(retained || permuted);
                         symmetry.push_back(foreground[body].boundary.symmetry);
                         padding.push_back(settings.margins.SupportRadius(body));
                     } });
                 ++counters.assemblies;
-                auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry,
-                                                          std::move(symmetry), 32768, settings.maximumOverlayBytesPerRank);
+                auto overlay = SpatialOverlay<dim>::BuildMaterial(tree, root, std::move(material), padding, id + 1, poses, settings.geometry,
+                                                                  std::move(symmetry), 32768, settings.maximumOverlayBytesPerRank, certified);
                 check("overlay");
                 auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr, true,
                                                      resume ? resume->masks : typename Assembly<dim>::RestoreMask{},
@@ -614,7 +627,7 @@ namespace DNDS::Geom::TreeOverset
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;
             };
-            auto assembly = assemble();
+            auto assembly = assemble(false);
             auto interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
             check("motion-admitted");
             settings.partition.Agree(context);
@@ -644,7 +657,12 @@ namespace DNDS::Geom::TreeOverset
                                     {
                     for(size_t body=0;body<foreground.size();++body)
                     {
-                        if(snapshots[body]) targets[body]=NativeForegroundTargets(proposal,*snapshots[body]);
+                        if(snapshots[body])
+                        {
+                            DNDS_check_throw_info(foreground[body].mesh->CurrentNativeState()==snapshots[body]->source,
+                                                  "stale material source before fitted redistribution");
+                            targets[body]=NativeForegroundTargets(proposal,*snapshots[body]);
+                        }
                         requests.push_back({body,foreground[body].mesh,foreground[body].fields,targets[body]});
                     } });
                 auto migrated = UnifiedMigration<dim>::Prepare(context, proposal, requests, settings.ghostLayers, bool(source));
@@ -660,7 +678,7 @@ namespace DNDS::Geom::TreeOverset
                 backgroundRoute = std::move(migrated.leaves);
                 counters.backgroundMigration += migrated.backgroundMigration;
                 snapshots = capture();
-                assembly = assemble();
+                assembly = assemble(true);
                 interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
                 check("motion-admitted");
                 const auto measured = UnifiedPartition<dim>::Prepare(assembly, settings.weights, false, settings.cutRule,

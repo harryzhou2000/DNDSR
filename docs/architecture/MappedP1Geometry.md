@@ -60,6 +60,28 @@ map has k=0. The caller must separately impose the physical size and shape
 bounds needed for bounded FG/BG incidence; the reported inverse Lipschitz
 bound supplies one quantity for that policy.
 
+### Status-only admission
+
+`AdmitP1Geometry` and `ValidateP1Geometry` need only the status. For Hex8
+and Prism6 a sufficient binary64 filter precedes exact preparation. It uses
+registry-ordered edge differences at each vertex. The uniform average
+encloses the anchor, including the prism centroid. Each interval operation
+widens outwards by one representable value. The P1 translation unit disables
+fast math and contraction. The filter requires round-to-nearest and gradual
+underflow on the calling thread.
+
+For `d = det A` and `C = adj A`, accept only if the upper bound for
+`max_v ||C(J_v-A)||_infinity` is strictly below the lower bound for
+`budget * d`. Coordinates must have magnitude at most 2^64 and the
+determinant lower endpoint must be at least 2^-200. These are sufficient
+conditions for the filter only. They imply entry bounds of 2^66 for A
+and 2^134 for C. The positive gap is at least 2^-53. Thus the determinant
+lower certificate exceeds the underflow range and the squared inverse
+bound is below `27 * 2^774`. All inconclusive cases, including equality,
+unsafe scales and Pyramid5, go through the exact implementation. The filter
+can only return a successful status. Preparing an inverse still evaluates
+the original map exactly.
+
 ## Exact maps and outer enclosures
 
 `ReferencePoint` uses registry coordinates. Hex is `[-1,1]^3`; prism has

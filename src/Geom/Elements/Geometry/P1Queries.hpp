@@ -63,6 +63,8 @@ namespace DNDS::Geom::ElementsGeometry
         /// rounding or truncating a coordinate. Noncanonical encodings reject.
         static GeometryPoint FromCanonicalEncoding(const std::string &encoded, size_t maximumBytes = 65536);
         std::string CanonicalEncoding() const;
+        /// Conservative wire length without decimal formatting.
+        size_t CanonicalByteBound() const;
         QueryBox Bounds() const;
         /// Numerical coordinates for callers that do not use an error bound.
         tPoint Rounded() const;

@@ -423,45 +423,6 @@ TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed
             MPI_Comm_free(&comm);
 }
 
-static NativeFixture MappedFixture(const DNDS::MPIInfo &mpi)
-{
-    const auto nr = DNDS::EvenSplitRange(mpi.rank, mpi.size, 8), br = DNDS::EvenSplitRange(mpi.rank, mpi.size, 6);
-    const auto nodes = G::EntitySpace::CreateOwned(G::EntityKind::Node, mpi, nr.second - nr.first);
-    const auto cells = nodes.CreateSibling(G::EntityKind::Cell, mpi.rank == 0 ? 1 : 0);
-    const auto boundaries = nodes.CreateSibling(G::EntityKind::Bnd, br.second - br.first);
-    auto cones = R::BuildArrayRows<DNDS::index>(size_t(cells.NumOwned()), [](size_t)
-                                                { return size_t(8); }, [](size_t, auto row)
-                                                {for (size_t i=0;i<8;++i) row[i]=DNDS::index(i); }, 8);
-    auto bcones = R::BuildArrayRows<DNDS::index>(size_t(boundaries.NumOwned()), [](size_t)
-                                                 { return size_t(4); }, [&](size_t row, auto out)
-                                                 {
-            G::Elem::Element cell{G::Elem::Hex8};
-            const std::array<DNDS::index,8> ids{0,1,2,3,4,5,6,7};
-            std::array<DNDS::index,4> face{};cell.ExtractFaceNodes(int(br.first+DNDS::index(row)),ids,face);
-            std::copy(face.begin(),face.end(),out.begin()); }, 4);
-    const auto reference = G::Elem::GetStandardCoord(G::Elem::Hex8);
-    auto coordinates = R::BuildArrayRows<double>(size_t(nodes.NumOwned()), [](size_t)
-                                                 { return size_t(3); }, [&](size_t row, auto out)
-                                                 {
-            const auto node=nr.first+DNDS::index(row);
-            for (int axis=0;axis<3;++axis) out[size_t(axis)]=.5+.25*reference(axis,node);
-            out[0]+=(out[1]-.5)*(out[2]-.5)/8; }, 3);
-    auto cellInfo = R::BuildArrayRows<G::ElemInfo>(size_t(cells.NumOwned()), [](size_t)
-                                                   { return size_t(1); }, [](size_t, auto out)
-                                                   { out[0] = G::ElemInfo{G::Elem::Hex8, G::INTERNAL_ZONE}; }, 1);
-    auto bndInfo = R::BuildArrayRows<G::ElemInfo>(size_t(boundaries.NumOwned()), [](size_t)
-                                                  { return size_t(1); }, [](size_t, auto out)
-                                                  { out[0] = G::ElemInfo{G::Elem::Quad4, G::BC_ID_DEFAULT_FAR}; }, 1);
-    G::NativeMeshInput input{mpi, 3, cells, nodes, boundaries, cones, bcones, coordinates, cellInfo, bndInfo, {}};
-    for (const auto &space : {nodes, cells, boundaries})
-        input.ids.emplace(space.Kind(), R::BuildArrayRows<DNDS::index>(size_t(space.NumOwned()), [](size_t)
-                                                                       { return size_t(1); }, [&](size_t row, auto out)
-                                                                       { out[0] = 100 + space.LocalToGlobal(DNDS::index(row)); }, 1));
-    auto state = G::ConstructNativeMesh(std::move(input));
-    state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
-    return WithFields(G::UnstructuredMesh::FromNative(mpi, std::move(state)));
-}
-
 static O::ForegroundSnapshot Capture(const NativeFixture &fixture)
 {
     return O::ForegroundSnapshot::Capture(*fixture.mesh, 0, *fixture.fields.Get<double>(*fixture.mesh, "distance"),
@@ -1384,6 +1345,16 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
         const auto layout = O::FaceSamplingLayout<2>::Build(active, 17);
         const auto sampleCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(layout.Samples().size()), world.comm);
         CHECK(sampleCount == 56); // 16 FG edges and 40 BG edges around the padded hole
+        unsigned calls = 0;
+        const auto typed = O::FaceSamplingLayout<2>::BuildByType(active, 18, [&](auto, auto type)
+                                                                 {
+            CHECK(type==G::Elem::Line2);
+            ++calls;
+            return std::vector<O::FacialSamplePoint>{{}}; });
+        CHECK(calls == unsigned(fg.NumReceivers() > 0) + unsigned(active.Background().NumReceivers() > 0));
+        REQUIRE(typed.Samples().size() == layout.Samples().size());
+        for (size_t i = 0; i < layout.Samples().size(); ++i)
+            CHECK(layout.Samples()[i].referencePoint.CanonicalEncoding() == typed.Samples()[i].referencePoint.CanonicalEncoding());
         for (const double lambda : {0., .5, 1.})
         {
             const auto geometry = O::OversetFaceGeometryPlan<2>::Prepare(layout, lambda, 100 + uint64_t(2 * lambda));
@@ -1393,6 +1364,11 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
             CHECK(donors.Locations().size() == layout.Samples().size());
             CHECK(donors.Counters().solidQueries == 0);
             CHECK(donors.Counters().fluidQueries == layout.Samples().size());
+            if (world.size == 1)
+            {
+                CHECK(donors.Counters().localCandidates == donors.Counters().leafCandidates);
+                CHECK(donors.Counters().encodedPoints == 0);
+            }
             for (size_t row = 0; row < layout.Samples().size(); ++row)
             {
                 const auto &sample = layout.Samples()[row];
@@ -1617,6 +1593,7 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = fal
     O::OversetSettings settings;
     settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 6};
     settings.margins.handoff.mode = mode;
+    settings.forceInitialPartition = recut;
     settings.forceIntervalPartition = recut;
     if (mode != O::CompetitionMode::Disabled)
         settings.margins.handoff.nextGapError = .125;
@@ -1637,10 +1614,22 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = fal
     }
     auto first = manager.PrepareInitial(tree, root, {{left.mesh, left.fields}, {right.mesh, right.fields}},
                                         settings, motion, 0, 1, poses);
+    if (recut)
+    {
+        const auto cold = first.Candidate();
+        REQUIRE(cold.Counters().overlays.size() == 2);
+        const auto &passes = cold.Counters().overlays;
+        CHECK(passes[0].admission.reused == 0);
+        CHECK(passes[1].admission.reused == passes[1].ownedPrimitives);
+    }
     const std::vector<std::vector<int32_t>> zones(2, {G::BC_ID_DEFAULT_FAR});
     const auto source = O::ActiveAssembly<2>::Build(first.Commit(false), zones);
     auto pending = manager.PrepareNext(motion, 2);
     CHECK(pending.ForegroundMigration().size() == (recut ? 2u : 0u));
+    const auto epoch = pending.Candidate();
+    CHECK(epoch.Counters().overlays.size() == (recut ? 2u : 1u));
+    for (const auto &pass : epoch.Counters().overlays)
+        CHECK(pass.admission.reused == pass.ownedPrimitives);
     const auto destination = O::ActiveAssembly<2>::Build(pending.Candidate(), zones);
     const auto transition = [&]
     {

@@ -164,6 +164,33 @@ one slot per body on the coupling communicator, empty on nonmembers. The
 owner in the overlay is the **coupling rank** and the submitted row. The
 native cell row is separate. Empty ranks still serve every common round.
 
+### Material validity and transfer sites
+
+A committed epoch certifies its complete immutable FG blocks. The manager
+alone may reuse this result while capturing the same native state in the
+same body slot under its inherited root, seam and geometry settings. The
+same transaction can also reuse it immediately after native redistribution
+of nonperiodic cells, whose ordered node cones and coordinates follow their
+parents unchanged. Periodic recuts are checked again. A public standalone
+overlay, initial assembly and restart always start cold. No certificate
+is serialized. A failed candidate leaves the prior epoch untouched.
+
+Reusing validity skips only original and logically snapped shape validation.
+Each assembly still checks material fields, posed bounds, symmetry and
+motion, rebuilds contacts and exchanges support. The CSR count and fill
+passes use one shared counter per leaf. Sorting the filled rows by material
+handle restores the serial order. Directory queries run in bounded blocks
+and the controller drains their results in original source order.
+
+For additional handoff and CFV transfer sites, `MaterialInterior` borrows
+the unchanged input cell. It requires strict interior membership. A mapped
+cell must first pass the injectivity check even in a standalone rule. For
+a fitted RANS sample, the inverse pose puts the query in the original
+material frame. An exterior point contributes no distance. A contained
+point needs certified interpolation weights and errors. Each worker can
+keep up to 32 mapped inverses keyed by overlay publication and handle.
+An unresolved inverse remains an error.
+
 ### Physical region
 
 The oriented fitted walls define one closed solid per body relative to the
@@ -725,6 +752,10 @@ An empty rule result is rejected. FG geometry comes from each original cell's
 Elements face slot, preserving periodic cell images. BG samples use atomic
 integration patches in exact dyadic root coordinates. The layout retains its
 active assembly and leaves numerical integration order to the consumer.
+Cauchy uses `BuildByType` to freeze one template per domain and face type.
+The controller obtains the rule and computes row offsets. Workers build
+bounded pieces under the pinned mesh reads, joined in receiver order.
+Arbitrary per-face callbacks still run serially.
 
 `OversetFaceGeometryPlan::Prepare(layout, lambda, timeId)` constructs a separate
 geometry plan at any admitted interval location. `GeometryPoint` retains an
@@ -738,8 +769,14 @@ supplied distance interpolation-error certificate used by the moderator.
 under the configured request byte budget. A coupling-wide maximum
 announces whether any rank has more work. Each window queries every
 closed-contact BG leaf, including exact ties. Credited Runtime exchanges
-carry the canonical points and return explicit matched, missing or
-solid answers. Local workers touch distinct reply rows and keep bounded
+carry canonical bytes only for remote leaves. A local candidate uses the
+original exact point through its slot, including when the same site also
+has remote candidates. The wire budget is checked for both with a digit
+upper bound and exact formatting near a limit. Each reply explicitly
+indicates a match, a miss or a solid. One worker merges a query's replies
+in each credited batch. Only the final receiver coordinate is rounded
+without computing a new error estimate. Donor error bounds remain mandatory.
+Local workers touch distinct reply rows and keep bounded
 predicate caches. A solid answer dominates all matches. All active FG receiver
 points seek active BG; BG receivers seek active FG. No FG-FG donor search is
 performed. Native FG donor rows are resolved from authoritative body/persistent
